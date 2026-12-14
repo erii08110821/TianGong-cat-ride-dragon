@@ -48,7 +48,7 @@ import {
   wrapUntrustedContent
 } from '../core/untrusted-fence.mjs';
 
-export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.25.4';
+export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.25.5';
 const AGENT_TOOLS_DISABLED_MESSAGE = '天工服务器管理 Agent 协同工具当前未开启，请在左侧栏天工面板中启用。';
 const DEFAULT_LOG_BODY_MAX_CHARS = 6000;
 const DEFAULT_LOG_LINE_MAX_CHARS = 320;
