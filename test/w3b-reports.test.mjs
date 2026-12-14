@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, parse } from 'node:path';
 import test from 'node:test';
 import { runEvolutionCli } from '../src/cli/evolution-cli.mjs';
 import { buildEvolveRulesText, getEvolveRunsRoot } from '../src/core/evolve-workspace.mjs';
@@ -82,7 +82,9 @@ test('仅本回合已导入的受管提案可免收尾代码审查，混写和�
   assert.equal(probe(), run.file);
   assert.equal(probe('another'), '');
   assert.equal(probe(conversationId, 'wrong'), '');
-  const dir = join(process.cwd(), 'repo/evolve-runs/round-1/proposals.json');
+  // 仅作为轨迹中的路径，不访问磁盘。源码位于系统临时目录时仍应模拟普通项目。
+  const project = join(parse(process.cwd()).root, 'review-fixture');
+  const dir = join(project, 'repo/evolve-runs/round-1/proposals.json');
   const entries = (...paths) => [{ type: 'PLANNER_RESPONSE', tool_calls: paths.map(Path => ({
     name: 'write_file', args: { Path, Content: 'line\n'.repeat(90) }
   })) }];
@@ -91,7 +93,7 @@ test('仅本回合已导入的受管提案可免收尾代码审查，混写和�
   assert.equal(check(dir).needsReview, false);
   assert.equal(check('evolve-runs/round-1/proposals.json').needsReview, false);
   assert.equal(analyzeCurrentTurnDailyReview(entries('evolve-runs/round-1/proposals.json'),
-    { proposalPath: dir, workspaceRoots: [join(process.cwd(), 'another')] }).needsReview, true);
+    { proposalPath: dir, workspaceRoots: [join(project, 'another')] }).needsReview, true);
   assert.equal(check(dir, 'repo/src/real.mjs').needsReview, true);
   assert.equal(check(dir.replace('round-1', 'round-2')).needsReview, true);
   linkSync(run.file, run.file + '.link');

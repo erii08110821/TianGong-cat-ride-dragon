@@ -123,38 +123,44 @@ function createSessionTestEnv() {
     writeConvDb(convId, { generations = [], steps = [] } = {}) {
       const dbPath = join(appDataDir, 'conversations', `${convId}.db`);
       const db = new DatabaseSync(dbPath);
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
-        CREATE TABLE IF NOT EXISTS steps (
-          idx INTEGER PRIMARY KEY,
-          step_type INTEGER,
-          status INTEGER,
-          has_subtrajectory INTEGER DEFAULT 0,
-          metadata BLOB,
-          error_details BLOB,
-          step_format TEXT DEFAULT ''
-        );
-      `);
-      for (const g of generations) {
-        db.prepare('INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (?, ?)').run(
-          g.idx,
-          buildGenMetadataBlob(g)
-        );
+      try {
+        // 仅批量写入临时会话样本，保留全部数据和后续真实扫描。同步设置只作用于造数连接。
+        db.exec('PRAGMA synchronous = OFF; BEGIN;');
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+          CREATE TABLE IF NOT EXISTS steps (
+            idx INTEGER PRIMARY KEY,
+            step_type INTEGER,
+            status INTEGER,
+            has_subtrajectory INTEGER DEFAULT 0,
+            metadata BLOB,
+            error_details BLOB,
+            step_format TEXT DEFAULT ''
+          );
+        `);
+        for (const g of generations) {
+          db.prepare('INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+            g.idx,
+            buildGenMetadataBlob(g)
+          );
+        }
+        for (const s of steps) {
+          db.prepare(
+            'INSERT OR REPLACE INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, step_format) VALUES (?, ?, ?, ?, ?, ?, ?)'
+          ).run(
+            s.idx,
+            s.stepType ?? 132,
+            s.status ?? 3,
+            s.hasSubtrajectory ? 1 : 0,
+            s.timings ? buildStepMetadataBlob(s.timings) : null,
+            s.errorDetails ?? null,
+            s.stepFormat || ''
+          );
+        }
+        db.exec('COMMIT');
+      } finally {
+        db.close();
       }
-      for (const s of steps) {
-        db.prepare(
-          'INSERT OR REPLACE INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, step_format) VALUES (?, ?, ?, ?, ?, ?, ?)'
-        ).run(
-          s.idx,
-          s.stepType ?? 132,
-          s.status ?? 3,
-          s.hasSubtrajectory ? 1 : 0,
-          s.timings ? buildStepMetadataBlob(s.timings) : null,
-          s.errorDetails ?? null,
-          s.stepFormat || ''
-        );
-      }
-      db.close();
     },
     writeTranscript(convId, lines, { full = false } = {}) {
       const logsDir = join(appDataDir, 'brain', convId, '.system_generated', 'logs');

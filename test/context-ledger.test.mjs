@@ -99,64 +99,70 @@ function createLedgerEnv() {
     writeConvDb(convId, { gens = [], steps = [], mtimeMs = null } = {}) {
       const dbPath = join(appDataDir, 'conversations', `${convId}.db`);
       const db = new DatabaseSync(dbPath);
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
-        CREATE TABLE IF NOT EXISTS steps (
-          idx INTEGER PRIMARY KEY,
-          step_type TEXT,
-          status TEXT,
-          has_subtrajectory INTEGER,
-          metadata BLOB,
-          error_details BLOB,
-          step_payload BLOB,
-          step_format TEXT
-        );
-      `);
-      for (const g of gens) {
-        db.prepare('INSERT OR REPLACE INTO gen_metadata VALUES (?, ?)').run(
-          g.idx,
-          buildGenMetadataBlob({
-            modelName: g.modelName,
-            inputTokens: g.inputTokens ?? 0,
-            cacheReadTokens: g.cacheReadTokens ?? 0,
-            outputTokens: g.outputTokens ?? 0,
-            thinkingTokens: g.thinkingTokens,
-            answerTokens: g.answerTokens,
-            contextUsedTokens: g.contextUsedTokens,
-            contextMaxTokens: g.contextMaxTokens,
-            contextCategories: g.contextCategories,
-            ttftMs: g.ttftMs,
-            streamingMs: g.streamingMs,
-            stepIndex: g.stepIndex,
-            stepIndices: g.stepIndices
-          })
-        );
-        if (g.stepIndex !== undefined && g.ts !== undefined && steps.length === 0) {
+      try {
+        // 仅批量写入临时会话样本，保留全部数据和后续真实扫描。同步设置只作用于造数连接。
+        db.exec('PRAGMA synchronous = OFF; BEGIN;');
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+          CREATE TABLE IF NOT EXISTS steps (
+            idx INTEGER PRIMARY KEY,
+            step_type TEXT,
+            status TEXT,
+            has_subtrajectory INTEGER,
+            metadata BLOB,
+            error_details BLOB,
+            step_payload BLOB,
+            step_format TEXT
+          );
+        `);
+        for (const g of gens) {
+          db.prepare('INSERT OR REPLACE INTO gen_metadata VALUES (?, ?)').run(
+            g.idx,
+            buildGenMetadataBlob({
+              modelName: g.modelName,
+              inputTokens: g.inputTokens ?? 0,
+              cacheReadTokens: g.cacheReadTokens ?? 0,
+              outputTokens: g.outputTokens ?? 0,
+              thinkingTokens: g.thinkingTokens,
+              answerTokens: g.answerTokens,
+              contextUsedTokens: g.contextUsedTokens,
+              contextMaxTokens: g.contextMaxTokens,
+              contextCategories: g.contextCategories,
+              ttftMs: g.ttftMs,
+              streamingMs: g.streamingMs,
+              stepIndex: g.stepIndex,
+              stepIndices: g.stepIndices
+            })
+          );
+          if (g.stepIndex !== undefined && g.ts !== undefined && steps.length === 0) {
+            db.prepare('INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+              g.stepIndex,
+              'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+              'CORTEX_STEP_STATUS_DONE',
+              0,
+              buildStepMetadataBlob(g.ts),
+              null,
+              null,
+              'proto'
+            );
+          }
+        }
+        for (const st of steps) {
           db.prepare('INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
-            g.stepIndex,
-            'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
-            'CORTEX_STEP_STATUS_DONE',
-            0,
-            buildStepMetadataBlob(g.ts),
+            st.idx,
+            st.stepType ?? '15',
+            st.status ?? 'DONE',
+            st.hasSubtrajectory ? 1 : 0,
+            buildStepMetadataBlob(st.timings ?? st.ts),
             null,
             null,
             'proto'
           );
         }
+        db.exec('COMMIT');
+      } finally {
+        db.close();
       }
-      for (const st of steps) {
-        db.prepare('INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
-          st.idx,
-          st.stepType ?? '15',
-          st.status ?? 'DONE',
-          st.hasSubtrajectory ? 1 : 0,
-          buildStepMetadataBlob(st.timings ?? st.ts),
-          null,
-          null,
-          'proto'
-        );
-      }
-      db.close();
       if (typeof mtimeMs === 'number' && Number.isFinite(mtimeMs)) {
         const sec = mtimeMs / 1000;
         utimesSync(dbPath, sec, sec);

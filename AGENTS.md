@@ -35,7 +35,11 @@
 ## 常用命令与代码门禁
 
 - **构建**：`npm run build`（经 `esbuild` 输出自包含的 `dist/*.mjs`；插件最终分发包零 `node_modules` 运行依赖）
-- **测试**：`npm test`（或针对单文件运行 `node --test test/<name>.test.mjs`）
+- **日常验证**用 `npm run test:quick`，覆盖记忆、钩子、MCP 和界面等核心路径。
+- **关联验证**用 `npm run test:related`，默认读取相对 HEAD 的工作区变动和未跟踪文件。可用 `npm run test:related -- src/core/number-format.mjs` 指定一个或多个文件，覆盖自动选择范围。加 `--list` 可预览，例如 `npm run test:related -- --list`，不构建也不跑测试。
+  - 关联验证沿本地导入关系反查，并补充产物和界面的映射。无改动时跑快速回归，遇到全局配置变动、删除、无法解析或没有映射的文件时回退全量。动态加载可能无法完整推断。
+  - 单个文件可用 `npm run test:related -- test/core.test.mjs`。快速及关联验证会刷新 AG 产物。
+- **阶段验收与发版**仍须先 `npm run build` 再 `npm test`。全量自动纳入所有 `test/*.test.mjs`，全新环境计时单独运行，两批均须通过。所有入口均预载测试目录隔离脚本。
 - **发版打包**：`npm run build:release`
 - **本地测试部署**：`npm run install:plugin`（仅限明确测试性质验证、且不涉及缓存敏感项差异时使用；正式更新统一走发版与天工正常更新渠道）
 - **实现约束**：

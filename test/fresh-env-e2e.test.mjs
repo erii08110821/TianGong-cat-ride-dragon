@@ -267,7 +267,10 @@ async function runSidecarDirect(env, calls) {
   } finally {
     const stop = await post('/runtime/stop', {}).catch((e) => ({ status: 0, error: String(e?.message || e) }));
     results.__stop = stop.status;
-    const code = await Promise.race([exited, new Promise((r) => setTimeout(() => r('timeout'), 20000))]);
+    // 正常退出后撤销兜底定时器，避免测试进程一直等到超时时刻。
+    let timer;
+    const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve('timeout'), 20000); });
+    const code = await Promise.race([exited, timeout]).finally(() => clearTimeout(timer));
     if (code === 'timeout') child.kill();
     results.__exit = code;
   }
