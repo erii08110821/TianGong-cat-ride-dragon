@@ -1418,25 +1418,28 @@ test('formatDeterministicMiningSummary: 未达门槛与 /evolve 原始线索给�
   assert.equal(failMsg, '演进挖掘失败（disk_io_error）');
 });
 
-function createReplyFixture(t, response, lookup = () => []) {
+function createReplyFixture(t, response, lookup = () => [], options = {}) {
   resetSemanticEvolveLaunchState();
   t.after(resetSemanticEvolveLaunchState);
   const dataDir = makeTempDir(), workspaceRoot = makeTempDir(), appDataDir = makeTempDir();
   const now = Date.now();
-  const projects = [], creates = [], lookups = [];
+  const projects = [], creates = [], lookups = [], calls = [];
   insertFrictionSignals([{
     uid: 'sample', ts: now - 10, signalType: 'cmd_fail', workspaceHash: computeWorkspaceHash(workspaceRoot),
     payload: { category: 'unknown_cli_option', command: 'node --bad-arg' }
   }], { dataDir, now });
   const fetchImpl = async (url, init) => {
+    calls.push({ method: url.split('/').at(-1), redirect: init.redirect });
     const body = JSON.parse(init.body);
     const reply = value => ({ ok: true, status: 200, text: async () => typeof value === 'string' ? value : JSON.stringify(value) });
+    if (url.endsWith('/GetAvailableModels')) return reply({ response: { models: options.models ?? { 'gemini-4-neon-xhigh': {} } } });
     if (url.endsWith('/ReadProjects')) return reply({ projects });
     if (url.endsWith('/CreateProject')) {
       projects.push(body.project);
       return reply({});
     }
     if (url.endsWith('/ListConversations')) {
+      if (options.listHtml) return reply('<!doctype html><html>private-marker</html>');
       if (!creates.length) return reply({ conversations: [] });
       lookups.push(body);
       return reply({ conversations: lookup(creates.at(-1), lookups.length) });
@@ -1446,14 +1449,110 @@ function createReplyFixture(t, response, lookup = () => []) {
     return reply(response);
   };
   return {
-    creates, lookups,
-    launch: (offset = 0) => triggerSemanticEvolveSession({
+    creates, lookups, calls, projects, dataDir,
+    launch: (offset = 0, extra = {}) => triggerSemanticEvolveSession({
       dataDir, workspaceRoot, appDataDir, now: now + offset, skipQuotaCheck: true,
-      env: {}, lsAddress: '127.0.0.1:54321', csrfToken: 'test-only', exportRound: exportEvolveRound, fetchImpl
+      env: {}, lsAddress: '127.0.0.1:54321', csrfToken: 'test-only', exportRound: exportEvolveRound, fetchImpl,
+      ...extra
     }),
     report: runId => getEvolutionReport({ dataDir, runId }).report
   };
 }
+
+test('语义提炼列表返回网页时只用 agentapi 启动一次，固定项目、模型和本轮提示，重启后仍防重', async t => {
+  const options = { listHtml: true };
+  const f = createReplyFixture(t, {}, undefined, options);
+  const commands = [];
+  const agent = {
+    env: { HTTP_PROXY: 'http://proxy.invalid', ANTIGRAVITY_PROJECT_ID: 'other', OTHER: 'private-marker' },
+    runAgentApi: async (exe, args, opts) => {
+      commands.push({ args, opts });
+      return { stdout: JSON.stringify({ response: { newConversation: { conversationId: 'new-strong' } } }) };
+    }
+  };
+  const launch = await f.launch(0, agent);
+  assert.equal(launch.code, 'LAUNCHED', launch.summary);
+  assert.equal(launch.conversationId, 'new-strong');
+  assert.equal(f.report(launch.runId).conversationId, 'new-strong');
+  assert.ok(f.report(launch.runId).summary.agentApi);
+  assert.equal(commands.length, 1);
+  const [{ args, opts }] = commands;
+  assert.deepEqual(args.slice(0, 3), ['agentapi', 'new-conversation', '--model=gemini-4-neon-xhigh']);
+  assert.match(args[3], /^--title=天工语义提炼/);
+  assert.match(args[4], /import-proposals.*--run-id 1/);
+  assert.equal(args.length, 5);
+  assert.equal(opts.env.ANTIGRAVITY_PROJECT_ID, f.projects[0].id);
+  assert.equal(opts.env.ANTIGRAVITY_LS_ADDRESS, '127.0.0.1:54321');
+  assert.equal(opts.env.HTTP_PROXY, undefined);
+  assert.equal(opts.env.OTHER, undefined);
+  assert.equal(opts.shell, false);
+  assert.equal(opts.windowsHide, true);
+  assert.ok(f.calls.every(call => call.redirect === 'manual'));
+  resetSemanticEvolveLaunchState();
+  assert.equal((await f.launch(61_000, agent)).code, 'ACTIVE_RUN');
+  options.listHtml = false;
+  assert.equal((await f.launch(62_000, agent)).code, 'ACTIVE_RUN');
+  assert.equal(commands.length, 1);
+  assert.equal(f.creates.length, 0);
+});
+
+test('仅创建返回网页时先回查，不在同一轮切换通道。冷却后手动重试才使用 agentapi', async t => {
+  const f = createReplyFixture(t, '<html>private-marker</html>');
+  let launched = 0;
+  const agent = { runAgentApi: async () => {
+    launched++;
+    return { stdout: '{"response":{"newConversation":{"conversationId":"confirmed"}}}' };
+  } };
+  const unknown = await f.launch(0, agent);
+  assert.equal(unknown.detailCode, 'html_response');
+  assert.equal(f.lookups.length, 2);
+  assert.equal((await f.launch(40_000, agent)).code, 'RECENTLY_UNCONFIRMED');
+  assert.equal(launched, 0);
+  const retry = await f.launch(61_000, agent);
+  assert.equal(retry.code, 'LAUNCHED');
+  assert.equal(retry.conversationId, 'confirmed');
+  assert.equal(f.report(unknown.runId).status, 'failed');
+  assert.equal(launched, 1);
+  assert.equal(f.creates.length, 1);
+});
+
+test('会话列表返回网页时仍须核实官方工具、所选模型和自动调度条件', async t => {
+  let launches = 0;
+  const runAgentApi = async () => { launches++; };
+  const f = createReplyFixture(t, {}, undefined, { listHtml: true });
+  const unavailable = await f.launch();
+  assert.equal(unavailable.detailCode, 'agentapi_unavailable');
+  assert.equal(unavailable.runId, undefined);
+  const noModel = createReplyFixture(t, {}, undefined, { listHtml: true, models: { flash: {} } });
+  assert.equal((await noModel.launch(0, { runAgentApi })).detailCode, 'agentapi_model_unconfirmed');
+  const paused = await f.launch(0, { runAgentApi, automatic: true, recheck: () => ({ ok: false, reason: 'low_quota' }) });
+  assert.equal(paused.code, 'AUTO_PAUSED');
+  assert.equal(f.report(paused.runId).summary.reason, 'low_quota');
+  assert.equal(launches, 0);
+  assert.equal(f.creates.length + noModel.creates.length, 0);
+});
+
+test('agentapi 超时、非预期回执、错误项目或错误模型均不交叉重发、误绑或回显原文', async t => {
+  for (const created of [null, 'private-marker', { projectId: 'another-project' }, { modelId: 'flash' }, { conversationId: '../bad' }]) {
+    const f = createReplyFixture(t, {}, undefined, { listHtml: true });
+    let launches = 0;
+    const agent = { runAgentApi: async () => {
+      launches++;
+      if (!created) throw new Error('private-marker');
+      return { stdout: typeof created === 'string' ? created : JSON.stringify({
+        response: { newConversation: { conversationId: 'private-marker', ...created } }
+      }) };
+    } };
+    const result = await f.launch(0, agent);
+    assert.equal(result.code, 'CREATE_UNCONFIRMED');
+    assert.equal(result.detailCode, 'agentapi_unconfirmed');
+    assert.equal(f.report(result.runId).conversationId, '');
+    assert.doesNotMatch(JSON.stringify(result), /private-marker/);
+    assert.equal((await f.launch(1000, agent)).code, 'RECENTLY_UNCONFIRMED');
+    assert.equal(launches, 1);
+    assert.equal(f.creates.length, 0);
+  }
+});
 
 test('语义提炼 HTTP 200 兼容嵌套和直接返回的会话编号，报告与实际编号一致', async t => {
   for (const response of [{ conversation: { id: 'fresh' } }, { id: 'fresh' },

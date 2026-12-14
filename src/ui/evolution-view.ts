@@ -105,6 +105,7 @@ const INBOX_STATUS_META: Record<EvolutionInboxStatus, { label: string; tone: str
 const DEFAULT_EVOLVE_SUGGEST_THRESHOLD = 20;
 
 const LAUNCH_PROBLEMS: Record<string, string> = {
+  CONVERSATION_API_UNAVAILABLE: '会话接口返回网页，请检查本机代理设置',
   LS_UNAVAILABLE: '本地会话接口不可用', EVOLVE_PROJECT_UNAVAILABLE: '准备演进项目失败',
   EVOLVE_EXPORT_FAILED: '导出提炼证据失败', RUN_REGISTRATION_FAILED: '登记提炼回合失败',
   CREATE_FAILED: '创建提炼会话失败', CREATE_UNCONFIRMED: '提炼会话未确认，请先查看演进项目',

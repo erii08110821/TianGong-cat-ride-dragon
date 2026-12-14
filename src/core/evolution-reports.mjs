@@ -176,6 +176,16 @@ export function startEvolutionRun(opts = {}) {
   return write(opts, db => {
     check(KINDS.includes(kind) && model === MODEL && typeof automatic === 'boolean', 'invalid_run', '提炼类型或模型不符合约定。');
     scope(validWorkspace(workspaceHash) && (kind !== 'semantic' || workspaceHash) && (kind !== 'global' || !workspaceHash));
+    // agentapi 无法附带会话标签。跨进程在登记事务内按范围核对未完成回合，
+    // 直连接口恢复后也不能重发。超时沿用调度器的未绑定 15 分钟、已绑定 24 小时。
+    if (opts.projectId && kind !== 'reconsider') {
+      const now = nowMs(opts);
+      const active = db.prepare(`SELECT id FROM evolve_runs WHERE kind=? AND workspace_hash=? AND status='running'
+        AND started_ms > CASE WHEN conversation_id='' THEN ? ELSE ? END
+        AND (?=1 OR json_extract(summary_json,'$.agentApi')=1) ORDER BY id DESC LIMIT 1`)
+        .get(kind, workspaceHash, now - 15 * 60_000, now - 86_400_000, opts.agentApi ? 1 : 0);
+      if (active) return { ok: false, reason: 'active_run', runId: active.id };
+    }
     const dir = directory(opts);
     check(!db.prepare("SELECT 1 FROM evolve_runs WHERE json_extract(summary_json,'$.directory.name')=?").get(dir.name),
       'directory_reused', '本轮目录已被使用，请重新导出。');
@@ -202,6 +212,7 @@ export function startEvolutionRun(opts = {}) {
     const grants = topics.map(topic => ({ topic, digest: liveEvidence(db, topic, sourceKind).digest }));
     const summary = { directory: dir, automatic, sourceKind, decisionId, topicCount: grants.length, grants };
     if (opts.projectId) summary.projectId = opts.projectId;
+    if (opts.agentApi) summary.agentApi = true;
     const json = JSON.stringify(summary);
     check(Buffer.byteLength(json) <= MAX_BYTES, 'too_large', '主题快照过大，请缩小本轮范围。');
     const result = db.prepare('INSERT INTO evolve_runs(started_ms,workspace_hash,kind,model,summary_json) VALUES(?,?,?,?,?)')
@@ -565,11 +576,12 @@ export function recentRunDiagnostics({ dataDir } = {}) {
     'preparation_timeout', 'report_timeout', 'low_quota', 'auto_paused', 'host_busy', 'evidence_changed'];
   const result = read({ dataDir }, db => db?.prepare(`
     SELECT id, kind, status, started_ms, conversation_id <> '' AS bound,
+      json_extract(summary_json, '$.agentApi') AS agentApi,
       json_extract(summary_json, '$.automatic') AS automatic, json_extract(summary_json, '$.reason') AS reason
     FROM evolve_runs WHERE json_valid(summary_json) ORDER BY id DESC LIMIT 5
   `).all().map(row => ({
     runId: row.id, startedMs: validId(row.started_ms) ? row.started_ms : 0,
-    automatic: Boolean(row.automatic), bound: Boolean(row.bound),
+    automatic: Boolean(row.automatic), bound: Boolean(row.bound), agentApi: row.agentApi === 1,
     kind: KINDS.includes(row.kind) ? row.kind : 'unknown',
     status: ['running', 'failed', 'completed'].includes(row.status) ? row.status : 'unknown',
     reason: reasons.includes(row.reason) ? row.reason : row.reason ? 'other' : ''

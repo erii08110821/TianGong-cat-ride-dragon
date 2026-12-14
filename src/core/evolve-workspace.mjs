@@ -121,7 +121,9 @@ export async function callLanguageServer(origin, csrfToken, method, body, {
   try {
     const res = await fetchImpl(`${origin}${LS_SERVICE_PREFIX}/${method}`, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
+        Accept: 'application/json',
         'Content-Type': 'application/json',
         'Connect-Protocol-Version': '1',
         'x-codeium-csrf-token': csrfToken

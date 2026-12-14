@@ -1525,7 +1525,7 @@ export interface DiagnosticsBundlePayload {
   evolution: {
     dbExists: boolean;
     recentRuns?: Array<{
-      runId: number; startedMs: number; automatic: boolean; bound: boolean;
+      runId: number; startedMs: number; automatic: boolean; bound: boolean; agentApi?: boolean;
       kind: string; status: string; reason: string;
     }>;
     signalsTotal: number;

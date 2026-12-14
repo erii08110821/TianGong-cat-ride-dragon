@@ -68,6 +68,7 @@ import {
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { extractCommandProgram, isSafeConversationId } from './insights-contract.mjs';
 import { buildEvolveRoundPrompt, ensureEvolveProject, getEvolveRulesPath } from './evolve-workspace.mjs';
+import { prepareEvolveAgentApi } from './evolve-agent-api.mjs';
 import {
   attachEvolutionRun, checkReviewGrantInTx, failEvolutionRun, getEvolutionDecision, startEvolutionRun,
   validEvolutionConversationId
@@ -3155,6 +3156,10 @@ const CONVERSATION_ERRORS = {
   resource_exhausted: '宿主资源已耗尽', unavailable: '宿主服务不可用', internal: '宿主内部错误',
   host_error: '宿主返回错误', http_error: '宿主请求失败', timeout: '请求超时', connection_failed: '连接失败',
   empty_response: '响应为空', html_response: '返回了网页', non_json: '响应不是 JSON',
+  agentapi_unconfirmed: '未取得 agentapi 返回的会话编号',
+  agentapi_unavailable: '未找到可用的 Windows 版 Antigravity 会话工具',
+  agentapi_model_unconfirmed: '无法确认当前可用模型中有 Gemini 4 Neon XHigh',
+  agentapi_project_unconfirmed: '无法核实「天工演进」项目',
   missing_or_invalid_id: '未返回有效的会话编号'
 };
 
@@ -3169,7 +3174,9 @@ async function callLocalConversationService(origin, csrfToken, method, body, {
   try {
     const res = await fetchImpl(`${origin}/product.v1.ConversationService/${method}`, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
+        Accept: 'application/json',
         'Content-Type': 'application/json',
         'Connect-Protocol-Version': '1',
         'x-antigravity-csrf-token': csrfToken
@@ -3287,6 +3294,7 @@ export async function triggerSemanticEvolveSession({
   lsAddress,
   csrfToken,
   fetchImpl = globalThis.fetch,
+  runAgentApi,
   now = Date.now(),
   skipQuotaCheck = false,
   tiangongHome = '',
@@ -3540,6 +3548,20 @@ export async function triggerSemanticEvolveSession({
       };
     }
 
+    // 只在创建前选一次通道。列表已返回网页时可直接切换，若仅创建返回网页，
+    // 则须等用户核对并再次发起。明确的鉴权、配额等错误不能触发切换。
+    const useAgentApi = (!listRes.rejected && listRes.issue === 'html_response') ||
+      (!automatic && recent?.htmlResponse && listRes.ok && nowMs - recent.startedAt < 15 * 60_000);
+    let agentApi;
+    if (useAgentApi) {
+      agentApi = project.verified === false ? { issue: 'agentapi_project_unconfirmed' } :
+        await prepareEvolveAgentApi({ env, origin, token, model: EVOLVE_MODEL, projectId: project.projectId, fetchImpl, runAgentApi });
+      if (agentApi.issue) {
+        return { ok: false, skipped: false, code: 'CONVERSATION_API_UNAVAILABLE', detailCode: agentApi.issue,
+          summary: `会话接口返回了网页，${CONVERSATION_ERRORS[agentApi.issue]}，未发起提炼。请检查代理是否直连 localhost 和 127.0.0.1。` };
+      }
+    }
+
     // 3) 预先把本轮证据导出到天工目录下的本轮目录（提炼会话只读这个目录，不依赖读取其他工作区）
     const dataDirArg = resolvedDataDir.replace(/\\/g, '/');
     const round = typeof exportRound === 'function'
@@ -3572,9 +3594,13 @@ export async function triggerSemanticEvolveSession({
     // 只允许回填这次导出的主题。先登记许可，创建成功后绑定会话，导入时再核验一次。
     const registered = startEvolutionRun({
       ...run, kind, decisionId, workspaceHash: wsHash, automatic, runDir: round.runDir,
-      model: EVOLVE_MODEL, topics: round.topics, projectId: project.projectId
+      model: EVOLVE_MODEL, topics: round.topics, projectId: project.projectId, agentApi: Boolean(agentApi)
     });
     if (!registered.ok) {
+      if (registered.reason === 'active_run') {
+        return { ok: false, skipped: true, code: 'ACTIVE_RUN', runId: registered.runId,
+          summary: '该范围已有提炼回合等待报告，未重复创建会话。' };
+      }
       return { ok: false, skipped: true, code: 'RUN_REGISTRATION_FAILED', reason: registered.reason,
         summary: registered.error || '提炼证据登记失败，未启动会话。' };
     }
@@ -3615,7 +3641,7 @@ export async function triggerSemanticEvolveSession({
           summary: `创建前已进入低配额保护区（${gate.reason}），本次未发起提炼。` };
       }
     }
-    const createRes = await callLocalConversationService(
+    const createRes = agentApi ? await agentApi.create(createBody) : await callLocalConversationService(
       origin,
       token,
       'CreateConversation',
@@ -3625,15 +3651,19 @@ export async function triggerSemanticEvolveSession({
 
     const { status: httpStatus, issue, rejected } = createRes;
     let newConvId = createRes.ok ? conversationIdOf(createRes.json, project.projectId) : '';
-    if (!newConvId && !rejected) {
+    if (!newConvId && !rejected && !agentApi) {
       newConvId = await findCreatedConversation(origin, token, createBody, fetchImpl);
     }
     if (!newConvId) {
       failure = rejected ? 'create_failed' : 'create_unconfirmed';
-      const detailCode = issue || 'missing_or_invalid_id';
+      const detailCode = agentApi ? 'agentapi_unconfirmed' : issue || 'missing_or_invalid_id';
       const detail = CONVERSATION_ERRORS[detailCode];
-      if (!rejected) rememberSemanticLaunch(key, { unconfirmed: true, runId, startedAt: nowMs });
+      const htmlResponse = issue === 'html_response';
+      if (!rejected) rememberSemanticLaunch(key, { unconfirmed: true, runId, startedAt: nowMs, htmlResponse });
       const status = httpStatus ? `HTTP ${httpStatus}，` : '';
+      const retry = htmlResponse && process.platform === 'win32'
+        ? '若确认没有新会话，请等待 60 秒，在 15 分钟内手动重试同一工作区，天工将尝试改用官方会话工具。'
+        : '60 秒内不会重复创建。';
       return {
         ok: false,
         skipped: false,
@@ -3644,7 +3674,7 @@ export async function triggerSemanticEvolveSession({
         workspaceName: wsLabel,
         summary: rejected
           ? `创建提炼会话失败（${status}${detail}）。请查看提炼报告，或导出脱敏诊断包。`
-          : `未能确认提炼会话（${status}${detail}）。请先查看「天工演进」是否已有新会话，60 秒内不会重复创建。`
+          : `未能确认提炼会话（${status}${detail}）。请先查看「天工演进」是否已有新会话。${retry}`
       };
     }
 
@@ -3666,7 +3696,7 @@ export async function triggerSemanticEvolveSession({
           action: 'launch',
           conversationId: newConvId,
           target: wsLabel,
-          reason: `${automatic ? '自动' : '手动'}启动强模型提炼 #${runId}（${EVOLVE_MODEL}）`
+          reason: `${automatic ? '自动' : '手动'}启动强模型提炼 #${runId}（${EVOLVE_MODEL}）${agentApi ? ' · agentapi' : ''}`
         },
         { dataDir: resolvedDataDir }
       );
