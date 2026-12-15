@@ -589,7 +589,7 @@ test('拦截事件日志与 Hook 会话状态先脱敏再落盘，两类文件�
   dispatchHookEvent('PreToolUse', {
     ...base,
     lastUserInput: '派个子代理',
-    toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'inherit', Prompt: `检查数据库连接，口令 ${PW} 别外传`, Role: 'x' } }
+    toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'inherit', Prompt: `[readonly]\n检查数据库连接，口令 ${PW} 别外传`, Role: 'x' } }
   }, env.opts(now));
   assert.match(env.stateText(), /subagentBriefs/);
   assert.deepEqual(leaksIn(env.stateText()), [], 'Hook 会话状态');

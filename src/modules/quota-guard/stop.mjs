@@ -12,6 +12,7 @@ import { existsSync } from 'node:fs';
 import { getConversationHierarchy, getSwarmChildren, readQuotaSamples } from '../../core/antigravity-db.mjs';
 import {
   getActiveBlueprintPhase,
+  inspectBlueprintDelivery,
   getBlueprintBinding,
   readBlueprint,
   resolveBlueprintPath,
@@ -147,6 +148,16 @@ export function handleStop(payload, ctx) {
     }
   }
 
+  const delivery = !silentActive && blueprintGateEnabled && !hasEscapeHatch(lastUserInput, '#skip-plan')
+    ? inspectBlueprintDelivery(payload, effectiveCtx, 'land') : null;
+  if (delivery && !delivery.ok) {
+    const key = conversationId + '::blueprintUnverified::' + delivery.message;
+    if (!hasStateKey(key, { dataDir, now })) {
+      markStateKey(key, {}, { dataDir, now });
+      return withStopDraftRetentionNotice({ decision: 'continue', reason: '【天工验收未闭环】' + delivery.message + '。请核实在途状态和证据；确实阻塞则报 PARTIAL，不重复派工。' });
+    }
+  }
+
   // 门禁 1：Swarm 未审查防偷懒兜底（自动豁免已登记的纯调研 research 蓝图，或工程蓝图当前阶段 review 已明确 completed/skipped）
   if (!silentSkippedGate && reviewGateEnabled && !hasEscapeHatch(lastUserInput, '#skip-review')) {
     let exemptedByBlueprint = false;
@@ -224,7 +235,7 @@ export function handleStop(payload, ctx) {
           markStateKey(dedupeKey, { workers: children.allWorkers.length, batchId }, { dataDir, now });
           const reason = [
             '【天工审改闭环门禁】检测到本 Swarm 会话已派出实施 worker，但尚未派出独立代码审查员（名称含 review 或 audit）。',
-            '请按天工编排协议补充 1 名独立只读代码审查员 + Fixer 完成审改 LOOP；若本次确属纯调研或零代码改动，请向用户简要说明原因后即可正常结束（或在消息中附带 #skip-review）。'
+            '请补充独立只读审查，按编号交原作者返修并独立复审；若本次确属纯调研或零代码改动，请向用户简要说明原因后即可正常结束（或在消息中附带 #skip-review）。'
           ].join('\n');
 
           appendEvent({
@@ -247,7 +258,7 @@ export function handleStop(payload, ctx) {
   }
 
   // 门禁 1.5：日常非 Swarm 中大型实质改动独立审查兜底（自动避让活跃 Swarm 会话与在途 worker）
-  if (!silentSkippedGate && dailyReviewGateEnabled) {
+  if (!silentSkippedGate && !delivery?.ok && dailyReviewGateEnabled) {
     const children = getChildren();
     if ((children.runningNonMonitorWorkers || []).length === 0) {
       if (silentActive) {

@@ -1,4 +1,5 @@
 import './helpers/isolate-tiangong-home.mjs';
+import { attachReviewMember } from './helpers/review-member-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -363,8 +364,8 @@ test('v0.20 daily-review-stats 端到端记录与去重（拦截/通过/定向�
     env.addConv(c3);
     env.writeTranscript(c3, [
       { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, '/demo/src/e.mjs', 70),
-      makeReviewEntry(3)
+      makeEditEntry(2, 'src/e.mjs', 70),
+      ...attachReviewMember(env, c3, makeReviewEntry(3))
     ]);
     assert.equal(dispatchHookEvent('PreToolUse', {
       conversationId: c3,
@@ -378,9 +379,9 @@ test('v0.20 daily-review-stats 端到端记录与去重（拦截/通过/定向�
     env.addConv(c4);
     env.writeTranscript(c4, [
       { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, '/demo/src/f.mjs', 70),
-      makeReviewEntry(3),
-      makeEditEntry(4, '/demo/src/f.mjs', 6)
+      makeEditEntry(2, 'src/f.mjs', 70),
+      ...attachReviewMember(env, c4, makeReviewEntry(3), { path: 'src/f.mjs' }),
+      makeEditEntry(5, 'src/f.mjs', 6)
     ]);
     assert.equal(dispatchHookEvent('PreToolUse', {
       conversationId: c4,

@@ -67,7 +67,7 @@ node "<RELAY_CLI>" handoff --workspace "<项目绝对路径>"
 
 - 命令内部会自动校验单调防重锁（同一源会话绝不重复拉起两个新会话）、`maxHops` 防死循环上限、配额与工作区状态，调用原生 `CreateConversation` 创建同项目同模型新会话（首条 prompt 自动带固定宪章清单、蓝图/交接板路径，以及 `mode: "swarm"` 时的官方 `native_swarm/SKILL.md` 与 `swarm_pane/SKILL.md` 必读路径），并轮询 `GetConversation` 确认进入 `RUN_STATE_RUNNING`。
 - 核对命令输出 `ok: true` 及 `conversationId` 与 `runState` 后，向用户简要回报本棒成果与下一棒会话 ID，当前旧会话即可干净结束。
-- 若返回 `code: "LOW_QUOTA"` 或 `CREATE_FAILED`（附 `fallback: "handoff"`），**立即改走 `/handoff` 安全停机**，绝不强行绕过。
+- `LOW_QUOTA` 按 `/handoff` 安全停机。`CREATE_FAILED`、`HANDOFF_PENDING` 或超时不是未启动证明：先查原会话、阶段和登记，原参数再次调用只回查已投递的请求；不得重建计划、手动新开同一任务或强制重发。`HANDOFF_BINDING_INCOMPLETE` 表示已有新会话，须核对交接板和绑定，不得再创下一棒。只有明确确认新会话身份、项目及状态才按已交棒处理，空闲不是任务交付证据。
 
 ## 步骤 4：全工程收官或硬停止
 

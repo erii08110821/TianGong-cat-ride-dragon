@@ -1674,10 +1674,27 @@ function enforceFleetResponseBudget(payload, maxResponseBytes) {
 
 const blueprintScopeMetaBySnapshot = new WeakMap();
 
-/**
- * 读取指定会话的完整多 Agent 家族视图（支持从家族树任意节点锚定、15s TTL 缓存与 4MB 响应守卫，全链路 Fail-Open）
- */
-function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, skipSyncGitScope = false }) {
+// 复用编队现有成员快照。静默等待、长命令和未确认的缺失均不是卡死证据。
+export function observeBlueprintFleet(bp, members) {
+  const phase = getActiveBlueprintPhase(bp);
+  const waiting = bp.paused || bp.status === 'needs_confirmation';
+  const observations = [];
+  for (const wave of phase?.stages.build.waves || []) {
+    for (const slice of wave.slices) {
+      if (slice.status !== 'in_progress') continue;
+      const matches = members.filter(m => !m.isRoot && m.depth === 1 && m.agentName === slice.owner);
+      const live = matches.filter(m => !m.killed);
+      const state = waiting ? 'paused' : live.length > 1 ? 'duplicate' : !matches.length ? 'unconfirmed'
+        : !live.length ? 'retired_before_merge' : live[0].isRunning ? 'running' : 'waiting';
+      observations.push({ slice: slice.id, state, needsReconciliation: ['duplicate', 'retired_before_merge'].includes(state) });
+    }
+  }
+  return { mode: bp.orchestration, paused: Boolean(bp.paused), observations,
+    verifiedAuthors: phase?.checkpoint?.authors?.length || 0, verifiedReviewers: phase?.checkpoint?.reviewers?.length || 0,
+    repairs: phase?.checkpoint?.repairs || 0 };
+}
+
+function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, members, skipSyncGitScope = false }) {
   try {
     let workspaceRoot = '';
     const uris = Array.isArray(rootRow?.workspaceUris) ? rootRow.workspaceUris : [];
@@ -1691,7 +1708,7 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, skipSyncGi
     const bpPath = resolveBlueprintPath(rootId, { workspaceRoot, dataDir, now });
     if (!bpPath || !existsSync(bpPath)) return null;
     const bp = readBlueprint(bpPath);
-    if (!bp) return null;
+    if (!bp || (bp.orchestration && bp.activeConversationId !== rootId)) return null;
 
     const activePhase = getActiveBlueprintPhase(bp);
     const incompleteGates = getIncompleteBlueprintGates(bp).map((g) => g.stage);
@@ -1758,6 +1775,7 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, skipSyncGi
       envGaps: (bp.envCheck?.gaps || []).slice(0, 5),
       activePhaseId: activePhase?.id || '',
       incompleteGates,
+      ...(bp.orchestration ? { coordination: observeBlueprintFleet(bp, members) } : {}),
       scopeAudit,
       phases
     };
@@ -2041,7 +2059,7 @@ export function readSessionFleet(
     const anyDataTruncated = Boolean(messagesTruncated || members.some((m) => m.dataTruncated));
     const summary = buildFleetSummary(members, memberMetaById, anyDataTruncated);
     const blueprint = buildFleetBlueprintSnapshot(rootId, rootRow, {
-      dataDir,
+      dataDir, members,
       now: safeNow,
       skipSyncGitScope
     });

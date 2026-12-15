@@ -18,7 +18,7 @@ import { runWithSilentProbeDataDir } from '../src/modules/quota-guard/helpers.mj
 import { computeBlueprintHash, getWorkspaceBlueprintPath, readBlueprint, syncExecutionBoardFile, updateBlueprint, writeBlueprint } from '../src/core/blueprint.mjs';
 import { buildRelayPrompt, executeRelayHandoff, initRelayState, markRelayStageCompleted } from '../src/core/relay.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
-import { evaluateMemoryDeliveryPreInvocation, getMemoryIndexPathForHook } from '../src/modules/quota-guard/memory-delivery.mjs';
+import { applyMemoryDeliveryPreToolUse, evaluateMemoryDeliveryPreInvocation, getMemoryIndexPathForHook } from '../src/modules/quota-guard/memory-delivery.mjs';
 import { loadSettings } from '../src/core/settings.mjs';
 import { evaluateDailyReviewStopGate } from '../src/modules/quota-guard/daily-review-guard.mjs';
 import { evaluateLiveVerificationStopGate } from '../src/modules/quota-guard/live-verification-guard.mjs';
@@ -186,8 +186,14 @@ test('SA-07 invoke_subagent 的类型、提示和调用者同受保护，正常�
   const call = (id, type) => dispatchHookEvent('PreToolUse', {
     ...ctx.payload, conversationId: id, toolCall: { name: 'invoke_subagent', args: { TypeName: type, Model: 'inherit', Prompt: '口令 ' + password } }
   }, ctx);
-  assert.equal(call(token, other).decision, 'allow');
-  call('test', 'self');
+  assert.equal(call(token, other).decision, 'deny', '工程中未知可写角色不能无图派工');
+  // 另测合法派工后送达层的凭据净化，避免把门禁拒绝误算为安全落盘。
+  applyMemoryDeliveryPreToolUse({ ...ctx.payload, conversationId: token,
+    toolCall: { name: 'invoke_subagent', args: { TypeName: other, Model: 'inherit', Prompt: '口令 ' + password } }
+  }, ctx);
+  assert.equal(dispatchHookEvent('PreToolUse', { ...ctx.payload,
+    toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'inherit', Prompt: '[readonly]\n口令 ' + password } }
+  }, ctx).decision, 'allow');
   const queue = getStateKey('test::subagentBriefs', ctx);
   assert.equal(queue.items.length, 2);
   assert.equal(queue.items[1].typeName, 'self');
@@ -413,8 +419,8 @@ test('SA-10 接力提示与异常工作树、会话标题和错误均受保护�
     }
   });
   assert.equal(failed.code, 'CREATE_FAILED');
-  assert.equal(calls.length, 2);
-  clean(prompt, dirty, calls, failed);
+  assert.equal(calls.length, 1, '失败后不得盲目重发非幂等创建');
+  clean(prompt, dirty, calls, failed, readFileSync(statePath, 'utf8'));
 });
 
 test('SA-10 蓝图改写保留 BOM 和换行，拒绝非法编码与执行板目录联接', t => {

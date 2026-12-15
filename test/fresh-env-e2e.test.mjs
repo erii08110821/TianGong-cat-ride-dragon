@@ -440,7 +440,7 @@ test('验收①：没有 Claude 配置目录的全新环境，经真实入口全
   const swarm = runHook(env, 'PreToolUse', { hookEventName: 'PreToolUse', conversationId: 'fresh-c4', rootConversationId: 'fresh-c4', workspacePaths: [ws], lastUserInput: '派个 worker #skip-plan', toolCall: { name: 'swarm', args: { action: 'add', name: 'fixer-build', model: 'gemini-4-hydrogen-high', brief: '修复构建脚本，需要运行 node 命令检查 msbuild 输出。' } } });
   assert.equal(swarm.parsed.decision, 'allow');
   assert.ok(mentions(String(swarm.parsed.overwrite?.brief || ''), id), '蜂群派工补注');
-  const sub = runHook(env, 'PreToolUse', { hookEventName: 'PreToolUse', conversationId: 'fresh-c5', rootConversationId: 'fresh-c5', workspacePaths: [ws], lastUserInput: '派子代理', toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'inherit', Prompt: '运行 node 脚本检查 msbuild 构建输出' } } });
+  const sub = runHook(env, 'PreToolUse', { hookEventName: 'PreToolUse', conversationId: 'fresh-c5', rootConversationId: 'fresh-c5', workspacePaths: [ws], lastUserInput: '派子代理', toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'inherit', Prompt: '[readonly]\n运行 node 脚本检查 msbuild 构建输出' } } });
   assert.equal(sub.parsed.decision, 'allow');
   const child = runHook(env, 'PreInvocation', { hookEventName: 'PreInvocation', conversationId: 'fresh-c5-child', rootConversationId: 'fresh-c5', invocationNum: 0, initialNumSteps: 0, workspacePaths: [ws], lastUserInput: '' });
   assert.ok(mentions(injected(child), id), '子代理首轮精简版');

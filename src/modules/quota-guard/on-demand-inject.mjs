@@ -1,9 +1,9 @@
 /**
  * Quota Guard - PreInvocation 按需配置注入器
  *
- * 取代无条件的 SessionStart 全局广播，将动态配置按职责拆为四条按需通道：
- * 1. 通道 A（Swarm 实时配表）：仅在进入 /swarm 或活跃 Swarm 会话树时，于当轮模型推理前精准注入 1 次
- *    （按会话 ID + 配表指纹去重，会话中途修改面板配置可自动补推；普通单会话与无关子代理零打扰）
+ * 取代无条件的 SessionStart 全局广播，将动态配置按职责拆为五条按需通道：
+ * 1. 通道 A（Swarm 实时配表）：根据显式指令、活跃树、绑定蓝图或当前接力阶段唤醒；
+ *    按会话、角色、计划、阶段、配置及压缩代次去重，普通单会话与无关子代理零打扰。
  * 2. 通道 B（实机流程验证覆写声明）：常驻规则第 7 节默认开启且静默；仅非默认态或恢复开启时注入 1 行覆写声明
  * 3. 通道 C（日常代码审查护卫覆写声明）：默认双出口开启且静默；仅非默认态或恢复开启时注入 1 行覆写声明
  * 4. 通道 D（前端交互工艺 UI Craft）：仅顶层主会话生效；非前端/纯讨论/纯后端零注入零写盘，
@@ -16,20 +16,24 @@ import { redactCredentialsDeep } from '../../core/privacy-redact.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readQuotaSamples } from '../../core/antigravity-db.mjs';
 import { appendPendingSignal } from '../../core/friction-log.mjs';
 import { isThirdPartyModel } from '../../core/models.mjs';
 import { workspaceHash } from '../../core/workspace-key.mjs';
 import {
+  BLUEPRINT_STAGES,
+  computeBlueprintHash,
+  getActiveBlueprintPhase,
+  getBlueprintDispatchWindow,
   getBlueprintBinding,
   readBlueprint,
-  resolveBlueprintPath,
   resolveWorkspaceHintFromPayload
 } from '../../core/blueprint.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
-import { countTranscriptCompactions, getRelayBinding, readRelayState } from '../../core/relay.mjs';
+import { countTranscriptCompactions, getRelayBinding, getTargetNextStage, readRelayState } from '../../core/relay.mjs';
+import { hasUserDirective } from './escape-hatch.mjs';
 import { buildSwarmPlaybookAnchor } from './blueprint-guard.mjs';
 import {
   extractAppliedEditPathsFromGeneric,
@@ -57,7 +61,7 @@ import {
   isSculta3dPath
 } from './helpers.mjs';
 
-const SWARM_SLASH_RE = /(?:^|[\s(（【\[])\/swarm(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
+const NO_DELEGATION = /(?:单会话|单人完成|(?:禁(?:止)?|不要|不许|不得|不|别|勿|无需)\s*(?:派工|派人|分工|委派|开蜂群|(?:使用|用|开|启用|调用)?(?:子代理|子会话|蜂群|\s*\/swarm\b))|\b(?:no\s+(?:delegation|subagents?|swarm)|single[- ]session|do not delegate)\b)/i;
 const UI_CRAFT_SLASH_RE = /(?:^|[\s(（【\[])\/ui-craft(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
 const SCULTA_SLASH_RE = /(?:^|[\s(（【\[])\/sculta(?:-3d)?(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
 const UI_CRAFT_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
@@ -128,12 +132,9 @@ function hasFrontendPathToken(text) {
     .some((tok) => isFrontendUiPath(tok));
 }
 
-/**
- * 检测用户输入正文是否包含独立的 /swarm 斜杠指令（先剥离代码块与行内反引号防讨论误触发）
- */
+/** 只识别当轮用户直接发出的协作指令，明确禁止派工优先。 */
 export function hasSwarmSlashCommand(lastUserInput) {
-  if (typeof lastUserInput !== 'string' || !lastUserInput) return false;
-  return SWARM_SLASH_RE.test(stripCodeBlocksAndInlineCode(lastUserInput));
+  return hasUserDirective(lastUserInput, '/swarm', { veto: NO_DELEGATION });
 }
 
 function hasScultaPathToken(text) {
@@ -608,28 +609,45 @@ function isLowQuotaProtectedForUiCraft(conversationId, ctx, lastUserInput, quota
   }
 }
 
-function resolveBoundActiveBlueprint(conversationId, payload, ctx) {
+// 必须先有本地绑定，再定点读取计划。普通空闲会话不探测或迁移工作区文件。
+function matchesWorkspace(binding, payload) {
+  if (!binding?.workspaceRoot) return false;
+  const paths = Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [];
+  const roots = paths.filter(p => typeof p === 'string' && p.trim());
+  if (payload.workspaceRoot) roots.push(payload.workspaceRoot);
+  if (!roots.length && payload.cwd) roots.push(payload.cwd);
+  return !roots.length || roots.some(p => relative(binding.workspaceRoot, p) === '');
+}
+
+function ownsPlan(plan, binding, rootId) {
+  return plan && (!plan.activeConversationId || plan.activeConversationId === rootId) &&
+    (!plan.workspaceRoot || relative(binding.workspaceRoot, plan.workspaceRoot) === '');
+}
+
+/** 注入和日常审查共用同一份归属判定；待确认、暂停可提示，不代表接管。 */
+export function resolveBoundActiveBlueprint(rootId, payload, ctx) {
   try {
-    const { dataDir, now = Date.now() } = ctx;
-    const binding = getBlueprintBinding(conversationId, { dataDir, now });
-    const wsHint = resolveWorkspaceHintFromPayload(payload);
-    if (!binding && !wsHint) return null;
-    const bpPath = resolveBlueprintPath(conversationId, {
-      workspaceRoot: wsHint,
-      workspacePaths: payload?.workspacePaths,
-      cwd: payload?.cwd,
-      dataDir,
-      now
-    });
-    const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
-    if (!bp) return null;
-    if (bp.status !== 'ready' && bp.status !== 'executing' && bp.status !== 'needs_confirmation') return null;
-    if (bp.activeConversationId) {
-      if (bp.activeConversationId !== conversationId) return null;
-    } else if (!binding || binding.blueprintPath !== bpPath) {
-      return null;
-    }
+    const binding = getBlueprintBinding(rootId, ctx);
+    if (!matchesWorkspace(binding, payload)) return null;
+    const bp = readBlueprint(binding.blueprintPath);
+    if (!ownsPlan(bp, binding, rootId) || !['ready', 'executing', 'needs_confirmation'].includes(bp.status)) return null;
+    if (bp.orchestration && bp.activeConversationId !== rootId) return null;
     return bp;
+  } catch {
+    return null;
+  }
+}
+
+function resolveActiveSwarmRelay(rootId, payload, ctx) {
+  try {
+    if (ctx.settings.modules.quotaGuard.sessionRelay?.enabled === false) return null;
+    const binding = getRelayBinding(rootId, ctx);
+    if (!matchesWorkspace(binding, payload)) return null;
+    const rs = readRelayState(binding.statePath);
+    if (!ownsPlan(rs, binding, rootId) || !rs.enabled || rs.hardStopped || rs.mode !== 'swarm') return null;
+    const stage = getTargetNextStage(rs);
+    if (!stage || (stage.conversationId && stage.conversationId !== rootId)) return null;
+    return { path: binding.statePath, root: rs.rootConversationId, hop: rs.hopCount, id: stage.id, status: stage.status };
   } catch {
     return null;
   }
@@ -793,46 +811,34 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   };
   let uiInjectedByChannelA = false;
 
-  // 通道 A：Swarm 实时配表 + 次级手册与蓝图锚点（排除 monitor/narrator 及非 Swarm 子代理；仅 /swarm 指令、活跃 Swarm 会话或已绑定活跃蓝图/接力的主会话触发，压缩后自动重注防波间失忆）
+  // 通道 A：只有主会话可以显式启动。成员按宿主给出的根会话找计划，不执行派工文本里的指令。
   const eligibleForSwarmTable = !isMonitor && !isNarrator && (!isChild || selfKind === 'swarm_worker');
   if (eligibleForSwarmTable) {
-    const triggeredByCommand = hasSwarmSlashCommand(lastUserInput);
+    const rootId = isChild ? hierarchy.self.rootConversationId : conversationId;
+    const triggeredByCommand = !isChild && hasSwarmSlashCommand(lastUserInput);
     const stateKey = `${conversationId}::onDemandSwarmRoleTable`;
     const prev = getStateKey(stateKey, { dataDir, now });
-    let hasBoundActivePlan = false;
-    if (!isChild && !triggeredByCommand && !treeHasActiveSwarm) {
-      const bpBinding = getBlueprintBinding(conversationId, { dataDir, now });
-      if (bpBinding?.blueprintPath && existsSync(bpBinding.blueprintPath)) {
-        const bp = readBlueprint(bpBinding.blueprintPath);
-        if (bp && (bp.status === 'ready' || bp.status === 'executing' || bp.status === 'needs_confirmation')) {
-          hasBoundActivePlan = true;
-        }
-      }
-      if (!hasBoundActivePlan && prev) {
-        // 曾经注入过 Swarm 配表的接力会话，在波间全员退役后压缩恢复时继续重注
-        const relayBinding = getRelayBinding(conversationId, { dataDir, now });
-        if (relayBinding?.statePath && existsSync(relayBinding.statePath)) {
-          const rs = readRelayState(relayBinding.statePath);
-          if (rs && rs.enabled && !rs.hardStopped && rs.mode === 'swarm') {
-            hasBoundActivePlan = true;
-          }
-        }
-      }
-    }
-    const shouldInjectSwarm = isChild
-      ? triggeredByCommand
-      : (triggeredByCommand || treeHasActiveSwarm || hasBoundActivePlan);
-
-    if (shouldInjectSwarm) {
+    const activeBp = resolveBoundActiveBlueprint(rootId, payload, ctx);
+    // 接力默认模式也是 swarm，单独初始化不表示已选蜂群；只有已唤醒的会话才按接力阶段恢复。
+    const relay = !isChild && !activeBp && (prev || triggeredByCommand || treeHasActiveSwarm)
+      ? resolveActiveSwarmRelay(rootId, payload, ctx) : null;
+    const shouldInject = isChild ? treeHasActiveSwarm && activeBp : triggeredByCommand || treeHasActiveSwarm || activeBp || relay;
+    if (shouldInject) {
       const tableText = formatSwarmRoleTableText(settings);
-      const fingerprint = hashText(tableText);
-      const compactionCount = !isChild
-        ? countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now })
-        : 0;
-      const prevCompactions = Number(prev?.compactionCount || 0);
-      const compactedSinceLastInject = Boolean(prev) && !isChild && compactionCount > prevCompactions;
+      const phase = getActiveBlueprintPhase(activeBp);
+      const role = isChild ? `蜂群成员 ${hierarchy.self.agentName || ''}（仅按分工执行，不接管主会话）` : '主协调者';
+      // 不使用 updatedAt、活跃人数等易变噪声。只存摘要，不持久化阶段、模型输入或成员名。
+      const fingerprint = hashText(JSON.stringify([
+        rootId, role, tableText, qg.swarmWorkflow, relay,
+        activeBp && [activeBp.workspaceRoot, activeBp.id, computeBlueprintHash(activeBp), activeBp.paused,
+          activeBp.status, activeBp.relay.linked, phase?.id, phase?.status, BLUEPRINT_STAGES.map(key => phase?.stages[key]?.status),
+          !isChild && getBlueprintDispatchWindow(activeBp).map(s => s.id)]
+      ]));
+      const compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
+      const compactedSinceLastInject = Boolean(prev) && compactionCount > Number(prev.compactionCount || 0);
       if (!prev || prev.fingerprint !== fingerprint || compactedSinceLastInject) {
-        const playbookAnchor = !isChild ? buildSwarmPlaybookAnchor(payload, ctx) : '';
+        const playbookAnchor = buildSwarmPlaybookAnchor(payload, ctx, activeBp);
+        const roleLine = `- 当前角色：${role}${relay ? ` | 接力阶段：${relay.id} (${relay.status})` : ''}`;
         let uiHintLine = '';
         if (
           !isChild &&
@@ -840,7 +846,6 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
           qg?.uiCraft?.autoInjectEnabled !== false &&
           !hasEscapeHatch(lastUserInput, '#skip-ui-craft')
         ) {
-          const activeBp = resolveBoundActiveBlueprint(conversationId, payload, ctx);
           const uiScopes = collectBlueprintFrontendScopes(activeBp);
           if (uiScopes.length > 0 && !isLowQuotaUiExempt()) {
             const uiCraftPath = resolveUiCraftSkillPath();
@@ -855,7 +860,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
             markStateKey(uiKey, { preset, signal: 'swarm_blueprint', compactionCount, injectedAt: now }, { dataDir, now });
           }
         }
-        const combinedText = `${playbookAnchor ? `${tableText}\n\n${playbookAnchor}` : tableText}${uiHintLine}`;
+        const combinedText = `${tableText}\n${roleLine}\n\n${playbookAnchor}${uiHintLine}`;
         markStateKey(stateKey, { fingerprint, compactionCount }, { dataDir, now });
         const prefixNotice = compactedSinceLastInject
           ? `【天工压缩后锚点重注】检测到本会话已触发第 ${compactionCount} 次上下文压缩，重新注入 Swarm 配表、施工手册与蓝图路径：\n`

@@ -9,7 +9,7 @@
  *    - 严格要求独立审查子代理发生在实质改动之后，且 TypeName/Role/Prompt 明确具备审查意图（排除探索/查文档子代理与 browser/生图子代理）；
  *    - 审查后仅对已审文件做定向小修（未碰新实质文件且审后变动 < 行数阈值）自动放行，绝不陷入「审->修几行->再拦」死循环；
  *    - 同一写入锚点达到上限拦截次数（默认 2 次：第 2 次强化防敷衍提醒，第 3 次 Fail-Open 放行），绝不锁死用户。
- * 4. 精准避让：/swarm 活跃会话（自动让位于 Swarm 审改体系）、非顶层子会话、定时自动化、低配额保护区（防与禁新派死锁）、以及 #skip-review 逃生口均自动放行。
+ * 4. 精准避让：有归属的有效工程接管、非顶层子会话、定时自动化、低配额保护区（防与禁新派死锁）及用户 #skip-review。
  */
 
 import { redactCredentialText } from '../../core/privacy-redact.mjs';
@@ -20,11 +20,12 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { getAntigravityRoot, isAutomationHookPayload, readQuotaSamples } from '../../core/antigravity-db.mjs';
 import {
-  getBlueprintBinding,
-  readBlueprint,
-  resolveBlueprintPath,
-  resolveWorkspaceHintFromPayload
+  computeBlueprintHash,
+  getActiveBlueprintPhase,
+  resolveWorkspaceHintFromPayload,
+  validateBlueprint
 } from '../../core/blueprint.mjs';
+import { confirmReviewDelegations } from '../../core/blueprint-evidence.mjs';
 import { recordDailyReviewIntercept, recordDailyReviewOutcome } from '../../core/daily-review-stats.mjs';
 import { readInstalledVersion } from '../../core/updater.mjs';
 import { REPO_REL, resolveReviewChecklistPath } from '../../core/repo-tiangong.mjs';
@@ -48,7 +49,7 @@ import {
   unwrapBool,
   unwrapString
 } from './live-verification-guard.mjs';
-import { hasSwarmSlashCommand, resolveUiCraftSkillPath } from './on-demand-inject.mjs';
+import { resolveBoundActiveBlueprint, resolveUiCraftSkillPath } from './on-demand-inject.mjs';
 
 const DIRECT_WRITE_TOOLS = new Set([
   'edit_file',
@@ -68,7 +69,13 @@ const BATCH_EDIT_TOOLS = new Set([
 
 const EXCLUDED_REVIEW_SUBAGENT_TYPES = new Set(['browser', 'image-generator', 'image_generator']);
 const REVIEW_ROLE_RE = /(?:review(?:er)?|audit(?:or)?|bugbot|security[-_\s]?review|code[-_\s]?review|diff[-_\s]?review|审查|盲审|复核|暗病|隐患|体检|核验|自审)/i;
-const REVIEW_STRONG_PROMPT_RE = /(?:code[-_\s]?review|diff[-_\s]?review|blind[-_\s]?review|adversarial[-_\s]?review|review[-_\s]?checklist|security[-_\s]?audit|git\s+diff|审查(?:本次|代码|改动|变更|隐患|暗病)|独立(?:审查|盲审)|盲审|复核(?:改动|变更|代码)|排查(?:隐患|暗病))/i;
+const REVIEW_STRONG_PROMPT_RE = /(?:code[-_\s]?review|diff[-_\s]?review|blind[-_\s]?review|adversarial[-_\s]?review|review[-_\s]?checklist|security[-_\s]?audit|\b(?:re-?review|review|audit)\b.{0,36}\b(?:code|changes?|patch|diff|implementation|fixes)\b|审查(?:本次|代码|改动|变更|隐患|暗病)|独立(?:审查|盲审)|盲审|复审|复核(?:改动|变更|代码)|排查(?:隐患|暗病))/i;
+
+function hasReviewAssignment(text) {
+  if (/(?:无需|不是|不必|不要|不做|不需要)\s*(?:代码|独立)?(?:审查|复核|复审|盲审)/.test(text)) return false;
+  return REVIEW_STRONG_PROMPT_RE.test(text) ||
+    (/(?:审查|复核|核查|审计|检查|review|audit)/i.test(text) && /(?:改动|变更|代码|差异|回归|缺陷|漏洞|git\s+diff)/i.test(text));
+}
 
 function clampInt(val, min, max, fallback) {
   const n = Number(val);
@@ -316,15 +323,8 @@ function isQualifyingReviewSubagentCall(args) {
 
   const role = unwrapString(args.Role ?? args.role).trim();
   const prompt = unwrapString(args.Prompt ?? args.prompt).trim();
-  if (prompt.length < 20) return false;
-
-  if (REVIEW_ROLE_RE.test(typeName) || REVIEW_ROLE_RE.test(role)) {
-    return true;
-  }
-  if ((typeName === 'research' || typeName === 'self') && REVIEW_STRONG_PROMPT_RE.test(prompt)) {
-    return true;
-  }
-  return false;
+  if (prompt.length < 20 || !hasReviewAssignment(prompt)) return false;
+  return typeName === 'research' || typeName === 'self' || REVIEW_ROLE_RE.test(typeName) || REVIEW_ROLE_RE.test(role);
 }
 
 function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
@@ -468,7 +468,7 @@ function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
       recipient &&
       knownReviewSubagentIds instanceof Set &&
       knownReviewSubagentIds.has(recipient) &&
-      message.length >= 15
+      message.length >= 15 && hasReviewAssignment(message)
     ) {
       actions.push({ type: 'review', label: `re-review(${redactCredentialText(recipient).slice(0, 8)})` });
     }
@@ -513,7 +513,8 @@ export function analyzeCurrentTurnDailyReview(entries, {
   workspaceRoots = [],
   minSubstantiveFiles = 3,
   minChangedLines = 60,
-  knownReviewSubagentIds = new Set()
+  knownReviewSubagentIds = new Set(),
+  onReviewBatch
 } = {}) {
   const list = Array.isArray(entries) ? entries : [];
   let lastUserIdx = -1;
@@ -620,7 +621,10 @@ export function analyzeCurrentTurnDailyReview(entries, {
             });
           }
         } else if (act.type === 'review') {
-          reviews.push({ seq, stepIndex, label: act.label });
+          const args = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
+          reviews.push({ seq, stepIndex, label: act.label, at: Date.parse(entry.created_at),
+            role: unwrapString(args.Role ?? args.role).trim(), type: unwrapString(args.TypeName ?? args.typeName).toLowerCase(),
+            recipient: tc.name === 'send_message' ? unwrapString(args.Recipient ?? args.recipient) : '' });
         }
       }
     }
@@ -705,6 +709,10 @@ export function analyzeCurrentTurnDailyReview(entries, {
   }
 
   const latestReview = postStartReviews[postStartReviews.length - 1];
+  if (onReviewBatch) {
+    const lastBeforeReview = writes.findLast(w => w.seq < latestReview.seq);
+    onReviewBatch(turnEntries, postStartReviews.filter(r => r.seq > lastBeforeReview.seq), [...fileRawMap.values()]);
+  }
   if (latestReview.seq > lastWrite.seq) {
     return {
       hasSubstantiveWrite: true,
@@ -776,36 +784,13 @@ export function analyzeCurrentTurnDailyReview(entries, {
   };
 }
 
-function isSwarmManagedSession(payload, ctx, { hierarchy, children } = {}) {
-  const { dataDir, now = Date.now() } = ctx;
-  const lastUserInput = String(payload?.lastUserInput || '');
-  if (hasSwarmSlashCommand(lastUserInput)) return true;
-  if (hierarchy?.treeHasActiveSwarm) return true;
-  if (children?.hasNonMonitorWorker) return true;
-
-  const conversationId = String(payload?.conversationId || '');
-  if (!conversationId) return false;
-  const binding = getBlueprintBinding(conversationId, { dataDir, now });
-  const wsHint = resolveWorkspaceHintFromPayload(payload);
-  if (binding || wsHint) {
-    const bpPath = resolveBlueprintPath(conversationId, {
-      workspaceRoot: wsHint,
-      workspacePaths: payload?.workspacePaths,
-      cwd: payload?.cwd,
-      dataDir,
-      now
-    });
-    const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
-    if (
-      bp &&
-      (bp.status === 'ready' || bp.status === 'executing') &&
-      ((bp.activeConversationId && bp.activeConversationId === conversationId) ||
-        (!bp.activeConversationId && binding?.blueprintPath === bpPath))
-    ) {
-      return true;
-    }
-  }
-  return false;
+// 双出口只交给有效且归属一致的工程计划。显式入口、历史成员、仅调研均不构成接管。
+function isSwarmManagedSession(payload, ctx) {
+  const bp = resolveBoundActiveBlueprint(payload.conversationId, payload, ctx);
+  if (bp?.kind !== 'engineering' || bp.paused || !['ready', 'executing'].includes(bp.status)) return false;
+  if (!['pending', 'in_progress'].includes(getActiveBlueprintPhase(bp)?.status)) return false;
+  if ((bp.orchestration || bp.approvalHash) && bp.approvalHash !== computeBlueprintHash(bp)) return false;
+  return validateBlueprint(bp).ok;
 }
 
 function isLowQuotaProtected(conversationId, ctx) {
@@ -928,6 +913,9 @@ function buildDailyReviewGateReason({
     ? '【天工日常代码审查门禁·提交前拦截】拦截直接 git commit'
     : '【天工日常代码审查门禁·收尾兜底】拦截未经独立盲审直接收尾';
 
+  if (analysis.reasonCode === 'unverified_delegation') {
+    return header + '：仅有委托不能证明完成。先核对在途成员、实际读取和回报，禁止重复派工。核对本轮全部业务变更，缺口按文件分给原审查员补查，用 read_file 或 git diff 取证并向主会话回报。已有审查员优先点名补证；无法确认时列出未验证项，不要宣称通过。';
+  }
   const fileList = analysis.substantiveFiles.join('、') || '实质源码';
   const deltaSummary = analysis.reasonCode === 'modified_after_review'
     ? (analysis.postReviewNewFiles.length > 0
@@ -962,7 +950,7 @@ function buildDailyReviewGateReason({
   }
 
   lines.push(
-    '- 按变动类型派出 1–3 名正交对抗只读审查子代理（invoke_subagent, TypeName: "research", Model: "flash"，Role 含 Reviewer/Auditor/审查，Prompt 带改动文件清单与自检清单路径），重点交叉核查：状态机/并发/静默失败、与未改既有文件的耦合与宿主边界、规格符合度与测试反证。',
+    '- 按变动类型派出 1–3 名正交对抗只读审查子代理（invoke_subagent, TypeName: "research", Model: "flash"，Role 含 Reviewer/Auditor/审查，Prompt 给每人对应的变更路径、符号、公共契约和自检清单路径；合计覆盖全部变更，不重复整仓摸底，跨界风险交叉取证），重点交叉核查：状态机/并发/静默失败、与未改既有文件的耦合与宿主边界、规格符合度与测试反证。',
     '- 收到报告后由主会话逐条 read_file 核实并修复确认问题，重跑构建/单测后即可正常提交或收尾（单次跳过请在用户消息中附带 #skip-review）。'
   );
 
@@ -975,7 +963,7 @@ function buildDailyReviewGateReason({
   return lines.join('\n');
 }
 
-function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChildren } = {}) {
+function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) {
   const { settings, dataDir, appDataDir, now = Date.now() } = ctx;
   const qg = settings?.modules?.quotaGuard;
   const dr = qg?.dailyReview;
@@ -993,8 +981,7 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
   if (hierarchy?.self?.isChild) return null;
   if (hierarchy?.self?.isAutomation || isAutomationHookPayload(payload)) return null;
 
-  const children = typeof getChildren === 'function' ? getChildren() : null;
-  if (isSwarmManagedSession(payload, ctx, { hierarchy, children })) return null;
+  if (isSwarmManagedSession(payload, ctx)) return null;
 
   // 低配额保护区放行，避免与低配额禁新派子代理互相死锁
   if (isLowQuotaProtected(conversationId, ctx)) return null;
@@ -1012,13 +999,23 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
   const minChangedLines = clampInt(dr.minChangedLines, 10, 5000, 60);
   const maxIntercepts = clampInt(dr.maxInterceptsPerBatch, 1, 5, 2);
 
+  let batch;
   const analysis = analyzeCurrentTurnDailyReview(entries, {
+    onReviewBatch: (entries, requests, changedFiles) => { batch = { entries, requests, changedFiles }; },
     proposalPath: exitKind === 'stop' ? confirmedProposalPath(conversationId, hierarchy?.self?.projectId, { dataDir, now }) : '',
     workspaceRoots: [payload.cwd, payload.workspaceRoot, ...(Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [])],
     minSubstantiveFiles,
     minChangedLines,
     knownReviewSubagentIds
   });
+
+  if (!skippedByTag && ['reviewed','targeted_fix_after_review'].includes(analysis.reasonCode)) {
+    if (!batch || !confirmReviewDelegations({ ...batch, conversationId, appDataDir,
+        workspaceRoot: resolveWorkspaceHintFromPayload(payload) })) {
+      analysis.needsReview = true;
+      analysis.reasonCode = 'unverified_delegation';
+    }
+  }
 
   const recordOutcomeOnce = (outcome) => {
     const anchor = analysis.writeAnchor || 'none';
@@ -1187,15 +1184,15 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
 /**
  * 出口 A：PreToolUse -> run_command(git commit) 日常代码审查拦截门禁
  */
-export function evaluateDailyReviewCommitGate(payload, args, ctx, { getHierarchy, getChildren } = {}) {
+export function evaluateDailyReviewCommitGate(payload, args, ctx, { getHierarchy } = {}) {
   const commandText = unwrapString(args?.CommandLine ?? args?.command ?? args?.cmd);
   if (!isGitCommitCommand(commandText)) return null;
-  return evaluateDailyReviewCore('commit', payload, ctx, { getHierarchy, getChildren });
+  return evaluateDailyReviewCore('commit', payload, ctx, { getHierarchy });
 }
 
 /**
  * 出口 B：Stop 日常代码审查兜底门禁（覆盖改完不 commit 直接收尾）
  */
-export function evaluateDailyReviewStopGate(payload, ctx, { getHierarchy, getChildren } = {}) {
-  return evaluateDailyReviewCore('stop', payload, ctx, { getHierarchy, getChildren });
+export function evaluateDailyReviewStopGate(payload, ctx, { getHierarchy } = {}) {
+  return evaluateDailyReviewCore('stop', payload, ctx, { getHierarchy });
 }

@@ -10,15 +10,18 @@
  */
 
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { dirname, join, relative, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { readFileSyncWithRetry } from './atomic-fs.mjs';
 import { cleanPlanRecord, readPlanJson, requirePlanTarget, withPlanFileLock } from './plan-file.mjs';
 import { safeSignalIdentifier } from './friction-log.mjs';
-import { detectCredentialLabel, redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
+import { detectCredentialLabel, redactCredentialText } from './privacy-redact.mjs';
 import {
   getAntigravityRoot,
   isSwarmSystemRoleName,
+  readConversationSummaries,
   readLatestGeneration,
   readQuotaSamples
 } from './antigravity-db.mjs';
@@ -216,6 +219,14 @@ export function sanitizeRelayState(raw) {
     rootConversationId: String(raw.rootConversationId || '').trim(),
     hopCount: Math.max(0, Math.floor(Number(raw.hopCount ?? hops.length) || 0)),
     hops,
+    ...(raw.pendingHandoff ? { pendingHandoff: {
+      nonce: String(raw.pendingHandoff.nonce || ''),
+      source: String(raw.pendingHandoff.source || ''),
+      stageId: String(raw.pendingHandoff.stageId || ''),
+      fingerprint: String(raw.pendingHandoff.fingerprint || ''),
+      toConversationId: String(raw.pendingHandoff.toConversationId || ''),
+      at: Number(raw.pendingHandoff.at || 0)
+    } } : {}),
     hardStopped: Boolean(raw.hardStopped),
     hardStopReason: String(raw.hardStopReason || '').trim(),
     updatedAt: Number(raw.updatedAt || 0) || 0
@@ -234,7 +245,10 @@ export function readRelayState(statePath) {
 export function writeRelayState(statePath, state) {
   const sanitized = sanitizeRelayState(state);
   if (!sanitized) throw new Error('无效的接力状态对象');
-  withPlanFileLock(statePath, (write) => write(sanitized));
+  withPlanFileLock(statePath, (write, old) => {
+    if (old && JSON.parse(old)?.pendingHandoff) throw new Error('接力请求尚待核实，不可覆盖原登记。');
+    write(sanitized);
+  });
   return sanitized;
 }
 
@@ -342,9 +356,20 @@ export function markRelayStageCompleted({
     throw new Error('未找到接力状态文件 .tiangong/relay-state.json');
   }
 
+  if (syncBlueprint !== false) {
+    const state = readRelayState(resolvedPath);
+    const target = state?.workspaceRoot && getRepoTiangongPath(state.workspaceRoot, 'blueprint');
+    if (target && existsSync(target)) {
+      const plan = readPlanJson(target);
+      if (plan?.orchestration && plan.status !== 'abandoned' && plan.status !== 'completed') {
+        throw new Error('当前阶段由工程蓝图接管，请通过 blueprint-cli advance --stage land 先完成验收');
+      }
+    }
+  }
   let completedStage = null;
   const nextState = updateRelayState(resolvedPath, (cur) => {
     if (!cur) return null;
+    if (cur.pendingHandoff) throw new Error('接力投递待核实，先回查新会话，不能越过阶段边界。');
     const target = stageId
       ? cur.stages.find((s) => s.id === safeSignalIdentifier(stageId))
       : (cur.stages.find((s) => s.status === 'in_progress') || cur.stages.find((s) => s.status === 'pending'));
@@ -548,6 +573,26 @@ export function getTargetNextStage(state) {
   return inProgress || incomplete[0];
 }
 
+// 编排的换棒窗口仅在上一阶段已验收、下一阶段尚未派工时打开；压缩本身不能开启窗口。
+function atBlueprintBoundary(state, conversationId) {
+  try {
+    const file = state.workspaceRoot && getRepoTiangongPath(state.workspaceRoot, 'blueprint');
+    if (!file || !existsSync(file)) return true;
+    const bp = readPlanJson(file);
+    if (!bp?.orchestration) return true;
+    if (bp.status !== 'executing' || bp.paused || !bp.relay?.linked || !conversationId ||
+        bp.activeConversationId !== conversationId || state.activeConversationId !== conversationId) return false;
+    const target = getTargetNextStage(state);
+    const i = bp.phases.findIndex(p => p.id === target?.id);
+    if (i <= 0 || state.hops.some(h => h.toConversationId === conversationId && h.stageId === target.id)) return false;
+    const previous = bp.phases[i - 1];
+    const current = bp.phases[i];
+    return previous.status === 'completed' && previous.checkpoint?.reviewers?.length > 0 &&
+      previous.stages.land.status === 'completed' && current.status === 'in_progress' &&
+      current.stages.freeze.status === 'pending' && current.stages.build.waves.every(w => w.slices.every(s => s.status === 'pending'));
+  } catch { return false; }
+}
+
 function checkQuotaBlockedForRelay(settings, { quotaSamplesPath, dataDir, appDataDir, now }) {
   const qg = settings?.modules?.quotaGuard;
   if (!qg?.quota?.enabled) return { blocked: false, reason: '' };
@@ -673,6 +718,11 @@ export function evaluateRelayReadiness(conversationId, {
       lastCompletedStage,
       metrics
     };
+  }
+
+  if (!atBlueprintBoundary(state, effectiveConvId)) {
+    return { active: true, shouldRelay: false, blockedBy: 'blueprint_in_progress', reasons: [],
+      statePath: resolvedPath, state, targetStage, lastCompletedStage, metrics };
   }
 
   if (includeQuotaCheck) {
@@ -902,7 +952,9 @@ async function callConversationApi(lsAddress, csrfToken, method, body, fetchImpl
       'Connect-Protocol-Version': '1',
       'x-antigravity-csrf-token': csrfToken
     },
-    body: JSON.stringify(body)
+    body: JSON.stringify(body),
+    redirect: 'error',
+    signal: AbortSignal.timeout(15000)
   });
   const text = await res.text();
   let json = null;
@@ -912,6 +964,16 @@ async function callConversationApi(lsAddress, csrfToken, method, body, fetchImpl
     // 保留原文便于排错
   }
   return { ok: res.ok, status: res.status, text, json };
+}
+
+function findIssuedHandoff(ticket, projectId, workspaceRoot, appDataDir) {
+  if (!projectId || !/^[0-9a-f-]{36}$/.test(ticket.nonce) || !ticket.at) return '';
+  const candidates = readConversationSummaries({ appDataDir, sinceModifiedMs: ticket.at - 2000 }).filter(row => {
+    if (row.parentConversationId || row.projectId !== projectId || row.conversationId === ticket.source ||
+        !row.title.endsWith('[' + ticket.nonce + ']') || row.workspaceUris?.length !== 1) return false;
+    try { return !relative(workspaceRoot, fileURLToPath(row.workspaceUris[0])); } catch { return false; }
+  });
+  return candidates.length === 1 && isSafeConversationId(candidates[0].conversationId) ? candidates[0].conversationId : '';
 }
 
 function sleep(ms) {
@@ -999,6 +1061,10 @@ export async function executeRelayHandoff({
     };
   }
 
+  if (!atBlueprintBoundary(state, effectiveConvId)) {
+    return { ok: false, code: 'BLUEPRINT_IN_PROGRESS', message: '当前不在已验收的阶段边界，先核对蓝图归属、暂停状态和在途成员。' };
+  }
+
   // 4) 配额硬门禁
   if (!forceQuota) {
     const quotaGate = checkQuotaBlockedForRelay(resolvedSettings, { quotaSamplesPath, dataDir, appDataDir, now });
@@ -1080,60 +1146,74 @@ export async function executeRelayHandoff({
   };
   if (projectId) createPayload.projectId = projectId;
 
-  // 9) 调用 CreateConversation（网络瞬断自动重试 1 次）
-  let createRes = null;
-  let lastError = '';
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
+  // 先在计划锁内独占投递，再离锁调用非幂等接口。连接断开不表示宿主没有受理。
+  const pending = (message = '接力请求尚未核实，请仅回查原请求；不要重建计划或另开同一任务。') =>
+    ({ ok: false, code: 'HANDOFF_PENDING', message });
+  const fingerprint = createHash('sha256').update(JSON.stringify([state.workspaceRoot, effectiveConvId,
+    projectId, targetStage.id, baselineCommit, targetModel, state.hopCount, state.acceptanceCriteria])).digest('hex');
+  const ticket = state.pendingHandoff || { nonce: randomUUID(), source: effectiveConvId,
+    stageId: targetStage.id, fingerprint, toConversationId: '', at: now };
+  if (ticket.fingerprint !== fingerprint || ticket.source !== effectiveConvId || ticket.stageId !== targetStage.id ||
+      (state.activeConversationId && state.activeConversationId !== effectiveConvId)) return pending();
+  // 工程内状态可编辑，不能据它单独认领任意宿主会话。独立本机索引只存本次绑定摘要。
+  const receiptKey = (effectiveConvId || 'relay') + '::handoff::' + fingerprint.slice(0, 24);
+  const stamp = id => createHash('sha256').update(JSON.stringify([ticket.nonce, ticket.at, fingerprint, id, state.conversationGroupId])).digest('hex');
+  const local = getStateKey(receiptKey, { dataDir, now });
+  if ((state.pendingHandoff && local?.receipt !== stamp(ticket.toConversationId)) || (!state.pendingHandoff && local)) return pending();
+  const owns = cur => cur?.enabled && !cur.hardStopped && cur.activeConversationId === state.activeConversationId &&
+    cur.hopCount === state.hopCount && getTargetNextStage(cur)?.id === targetStage.id &&
+    cur.workspaceRoot === state.workspaceRoot && cur.pendingHandoff?.nonce === ticket.nonce &&
+    cur.pendingHandoff.fingerprint === fingerprint;
+  const matchesReceipt = (actual, id) => Boolean(actual && actual.id === id &&
+    (!actual.metadata?.rootConversationId || actual.metadata.rootConversationId === id) &&
+    (!actual.metadata?.projectId || actual.metadata.projectId === projectId) &&
+    (!actual.projectId || actual.projectId === projectId) && (!actual.modelId || actual.modelId === targetModel));
+  let newConvId = ticket.toConversationId;
+  let confirmedRunState = '';
+  if (!state.pendingHandoff) {
+    const reserved = updateRelayState(resolvedPath, cur => {
+      if (!cur || cur.pendingHandoff || JSON.stringify(cur) !== JSON.stringify(state)) return null;
+      if (!markStateKey(receiptKey, { receipt: stamp('') }, { dataDir, now })) return null;
+      cur.pendingHandoff = ticket;
+      return cur;
+    });
+    if (!reserved) return pending();
+    createPayload.title = title + ' [' + ticket.nonce + ']';
+    let res;
     try {
-      createRes = await callConversationApi(lsAddress, csrfToken, 'CreateConversation', createPayload, fetchImpl);
-      if (createRes.ok) break;
-      const errorText = createRes.json ? JSON.stringify(redactCredentialsDeep(createRes.json).value) : redactCredentialText(createRes.text);
-      lastError = `HTTP ${createRes.status}: ${errorText.slice(0, 200)}`;
-    } catch (err) {
-      lastError = redactCredentialText(err?.message || String(err));
+      res = await callConversationApi(lsAddress, csrfToken, 'CreateConversation', createPayload, fetchImpl);
+    } catch { return pending(); }
+    if (!res.ok) {
+      return { ok: false, code: 'CREATE_FAILED', message: '创建返回 HTTP ' + res.status + '，保留本次登记。仅回查，不自动重发。' };
     }
-    if (attempt < 2) await sleepImpl(500);
+    const actual = res.json?.conversation || res.json;
+    newConvId = String(actual?.id || '').trim();
+    if (!matchesReceipt(actual, newConvId)) return pending();
+    confirmedRunState = String(actual.state?.runState || '');
+  } else if (!newConvId) {
+    newConvId = findIssuedHandoff(ticket, projectId, state.workspaceRoot, appDataDir);
   }
-
-  const newConvId = createRes?.ok
-    ? String(createRes.json?.conversation?.id || createRes.json?.id || '').trim()
-    : '';
-  if (!newConvId || detectCredentialLabel(newConvId)) {
-    const sandboxHint = /ECONNREFUSED|EPERM|EACCES|ENETUNREACH|fetch failed|network|socket|timeout|aborted/i.test(lastError)
-      ? '；若已开启 Antigravity v2.39+ 终端沙箱网络隔离，本机环回（localhost）连接可能被拦截，请检查沙箱网络放行设置或在非隔离终端执行'
-      : '';
-    return {
-      ok: false,
-      code: 'CREATE_FAILED',
-      fallback: 'handoff',
-      message: `CreateConversation 调用失败（${lastError || '未返回新会话 ID'}${sandboxHint}），请改走 /handoff 手动交接。`
-    };
-  }
-
-  // 可选：归组到同一 conversationGroupId（若已配置）
-  if (state.conversationGroupId) {
-    try {
-      await callConversationApi(lsAddress, csrfToken, 'UpdateConversation', {
-        conversationId: newConvId,
-        annotations: { conversationGroupId: state.conversationGroupId }
-      }, fetchImpl);
-    } catch {
-      // 分组失败不影响主接力
-    }
-  }
+  if (!newConvId || newConvId === effectiveConvId || !isSafeConversationId(newConvId) || detectCredentialLabel(newConvId)) return pending();
+  if (!ticket.toConversationId && !updateRelayState(resolvedPath, cur => {
+    if (!owns(cur) || (cur.pendingHandoff.toConversationId && cur.pendingHandoff.toConversationId !== newConvId)) return null;
+    if (!markStateKey(receiptKey, { receipt: stamp(newConvId) }, { dataDir, now })) return null;
+    cur.pendingHandoff.toConversationId = newConvId;
+    return cur;
+  })) return pending();
 
   // 10) 回查 GetConversation 确认真正进入运行态（或已平稳执行完首轮）
-  let confirmedRunState = String(createRes.json?.conversation?.state?.runState || '');
   const timeoutSec = Math.max(3, Math.min(60, Number(sr.confirmRunningTimeoutSec || 15)));
   const maxPolls = Math.max(1, Math.ceil(timeoutSec));
   if (confirmedRunState !== 'RUN_STATE_RUNNING') {
     for (let i = 0; i < maxPolls; i += 1) {
-      await sleepImpl(1000);
+      if (i > 0) await sleepImpl(1000);
       try {
         const getRes = await callConversationApi(lsAddress, csrfToken, 'GetConversation', {
           conversationId: newConvId
         }, fetchImpl);
-        const rs = String(getRes.json?.state?.runState || getRes.json?.conversation?.state?.runState || '');
+        const actual = getRes.json?.conversation || getRes.json;
+        if (!getRes.ok || !matchesReceipt(actual, newConvId)) return pending();
+        const rs = String(actual.state?.runState || '');
         if (rs) confirmedRunState = rs;
         if (rs === 'RUN_STATE_RUNNING' || rs === 'RUN_STATE_IDLE') break;
       } catch {
@@ -1143,8 +1223,10 @@ export async function executeRelayHandoff({
   }
 
   // 11) 原子写回状态锁 + 绑定新会话 + 审计事件
-  updateRelayState(resolvedPath, (cur) => {
-    if (!cur) return null;
+  if (!['RUN_STATE_RUNNING', 'RUN_STATE_IDLE'].includes(confirmedRunState) || !atBlueprintBoundary(state, effectiveConvId)) return pending();
+  const adopted = updateRelayState(resolvedPath, (cur) => {
+    if (!owns(cur) || cur.pendingHandoff.toConversationId !== newConvId) return null;
+    delete cur.pendingHandoff;
     cur.activeConversationId = newConvId;
     cur.hopCount = Number(cur.hopCount || 0) + 1;
     cur.hops.push({
@@ -1165,6 +1247,7 @@ export async function executeRelayHandoff({
     return cur;
   });
 
+  if (!adopted) return pending('交棒期间原计划已变化，保留投递记录，先核对状态和新成员。');
   bindRelayConversation(newConvId, state.workspaceRoot, {
     statePath: resolvedPath,
     dataDir,
@@ -1178,6 +1261,8 @@ export async function executeRelayHandoff({
       withPlanFileLock(bpPath, (write, rawBp) => {
         if (!rawBp) return;
         const parsedBp = cleanPlanRecord(JSON.parse(rawBp));
+        if (parsedBp?.orchestration && (parsedBp.paused || parsedBp.status !== 'executing' ||
+            parsedBp.activeConversationId !== state.activeConversationId)) throw new Error('蓝图归属或状态已变化');
         if (parsedBp && typeof parsedBp === 'object') {
           parsedBp.activeConversationId = newConvId;
           parsedBp.updatedAt = now;
@@ -1190,7 +1275,20 @@ export async function executeRelayHandoff({
       }, { dataDir, now });
     }
   } catch {
-    // 蓝图交棒绑定失败 Fail-Open，不影响主接力
+    return { ok: false, code: 'HANDOFF_BINDING_INCOMPLETE', conversationId: newConvId,
+      message: '新会话已启动，蓝图绑定未完成，先对账修复归属，禁止再次创建。' };
+  }
+
+  // 可选：归组到同一 conversationGroupId（若已配置）
+  if (state.conversationGroupId) {
+    try {
+      await callConversationApi(lsAddress, csrfToken, 'UpdateConversation', {
+        conversationId: newConvId,
+        annotations: { conversationGroupId: state.conversationGroupId }
+      }, fetchImpl);
+    } catch {
+      // 分组失败不影响主接力
+    }
   }
 
   appendEvent({

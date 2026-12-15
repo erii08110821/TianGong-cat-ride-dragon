@@ -193,7 +193,7 @@ function handleLockConflict(err, lockPath, staleMs, deadline, permissionStreak) 
     }
     // 锁刚被释放（missing）或暂时查不到（unknown）：同样短暂等待后重试
     if (Date.now() >= deadline) {
-      throw new Error(`获取文件锁超时：${lockPath}`);
+      throw Object.assign(new Error(`获取文件锁超时：${lockPath}`), { code: 'ELOCKTIMEOUT' });
     }
     sleepSyncMs(8 + (randomBytes(1)[0] % 10));
     return permissionStreak;
@@ -217,7 +217,17 @@ function handleLockConflict(err, lockPath, staleMs, deadline, permissionStreak) 
  *   不空转等到超时；不跟随锁路径上的链接创建或删除文件
  * - 创建锁时报权限错误而锁路径并不存在（目录不可写），连续几次即放弃，不等满超时
  */
-export function withFileLockSync(lockPath, fn, { timeoutMs = 1500, staleMs = 15000 } = {}) {
+export function withFileLockSync(lockPath, fn, options) {
+  const release = acquireFileLockSync(lockPath, options);
+  try {
+    return fn();
+  } finally {
+    release();
+  }
+}
+
+// 跨异步生命周期的持有者须在启动失败和正常关闭两条路径释放。旧释放器只认本代 nonce。
+export function acquireFileLockSync(lockPath, { timeoutMs = 1500, staleMs = 15000 } = {}) {
   // 限时送达通常已有状态目录且锁不存在。省去重复建目录与正常缺锁的异常构造。
   const parent = dirname(lockPath);
   const owner = tempOwner(lockPath);
@@ -277,11 +287,7 @@ export function withFileLockSync(lockPath, fn, { timeoutMs = 1500, staleMs = 150
     break;
   }
 
-  try {
-    return fn();
-  } finally {
-    releaseFileLock(lockPath, nonce);
-  }
+  return () => releaseFileLock(lockPath, nonce);
 }
 
 function releaseFileLock(lockPath, nonce) {

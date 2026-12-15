@@ -363,7 +363,7 @@ test('会话状态写不进去时：开局补注不注入（记不住「已补�
   mkdirSync(getStatePath(env.dataDir, `${parent}::memoryDelivery`), { recursive: true });
   const tu = dispatchHookEvent('PreToolUse', {
     conversationId: parent, rootConversationId: parent, workspacePaths: [env.ws], lastUserInput: '派个子代理',
-    toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'inherit', Prompt: '执行 node -e 脚本核对' } }
+    toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'inherit', Prompt: '[readonly]\n执行 node -e 脚本核对' } }
   }, env.opts(now));
   assert.equal(tu.decision, 'allow');
   const child = dispatchHookEvent('PreInvocation', { conversationId: 'conv-child-dir', rootConversationId: parent, workspacePaths: [env.ws], invocationNum: 0, initialNumSteps: 0, lastUserInput: '' }, env.opts(now + 10));

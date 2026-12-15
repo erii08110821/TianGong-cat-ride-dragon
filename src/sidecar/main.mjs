@@ -10,7 +10,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
+import { acquireFileLockSync, atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { readConversationSummaries, readQuotaHistory } from '../core/antigravity-db.mjs';
 import {
   DEFAULT_ANCHOR_THROTTLE_MS,
@@ -63,7 +63,7 @@ import { hydrateRuntimePricing, refreshPricingCache, startPricingSync } from '..
 import { createReminderEngine } from '../core/reminder-engine.mjs';
 import { getPluginDataDir, getSettingsPath, loadSettings } from '../core/settings.mjs';
 import { getUpdateStatePath, readInstalledVersion, reconcileReleaseNotesState } from '../core/updater.mjs';
-import { getRuntimeDir, pruneStaleRuntimeRecords } from '../core/sidecar-client.mjs';
+import { getRuntimeDir, listLiveRuntimeRecords, pruneStaleRuntimeRecords } from '../core/sidecar-client.mjs';
 import { startQuotaSampler } from '../core/quota-sampler.mjs';
 import { startCacheMonitor } from '../core/cache-monitor.mjs';
 import { startContextLedgerMonitor } from '../core/context-ledger.mjs';
@@ -75,7 +75,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.27.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.28.0';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 const DEFAULT_EVOLUTION_MERGE_INTERVAL_MS = 60 * 1000;
 const DEFAULT_EVOLUTION_COLLECT_INTERVAL_MS = 5 * 60 * 1000;
@@ -1541,6 +1541,28 @@ function resolveDefaultPluginRoot() {
  */
 export async function startSidecar(options = {}) {
   const dataDir = getPluginDataDir(options.dataDir);
+  const runtimeDir = getRuntimeDir(dataDir);
+  let release;
+  try {
+    release = acquireFileLockSync(join(runtimeDir, 'sidecar.lock'), { timeoutMs: 0 });
+  } catch (err) {
+    if (err.code !== 'ELOCKTIMEOUT') throw err;
+  }
+  if (release) {
+    try {
+      pruneStaleRuntimeRecords(runtimeDir, { currentPid: process.pid });
+      // 更新前的旧版没有寿命锁。已有存活登记时不抢服务，不依据健康探测超时接管。
+      if (!listLiveRuntimeRecords(dataDir).length) return await startOwnedSidecar(options, dataDir, release);
+    } catch (err) {
+      release();
+      throw err;
+    }
+    release();
+  }
+  return { standby: true, shutdown: async () => ({ stopped: true, reason: 'standby' }) };
+}
+
+async function startOwnedSidecar(options, dataDir, release) {
   const pluginRoot = options.pluginRoot || resolveDefaultPluginRoot();
   const version = typeof options.version === 'string' && options.version
     ? options.version
@@ -1560,8 +1582,6 @@ export async function startSidecar(options = {}) {
   } catch {
     // Windows 等不支持 POSIX mode 的文件系统忽略 chmod 异常
   }
-  pruneStaleRuntimeRecords(runtimeDir, { currentPid: process.pid });
-
   let currentSettings = loadSettings({ dataDir });
   let lastSettingsFingerprint = readFileFingerprint(settingsPath);
   reconcileReleaseNotesState({
@@ -1838,48 +1858,54 @@ export async function startSidecar(options = {}) {
     ...(options.controlServerOptions || {})
   });
 
-  const startedControl = await controlServer.start(options.port || 0);
-  runtimeFile = join(runtimeDir, `${process.pid}-${randomUUID()}.json`);
-  writeRuntimeRecord(runtimeFile, {
-    id: SIDECAR_ID,
-    pid: process.pid,
-    version,
-    port: startedControl.port,
-    token: startedControl.token,
-    startedAt: Date.now()
-  });
+  let startedControl;
+  try {
+    startedControl = await controlServer.start(options.port || 0);
+    runtimeFile = join(runtimeDir, `${process.pid}-${randomUUID()}.json`);
+    writeRuntimeRecord(runtimeFile, {
+      id: SIDECAR_ID,
+      pid: process.pid,
+      version,
+      port: startedControl.port,
+      token: startedControl.token,
+      startedAt: Date.now()
+    });
 
-  cdpBridge.start();
-  if (evolutionMaintainer) {
-    evolutionMaintainer.start();
-  }
-  if (reminderEngine) {
-    reminderEngine.start();
-  }
-
-  settingsTimer = setInterval(() => {
-    const nextFingerprint = readFileFingerprint(settingsPath);
-    if (nextFingerprint !== lastSettingsFingerprint) {
-      lastSettingsFingerprint = nextFingerprint;
-      void reloadSettings().catch(() => {
-        // 定时重载异常忽略，下一周期重试
-      });
+    cdpBridge.start();
+    if (evolutionMaintainer) {
+      evolutionMaintainer.start();
     }
-    const nextUpdateFingerprint = readFileFingerprint(updateStatePath);
-    if (nextUpdateFingerprint !== lastUpdateStateFingerprint) {
-      const reconciled = reconcileReleaseNotesState({
-        dataDir,
-        pluginRoot,
-        currentVersion: readInstalledVersion(pluginRoot, version)
-      });
-      lastUpdateStateFingerprint = readFileFingerprint(updateStatePath);
-      if (cdpBridge) {
-        void cdpBridge.broadcastEvent('update-state-changed', { updateState: reconciled });
+    if (reminderEngine) {
+      reminderEngine.start();
+    }
+
+    settingsTimer = setInterval(() => {
+      const nextFingerprint = readFileFingerprint(settingsPath);
+      if (nextFingerprint !== lastSettingsFingerprint) {
+        lastSettingsFingerprint = nextFingerprint;
+        void reloadSettings().catch(() => {
+          // 定时重载异常忽略，下一周期重试
+        });
       }
+      const nextUpdateFingerprint = readFileFingerprint(updateStatePath);
+      if (nextUpdateFingerprint !== lastUpdateStateFingerprint) {
+        const reconciled = reconcileReleaseNotesState({
+          dataDir,
+          pluginRoot,
+          currentVersion: readInstalledVersion(pluginRoot, version)
+        });
+        lastUpdateStateFingerprint = readFileFingerprint(updateStatePath);
+        if (cdpBridge) {
+          void cdpBridge.broadcastEvent('update-state-changed', { updateState: reconciled });
+        }
+      }
+    }, settingsPollMs);
+    if (typeof settingsTimer.unref === 'function') {
+      settingsTimer.unref();
     }
-  }, settingsPollMs);
-  if (typeof settingsTimer.unref === 'function') {
-    settingsTimer.unref();
+  } catch (error) {
+    await shutdown('startup-failed');
+    throw error;
   }
 
   async function shutdown(reason = 'manual') {
@@ -1988,7 +2014,8 @@ export async function startSidecar(options = {}) {
         }
       }
 
-      if (exitProcess) {
+      release();
+      if (exitProcess && reason !== 'startup-failed') {
         process.exit(0);
       }
       return { stopped: true, reason };
@@ -2051,8 +2078,24 @@ function isDirectEntry() {
   return false;
 }
 
+// AG 对 sidecar 配置 restart_policy=always。重复入口留在无业务副作用的待命态，
+// 不主动退出现有实例，也不在持有者仍存活时反复启动采集、CDP 和更新器。
+async function runSidecarEntry() {
+  const entry = fileURLToPath(import.meta.url);
+  const original = readFileFingerprint(entry);
+  let waiting = false;
+  for (;;) {
+    if (waiting && readFileFingerprint(entry) !== original) return; // 包已变化，由宿主重拉新版本
+    const instance = await startSidecar({ exitProcess: true });
+    if (!instance.standby) return;
+    if (!waiting) process.stderr.write('[TianGong Sidecar] 同目录已有运行实例，当前进程待命。\n');
+    waiting = true;
+    await new Promise(resolve => setTimeout(resolve, DEFAULT_SETTINGS_POLL_MS));
+  }
+}
+
 if (isDirectEntry()) {
-  startSidecar({ exitProcess: true }).catch((err) => {
+  runSidecarEntry().catch((err) => {
     process.stderr.write(`[TianGong Sidecar] 启动失败：${err?.message || String(err)}\n`);
     process.exit(1);
   });

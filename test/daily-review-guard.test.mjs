@@ -17,7 +17,26 @@ import { readEvents } from '../src/core/events.mjs';
 import { getDailyReviewStatsPath, readDailyReviewStats } from '../src/core/daily-review-stats.mjs';
 import { clearSilentMode, enableSilentMode } from '../src/modules/quota-guard/helpers.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
+import { attachReviewMember } from './helpers/review-member-fixture.mjs';
 import { initBlueprint } from '../src/core/blueprint.mjs';
+
+for (const [label, options] of Object.entries({ '仅请求': null, '尚在途': { active: true }, '成员另有写入': { wrote: true },
+  '只读无关文档': { path: 'README.md' }, '仅派出未回报': { noReply: true }, '成员父链不符': { foreign: true }, '真实读取与回报': {} })) {
+  test('日常委托与完成分开核实：' + label, t => {
+    const env = createDailyReviewEnv();
+    t.after(env.cleanup);
+    const id = 'review-gate';
+    env.addConv(id);
+    const review = makeSubagentEntry(3);
+    const messages = options ? attachReviewMember(env, id, review, options) : [review];
+    env.writeTranscript(id, [{ type: 'USER_INPUT', step_index: 1 }, makeEditEntry(2, 'src/e.mjs', 70), ...messages]);
+    const result = dispatchHookEvent('PreToolUse', { conversationId: id, workspacePaths: [env.workspaceRoot],
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m test' } } }, env);
+    const complete = label === '真实读取与回报';
+    assert.equal(result.decision, complete ? 'allow' : 'deny');
+    if (!complete) assert.match(result.reason, /先核对.*禁止重复派工/);
+  });
+}
 
 function createDailyReviewEnv() {
   const root = mkdtempSync(join(tmpdir(), 'tg-daily-rev-'));
@@ -367,7 +386,7 @@ test('日常双出口确定性守卫全链路：PreToolUse(git commit) 拦截 + 
     assert.ok(rules.includes('daily_review_before_commit'));
     assert.ok(rules.includes('stop_require_daily_review'));
 
-    // 6) 新会话测全豁免：#skip-review、/swarm、活跃蓝图、低配额保护区、定时自动化
+    // 6) 用户单次跳过、低配额、定时自动化可豁免；协作意图或只读计划不等于工程接管。
     const convExempt = 'c-daily-exempt';
     env.addConv(convExempt);
     env.writeTranscript(convExempt, [
@@ -382,12 +401,12 @@ test('日常双出口确定性守卫全链路：PreToolUse(git commit) 拦截 + 
       toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "skip"' } }
     }, { ...env, now: now + 40 }), { decision: 'allow' });
 
-    assert.deepEqual(dispatchHookEvent('PreToolUse', {
+    assert.equal(dispatchHookEvent('PreToolUse', {
       conversationId: convExempt,
       workspacePaths: [env.workspaceRoot],
       lastUserInput: '/swarm 并行改造',
       toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "swarm"' } }
-    }, { ...env, now: now + 50 }), { decision: 'allow' });
+    }, { ...env, now: now + 50 }).decision, 'deny');
 
     assert.deepEqual(dispatchHookEvent('PreToolUse', {
       conversationId: convExempt,
@@ -407,7 +426,7 @@ test('日常双出口确定性守卫全链路：PreToolUse(git commit) 拦截 + 
     }, { ...env, now: now + 70 }), { decision: 'allow' });
     env.setQuota({ fiveHourPct: 85, weeklyPct: 85, now: now + 80 });
 
-    // 绑定活跃 Swarm 蓝图自动让位
+    // 只读调研计划不接管实质代码改动
     const convSwarmBp = 'c-daily-bp';
     env.addConv(convSwarmBp);
     env.writeTranscript(convSwarmBp, [
@@ -420,12 +439,12 @@ test('日常双出口确定性守卫全链路：PreToolUse(git commit) 拦截 + 
       goal: '只读调研',
       phases: [{ id: 'P1', title: '调研' }]
     }, { workspaceRoot: env.workspaceRoot, conversationId: convSwarmBp, dataDir: env.dataDir, now: now + 85 });
-    assert.deepEqual(dispatchHookEvent('PreToolUse', {
+    assert.equal(dispatchHookEvent('PreToolUse', {
       conversationId: convSwarmBp,
       workspacePaths: [env.workspaceRoot],
       lastUserInput: '提交笔记',
       toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "notes"' } }
-    }, { ...env, now: now + 90 }), { decision: 'allow' });
+    }, { ...env, now: now + 90 }).decision, 'deny');
 
     // 7) PreInvocation 通道 C：默认态静默；关闭时注覆写，恢复时补恢复声明
     const convCh = 'c-daily-channel-c';

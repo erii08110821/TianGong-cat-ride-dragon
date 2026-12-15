@@ -213,6 +213,71 @@ test('relay 客观水位评估：默认质量优先阈值（300K / 末项 380K /
   }
 });
 
+for (const mode of ['concurrent', 'timeout', 'unconfirmed', 'wrong-project', 'nested-project', 'wrong-root', 'stopped']) {
+  test('接力投递：' + mode + ' 不得二次创建或把未知状态写成已交棒', async t => {
+    const env = createRelayFixtureEnv();
+    t.after(env.cleanup);
+    const conversationId = 'relay-before';
+    env.addConv(conversationId);
+    const { statePath } = initRelayState({ ...env, conversationId, stages: ['P1:合流', 'P2:验收'] });
+    const response = payload => ({ ok: true, status: 200, text: async () => JSON.stringify(payload) });
+    let attempts = 0, confirmed = false;
+    const handoff = () => executeRelayHandoff({ ...env, statePath, conversationId, projectId: 'synthetic', forceQuota: true,
+      lsAddress: 'localhost:50000', csrfToken: 'fixture', sleepImpl: async () => {},
+      gitInspector: () => ({ isGitRepo: true, headShort: 'abcd', dirtyFiles: [] }),
+      fetchImpl: async url => {
+        if (url.endsWith('/CreateConversation')) {
+          attempts++;
+          if (mode === 'timeout') throw new Error('timeout');
+          if (mode === 'stopped') stopRelayChain({ statePath, dataDir: env.dataDir, hardStop: true });
+          if (['nested-project', 'wrong-root'].includes(mode)) return response({ id: 'relay-after',
+            metadata: { projectId: mode === 'nested-project' ? 'other' : 'synthetic', rootConversationId: mode === 'wrong-root' ? 'foreign' : 'relay-after' },
+            state: { runState: 'RUN_STATE_RUNNING' } });
+          return response({ conversation: { id: 'relay-after', projectId: mode === 'wrong-project' ? 'other' : 'synthetic',
+            state: { runState: mode === 'unconfirmed' ? 'RUN_STATE_UNSPECIFIED' : 'RUN_STATE_RUNNING' } } });
+        }
+        return response({ id: 'relay-after', projectId: 'synthetic', state: { runState: confirmed ? 'RUN_STATE_IDLE' : 'RUN_STATE_UNKNOWN' } });
+      } });
+    const first = await Promise.all([handoff(), handoff()]);
+    assert.equal(attempts, 1);
+    if (mode === 'concurrent') assert.equal(first.filter(r => r.ok && !r.alreadySpawned).length, 1);
+    else {
+      assert.equal(first.filter(r => r.ok).length, 0);
+      assert.equal(readRelayState(statePath).hopCount, 0);
+      assert.equal(readRelayState(statePath).activeConversationId, conversationId);
+      if (mode === 'unconfirmed') confirmed = true;
+      const retry = await handoff();
+      assert.equal(retry.ok, mode === 'unconfirmed');
+      if (confirmed) assert.equal(readRelayState(statePath).activeConversationId, 'relay-after');
+      assert.equal(attempts, 1);
+    }
+  });
+}
+
+test('接力投递：篡改工程待核编号不能把在途请求指向第三个会话', async t => {
+  const env = createRelayFixtureEnv();
+  t.after(env.cleanup);
+  const { statePath } = initRelayState({ ...env, conversationId: 'before', stages: ['P1:交付'], conversationGroupId: 'group' });
+  const calls = [];
+  const handoff = () => executeRelayHandoff({ ...env, statePath, conversationId: 'before', projectId: 'fixture',
+    lsAddress: 'localhost:50000', csrfToken: 'test', forceQuota: true, sleepImpl: async () => {},
+    gitInspector: () => ({ isGitRepo: true, dirtyFiles: [] }),
+    fetchImpl: async (url, init) => {
+      const { conversationId } = JSON.parse(init.body);
+      calls.push(conversationId);
+      const id = conversationId || 'after';
+      return { ok: true, status: 200, text: async () => JSON.stringify({ id,
+        state: { runState: id === 'unexpected' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_UNSPECIFIED' } }) };
+    } });
+  assert.equal((await handoff()).ok, false);
+  const ticket = readRelayState(statePath);
+  ticket.pendingHandoff.toConversationId = 'unexpected';
+  writeFileSync(statePath, JSON.stringify(ticket));
+  assert.equal((await handoff()).ok, false);
+  assert.ok(!calls.includes('unexpected'));
+  assert.equal(calls.filter(id => id === 'after').length, 15, '确认前不归组');
+});
+
 test('executeRelayHandoff 确定性拉起全链路：安全门拦截、CreateConversation+GetConversation 确认、单调幂等锁与绑定迁移', async () => {
   const env = createRelayFixtureEnv();
   try {

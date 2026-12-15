@@ -422,7 +422,7 @@ test('子代理补注: 父会话 PreToolUse 记下任务文本，子代理首轮
   const parent = { conversationId: 'conv-parent', rootConversationId: 'conv-parent', workspacePaths: [env.workspaceRoot], lastUserInput: '派个子代理' };
   const tu = dispatchHookEvent('PreToolUse', {
     ...parent,
-    toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'inherit', Prompt: '核对暗色主题配色与令牌是否一致', Role: 'x' } }
+    toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'inherit', Prompt: '[readonly]\n核对暗色主题配色与令牌是否一致', Role: 'x' } }
   }, env.opts(now));
   assert.equal(tu.decision, 'allow');
   assert.equal(tu.overwrite, undefined, '默认不改写子代理派工参数');

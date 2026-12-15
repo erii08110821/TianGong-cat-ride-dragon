@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
+import { execFileSync } from 'node:child_process';
 
 import {
   BLUEPRINT_REL_PATH,
@@ -18,6 +19,8 @@ import {
   initBlueprint,
   matchPathToScopes,
   readBlueprint,
+  reassignBlueprintSlice,
+  setBlueprintPaused,
   renderExecutionBoardMarkdown,
   resolveBlueprintPath,
   sanitizeBlueprint,
@@ -165,6 +168,75 @@ function makeSampleEngineeringBlueprint(overrides = {}) {
     ...overrides
   };
 }
+
+test('自主编排：派工方式进审批与执行板，旧图保持原指纹，禁止借新建覆盖在途计划', (t) => {
+  const env = createBlueprintFixtureEnv();
+  t.after(env.cleanup);
+  const ctx = { ...env, conversationId: 'root-a' };
+  const input = makeSampleEngineeringBlueprint({ orchestration: 'hybrid', routingReason: '契约冻结后可分别验证' });
+  const first = initBlueprint(input, ctx);
+  assert.equal(first.ok, true);
+  const old = sanitizeBlueprint(makeSampleEngineeringBlueprint());
+  assert.ok(!old.orchestration);
+  assert.notEqual(first.blueprint.approvalHash, computeBlueprintHash(old));
+  assert.match(readFileSync(first.boardPath, 'utf8'), /hybrid.*契约冻结/);
+  assert.equal(validateBlueprint({ ...input, orchestration: 'unknown' }).ok, false);
+  assert.equal(initBlueprint(input, { ...ctx, conversationId: 'root-b' }).ok, false);
+  assert.equal(advanceBlueprintStage({ ...ctx, stage: 'freeze', conversationId: 'root-b' }).ok, false);
+  assert.equal(approveBlueprint({ ...ctx, conversationId: 'root-b' }).ok, false);
+  assert.equal(closeBlueprint({ ...ctx, conversationId: 'root-b', abandoned: true }).ok, false);
+  assert.equal(readBlueprint(first.blueprintPath).activeConversationId, 'root-a');
+});
+
+test('自主编排：单靠状态和协调者声明不能越过独立审查、验证、终审或接力', (t) => {
+  const env = createBlueprintFixtureEnv();
+  t.after(env.cleanup);
+  const ctx = { ...env, conversationId: 'root-a' };
+  const input = makeSampleEngineeringBlueprint({ orchestration: 'swarm', routingReason: '多线返修' });
+  const first = initBlueprint(input, ctx);
+  assert.ok(first.ok);
+  for (const stage of ['review','verify','land']) {
+    assert.equal(advanceBlueprintStage({ ...ctx, stage, cleanZero: true, evidence: '我已验收' }).ok, false, stage);
+  }
+  assert.equal(closeBlueprint(ctx).ok, false);
+  execFileSync('git', ['init', '-q', env.workspaceRoot]);
+  assert.ok(advanceBlueprintStage({ ...ctx, stage: 'freeze' }).ok);
+  assert.ok(initBlueprint(input, ctx).ok);
+  assert.equal(readBlueprint(first.blueprintPath).phases[0].stages.freeze.status, 'completed');
+  assert.equal(initBlueprint({ ...input, goal: '换个任务' }, ctx).ok, false);
+  assert.equal(initBlueprint({ ...input, orchestration: undefined }, ctx).ok, false);
+});
+
+test('自主编排：暂停、重启仍保留预占，未确认退役禁止转权，替补只能接管原范围', t => {
+  const env = createBlueprintFixtureEnv();
+  t.after(env.cleanup);
+  const ctx = { ...env, conversationId: 'root-swap' };
+  execFileSync('git', ['init', '-q', env.workspaceRoot]);
+  const first = initBlueprint(makeSampleEngineeringBlueprint({ orchestration: 'swarm' }), ctx);
+  assert.equal(first.ok, true);
+  assert.equal(advanceBlueprintStage({ ...ctx, stage: 'freeze' }).ok, true);
+  assert.equal(advanceBlueprintStage({ ...ctx, sliceId: 'S1', status: 'in_progress' }).ok, true);
+  assert.equal(setBlueprintPaused({ ...ctx, paused: true }).ok, true);
+  assert.equal(advanceBlueprintStage({ ...ctx, sliceId: 'S1' }).ok, false);
+  assert.equal(setBlueprintPaused({ ...ctx, paused: false, conversationId: 'other' }).ok, false);
+  assert.ok(setBlueprintPaused({ ...ctx, paused: false }).ok);
+  const swap = () => reassignBlueprintSlice({ ...ctx, sliceId: 'S1', owner: 'fixer-a', reason: '原作者离线且差异已核实' });
+  assert.equal(swap().ok, false);
+  const db = new DatabaseSync(join(env.appDataDir, 'conversation_summaries.db'));
+  db.exec("ALTER TABLE conversation_summaries ADD COLUMN project_id TEXT DEFAULT 'ledger'; ALTER TABLE conversation_summaries ADD COLUMN not_fully_idle INTEGER DEFAULT 0;");
+  db.exec("INSERT INTO conversation_summaries(conversation_id,agent_name,parent_conversation_id,status) VALUES ('root-swap','','','CASCADE_RUN_STATUS_RUNNING'), ('author-a','worker-a','root-swap','CASCADE_RUN_STATUS_IDLE')");
+  assert.equal(swap().ok, false, '仅空闲不转权');
+  db.exec("UPDATE conversation_summaries SET killed=1 WHERE conversation_id='author-a'");
+  db.close();
+  assert.equal(swap().ok, true);
+  const bp = readBlueprint(first.blueprintPath);
+  const slice = bp.phases[0].stages.build.waves[0].slices[0];
+  assert.equal(slice.transfer.from, 'worker-a');
+  assert.equal(slice.owner, 'fixer-a');
+  assert.deepEqual(slice.writeScopes, first.blueprint.phases[0].stages.build.waves[0].slices[0].writeScopes);
+  assert.equal(bp.approvalHash, computeBlueprintHash(bp));
+  assert.equal(swap().ok, false);
+});
 
 test('blueprint: writeScopes 重叠判定、DAG 检环、五段完整体检与自动确认双轨', () => {
   assert.equal(scopesOverlap('src/core', 'src/core/relay.mjs'), true);

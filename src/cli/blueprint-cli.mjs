@@ -20,6 +20,8 @@ import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-red
 import { decodeUtf8Text } from '../core/text-file-encoding.mjs';
 import {
   advanceBlueprintStage,
+  setBlueprintPaused,
+  reassignBlueprintSlice,
   approveBlueprint,
   checkBlueprintWorkspaceScope,
   closeBlueprint,
@@ -77,7 +79,8 @@ const VALUE_FLAGS = new Set([
   'commit',
   'rounds',
   'base',
-  'reason'
+  'reason',
+  'owner'
 ]);
 
 const NON_EMPTY_VALUE_FLAGS = new Set([
@@ -256,7 +259,7 @@ function emitBlueprintOutput(payload, exitCode, { compact = false, outcome = '',
 function printUsage() {
   process.stdout.write([
     '天工（TianGong）Swarm 5 段式全链路施工蓝图 CLI',
-    '用法：node dist/blueprint-cli.mjs <init|validate|approve|advance|check-scope|status|render-board|close> [选项]',
+    '用法：node dist/blueprint-cli.mjs <init|validate|approve|pause|resume|reassign|advance|check-scope|status|render-board|close> [选项]',
     '',
     '常用选项：',
     '  --workspace <路径>          项目根目录（默认当前目录）',
@@ -333,8 +336,23 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
     : (process.env.ANTIGRAVITY_APP_DATA_DIR || undefined);
 
   try {
+    if (command === 'reassign') {
+      const res = reassignBlueprintSlice({ workspaceRoot, blueprintPath, conversationId, sliceId: flags.slice,
+        owner: flags.owner, reason: flags.reason, dataDir, appDataDir });
+      return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR,
+        { compact, textLines: [res.ok ? '已收回原作者写权，替补只能接管原切片' : res.message] });
+    }
+    if (command === 'pause' || command === 'resume') {
+      const res = setBlueprintPaused({ workspaceRoot, blueprintPath, conversationId, paused: command === 'pause', dataDir });
+      return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR,
+        { compact, textLines: [res.ok ? (res.paused ? '暂停新派工' : '恢复前请对账在途成员') : res.message] });
+    }
     if (command === 'init') {
       const input = await readBlueprintInputFromFlags(flags);
+      if (conversationId && input.kind !== 'research' && !input.orchestration) {
+        const current = readBlueprint(resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir }));
+        if (!current || current.orchestration || ['completed', 'abandoned'].includes(current.status)) input.orchestration = 'swarm';
+      }
       const res = initBlueprint(input, {
         workspaceRoot,
         blueprintPath,

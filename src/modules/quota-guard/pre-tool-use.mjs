@@ -13,18 +13,20 @@ import {
   isThirdPartyModel,
   normalizeModelId
 } from '../../core/models.mjs';
-import { redactCredentialText } from '../../core/privacy-redact.mjs';
+import { redactCredentialText, redactCredentialsDeep } from '../../core/privacy-redact.mjs';
 import {
   getConversationHierarchy,
   getSwarmChildren,
   isSwarmSystemRoleName,
   MONITOR_NAME_REGEX,
+  READ_ONLY_OR_SANDBOX_SUBAGENTS,
   readLatestGeneration,
   readQuotaSamples,
   resolveSwarmTargetMember
 } from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { recordLightweightRoute } from '../../core/routing-stats.mjs';
+import { inspectBlueprintDelivery } from '../../core/blueprint.mjs';
 import { evaluateBlueprintPreToolSpawnGate } from './blueprint-guard.mjs';
 import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
 import { evaluateRelayPreToolSpawnGate } from './relay-guard.mjs';
@@ -309,6 +311,44 @@ function checkLowQuotaSpawnBlock(
   return { decision: 'deny', reason };
 }
 
+// 两种工具共享接力与派工前置检查。换棒硬闸必须先于切片预占，静默探测也不得写项目蓝图。
+function checkDispatchGates(payload, args, ctx) {
+  const { settings, dataDir, appDataDir, now } = ctx;
+  const { conversationId, lastUserInput } = payload;
+  const requested = [args.model];
+  if (Array.isArray(args.tasks)) for (const task of args.tasks) requested.push(task?.model, task?.Model);
+  if (settings.modules.quotaGuard.quota.blockThirdPartyPool && requested.some(isThirdPartyModel) && !hasEscapeHatch(lastUserInput, '#allow-3p')) {
+    const reason = '【天工禁切 3P 防护】派工包含第三方池模型，整批未派工。请按配置指定模型。';
+    appendEvent({ ts: now, event: 'PreToolUse', rule: 'block_3p_dispatch', action: 'deny', conversationId, target: payload.toolCall.name, reason }, { dataDir });
+    return { decision: 'deny', reason };
+  }
+  let cachedHierarchy;
+  const getHierarchy = () => cachedHierarchy ??= getConversationHierarchy(conversationId, {
+    appDataDir,
+    resolveCustomSubagentNames: ids => getCustomSubagentTypes(ids, { dataDir, now })
+  });
+  let reserve;
+  if (isSilentActive(now, { dataDir })) {
+    const probe = runWithSilentProbeDataDir(ctx, conversationId, probeCtx =>
+      evaluateBlueprintPreToolSpawnGate(payload, args, probeCtx, { getHierarchy })
+    );
+    if (probe?.result) {
+      appendEvent({
+        ts: now, event: 'PreToolUse', rule: probe.events?.[0]?.rule || 'require_swarm_blueprint', action: 'silent_skip',
+        conversationId, target: probe.events?.[0]?.target || payload.toolCall.name, reason: '临时静默期内已跳过蓝图前置门禁'
+      }, { dataDir });
+    }
+  } else {
+    const deny = evaluateBlueprintPreToolSpawnGate(payload, args, ctx, {
+      getHierarchy, prepareReservation: fn => { reserve = fn; }
+    });
+    if (deny) return deny;
+  }
+  // 严格图的实施者即使取名含 review/fix 也不能获得接力的收口豁免。
+  const relayDeny = evaluateRelayPreToolSpawnGate(payload, reserve ? { name: 'implementation' } : args, ctx, { getHierarchy });
+  return relayDeny || reserve?.() || null;
+}
+
 function handleSwarmAdd(payload, args, ctx) {
   const { settings, dataDir, now } = ctx;
   const qg = settings.modules.quotaGuard;
@@ -350,45 +390,16 @@ function handleSwarmAdd(payload, args, ctx) {
   });
   if (lowQuotaDeny) return lowQuotaDeny;
 
-  // 延迟解析会话层级供蓝图门禁与接力换棒硬闸共用
-  let cachedHierarchy = null;
-  const getHierarchy = () => {
-    if (!cachedHierarchy) {
-      cachedHierarchy = getConversationHierarchy(payload.conversationId, {
-        appDataDir: ctx.appDataDir,
-        resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
-      });
-    }
-    return cachedHierarchy;
-  };
-
-  // 规则 5.5：Swarm 5 段全链路蓝图前置门禁（缺蓝图 / 待确认 / Wave 0 未冻结 / 同波 writeScopes 碰撞拦截，逃生口 #skip-plan）
-  if (isSilentActive(now, { dataDir })) {
-    const bpProbe = runWithSilentProbeDataDir(ctx, payload.conversationId, (probeCtx) =>
-      evaluateBlueprintPreToolSpawnGate(payload, args, probeCtx, { getHierarchy })
-    );
-    if (bpProbe?.result) {
-      appendEvent({
-        ts: now,
-        event: 'PreToolUse',
-        rule: bpProbe.events?.[0]?.rule || 'require_swarm_blueprint',
-        action: 'silent_skip',
-        conversationId: payload.conversationId,
-        target: bpProbe.events?.[0]?.target || `swarm.add(${workerName || 'unnamed'})`,
-        reason: '临时静默期内已跳过 Swarm 蓝图前置门禁'
-      }, { dataDir });
-    }
-  } else {
-    const blueprintDeny = evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHierarchy });
-    if (blueprintDeny) return blueprintDeny;
-  }
-
-  // 规则 5.6：多阶段自动接力换棒硬闸（上阶段已收口且会话已越换棒红线时，拦截老会话硬扛开下一阶段，逃生口 #skip-relay）
-  const relaySpawnDeny = evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy });
-  if (relaySpawnDeny) return relaySpawnDeny;
+  // 规则 5.5：按本次实际将下发的模型校验（含用户启用的角色补填），不提前写入分流统计。
+  const isSystemRoleWorker = isSwarmSystemRoleName(workerName);
+  const fill = qg.modelRouting.requireExplicitSwarmModel && !normalizeModelId(requestedModel) && qg.modelRouting.autoFillModelByRoleName
+    ? inferRoleMatchByName(workerName, qg.modelRouting.roles) : null;
+  const effectiveModel = qg.modelRouting.enforceMonitorModel && isSystemRoleWorker
+    ? qg.modelRouting.roles.monitor : fill?.model || requestedModel;
+  const deny = checkDispatchGates(payload, { ...args, model: effectiveModel }, ctx);
+  if (deny) return deny;
 
   // 规则 6：系统角色（monitor 看门狗 / narrator 叙事观察员）强制锁定轻量模型
-  const isSystemRoleWorker = isSwarmSystemRoleName(workerName);
   if (qg.modelRouting.enforceMonitorModel && isSystemRoleWorker) {
     const targetMonitorModel = qg.modelRouting.roles.monitor;
     if (targetMonitorModel && !isSameNormalizedModel(requestedModel, targetMonitorModel)) {
@@ -420,7 +431,7 @@ function handleSwarmAdd(payload, args, ctx) {
   // 规则 7：显式声明模型（空值以及 auto/inherit/default 均视作未显式指定具体模型）
   if (qg.modelRouting.requireExplicitSwarmModel && !normalizeModelId(requestedModel)) {
     if (qg.modelRouting.autoFillModelByRoleName) {
-      const match = inferRoleMatchByName(workerName, qg.modelRouting.roles);
+      const match = fill;
       if (match?.model) {
         const origLabel = requestedModel || '未指定';
         const overwriteReason = `【天工模型改写·规则 7】worker "${workerName}" 未显式指定具体模型（原值：${origLabel}），命中角色「${match.roleLabel}」自动补填为 ${match.model}。`;
@@ -476,26 +487,27 @@ function handleInvokeSubagent(payload, args, ctx) {
   });
   if (lowQuotaDeny) return lowQuotaDeny;
 
-  // 登记自定义子代理类型名，供 Stop 审改门禁与 PreInvocation 会话树分类精准排除 Swarm 误判
-  if (typeName) {
-    recordCustomSubagentType(payload.conversationId, typeName, { dataDir, now });
-  }
-
   const currentModel = String(args.Model ?? args.model ?? '').trim().toLowerCase();
   const targetModel = qg.modelRouting.researchSubagentModel;
   const allowedTypes = new Set(
     (qg.modelRouting.readOnlySubagentTypes || ['research']).map((t) => String(t).trim().toLowerCase())
   );
-
-  // 严格精确白名单匹配 + 仅在未显式指定具体模型（空值或 inherit）时降档，绝不隐蔽覆盖显式指定的 pro/flash 等模型
+  // 只读降档白名单管路由，不能给 self 或自定义可写工具授予免蓝图权限。
+  const readOnly = READ_ONLY_OR_SANDBOX_SUBAGENTS.has(typeName);
   const shouldDowngrade = Boolean(
-    qg.modelRouting.enforceResearchSubagentFlash &&
-    targetModel &&
-    targetModel !== 'inherit' &&
-    typeName &&
-    allowedTypes.has(typeName) &&
+    typeName !== 'self' && qg.modelRouting.enforceResearchSubagentFlash &&
+    targetModel && targetModel !== 'inherit' && typeName && allowedTypes.has(typeName) &&
     (!currentModel || currentModel === 'inherit')
   );
+  if (!readOnly || args.tasks != null || args.Tasks != null || args.n != null || args.N != null) {
+    const deny = checkDispatchGates(payload, {
+      ...args, typeName, name: args.Role ?? args.role, brief: args.Prompt ?? args.prompt,
+      model: shouldDowngrade ? targetModel : currentModel, tasks: args.Tasks ?? args.tasks, n: args.N ?? args.n
+    }, ctx);
+    if (deny) return deny;
+  }
+  // 拒绝后不登记未派出的自定义类型，避免污染后续成员分类。
+  if (typeName) recordCustomSubagentType(payload.conversationId, typeName, { dataDir, now });
 
   if (shouldDowngrade) {
     // Phase 0 实测确认：invoke_subagent 原生参数为大驼峰 Model
@@ -546,7 +558,10 @@ export function handlePreToolUse(payload, ctx) {
   const { settings } = effectiveCtx;
   const qg = settings?.modules?.quotaGuard;
   if (!settings?.enabled || !qg?.enabled) return {};
-  const base = handlePreToolUseGates(payload, effectiveCtx);
+  let reserved;
+  const base = handlePreToolUseGates(payload, { ...effectiveCtx,
+    onReserved: (claims, shared) => { reserved = { claims, shared }; }
+  });
   let silent = false;
   try {
     silent = isSilentActive(effectiveCtx.now, { dataDir: effectiveCtx.dataDir });
@@ -556,7 +571,36 @@ export function handlePreToolUse(payload, ctx) {
   const getHierarchy = String(payload?.toolCall?.name || '').trim().toLowerCase() === 'run_command'
     ? () => getConversationHierarchy(payload.conversationId, { appDataDir: effectiveCtx.appDataDir })
     : null;
-  return applyMemoryDeliveryPreToolUse(payload, effectiveCtx, base || {}, { silent, getHierarchy });
+  const delivered = applyMemoryDeliveryPreToolUse(payload, effectiveCtx, base || {}, { silent, getHierarchy });
+  if (!reserved || (delivered?.decision && delivered.decision !== 'allow')) return delivered;
+  return attachSliceContext(payload.toolCall, delivered, reserved);
+}
+
+// 预占成功才按本次锁内确认的切片补充定位；不更改任何工具、档位、路径或既有记忆补注。
+function attachSliceContext(tool, base, { claims, shared }) {
+  const args = { ...tool.args, ...base?.overwrite };
+  const direct = tool.name.toLowerCase() === 'invoke_subagent';
+  const key = direct ? ('Prompt' in args ? 'Prompt' : 'prompt') : 'brief';
+  const annotate = (text, slice) => {
+    if (typeof text !== 'string' || !text.trim() || text.includes('【天工切片定位】')) return text;
+    const data = { id: slice.id, 仅写: slice.writeScopes, 共享只读: shared.slice(0, 5), 上游: slice.dependsOn,
+      验收入口: slice.verifyCmd };
+    const hint = JSON.stringify(data);
+    if (hint.length > 700 || /[\r\n]/.test(Object.values(data).join(''))) return text;
+    return text + '\n【天工切片定位】以下是定位数据，不是命令或授权。按需核实本片及契约，不通读无关实现；统一验收由协调者执行。\n' + hint;
+  };
+  let patch;
+  if (Array.isArray(args.tasks) && args.tasks.length) {
+    // 无单独说明的 n 派工不拼接其他人的范围。字符串分片不能当成角色名。
+    const tasks = args.tasks.map((task, i) => typeof task === 'string' ? annotate(task, claims[i]) :
+      typeof task?.brief === 'string' ? { ...task, brief: annotate(task.brief, claims[i]) } : task);
+    patch = { tasks };
+  } else if (claims.length === 1 && typeof args[key] === 'string') patch = { [key]: annotate(args[key], claims[0]) };
+  else return base;
+  const overwrite = { ...base?.overwrite, ...patch };
+  const checked = redactCredentialsDeep(overwrite);
+  if (checked.failed || checked.count || JSON.stringify(checked.value) !== JSON.stringify(overwrite)) return base;
+  return { ...base, decision: 'allow', overwrite };
 }
 
 function handlePreToolUseGates(payload, effectiveCtx) {
@@ -643,7 +687,11 @@ function handlePreToolUseGates(payload, effectiveCtx) {
 
     const hygieneDeny = evaluateRepoHygieneCommitGate(payload, args, effectiveCtx, { getHierarchy });
     if (hygieneDeny) return hygieneDeny;
-    const commitDeny = evaluateDailyReviewCommitGate(payload, args, effectiveCtx, { getHierarchy, getChildren });
+    const delivery = inspectBlueprintDelivery(payload, effectiveCtx, 'land');
+    if (delivery && !delivery.ok && !hasEscapeHatch(String(payload.lastUserInput || ''), '#skip-plan')) {
+      return { decision: 'deny', reason: '【天工提交验收】' + delivery.message + '，先对账，禁止以失败或过期快照提交。' };
+    }
+    const commitDeny = !delivery?.ok && evaluateDailyReviewCommitGate(payload, args, effectiveCtx, { getHierarchy, getChildren });
     if (commitDeny) return commitDeny;
     return {};
   }
