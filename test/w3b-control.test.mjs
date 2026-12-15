@@ -9,7 +9,8 @@ import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mj
 import { resetSemanticEvolveLaunchState, triggerSemanticEvolveSession } from '../src/core/evolution-engine.mjs';
 import { exportEvolveRound } from '../src/core/evolve-round-export.mjs';
 import { importEvolutionReport } from '../src/core/evolution-reports.mjs';
-import { getProjectMemoryById, insertFrictionSignals, recordMemoryEvents, upsertProjectMemory } from '../src/core/evolution-store.mjs';
+import { getProjectMemoryById, insertFrictionSignals, openEvolutionDb, recordMemoryEvents, upsertProjectMemory } from '../src/core/evolution-store.mjs';
+import { checkReviewPromotionInTx } from '../src/core/memory-review.mjs';
 import { runEvolutionCli } from '../src/cli/evolution-cli.mjs';
 
 function fixture(t) {
@@ -128,19 +129,46 @@ test('复审双提案从导出走到报告与审批，改写前后都不能把�
   assert.ok(Object.hasOwn(single.items[0].memoryBefore, 'reviewDueMs'));
   assert.ok(Object.hasOwn(single.items[0].memoryBefore, 'duplicateOf'));
   await assert.rejects(rpc('listInbox', { proposalId: -1 }));
-  const approve = async () => {
-    const preview = await rpc('previewChange', { proposalId: guard });
-    return rpc('decideProposal', { proposalId: guard, action: 'approve_private', approvalHash: preview.approvalHash });
+  const approve = async proposalId => {
+    const preview = await rpc('previewChange', { proposalId });
+    return rpc('decideProposal', { proposalId, action: 'approve_private', approvalHash: preview.approvalHash });
   };
-  await assert.rejects(approve(), /改写|失守/);
+  await assert.rejects(approve(guard), /改写|失守/);
   const changed = await rpc('decideProposal', { proposalId: rewrite, action: 'approve_private' });
   assert.equal(changed.ok, true);
   const [updated] = (await rpc('getReport', { runId: launch.runId })).decisions;
   assert.equal(updated.proposals.find(p => p.id === rewrite).status, 'approved');
   assert.equal(updated.proposals.find(p => p.id === guard).status, 'pending');
-  await assert.rejects(approve(), /失守|改写/);
-  assert.equal(failures('later-', Date.now() + 1).inserted, 2);
-  await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal((await approve()).ok, true);
+  const promotion = () => {
+    const db = openEvolutionDb({ dataDir: opts.dataDir, readOnly: true });
+    try {
+      db.exec('BEGIN');
+      return checkReviewPromotionInTx(db, id);
+    } finally { db.close(); }
+  };
+  const beforeFailures = promotion();
+  assert.equal(beforeFailures.eligible, false);
+  assert.equal(beforeFailures.failedSessions, 0);
+  assert.match(beforeFailures.reason, /失守/);
+  await assert.rejects(approve(guard), /重新核验/);
+  const afterRewrite = Date.now() + 1;
+  assert.equal(failures('later-', afterRewrite).inserted, 2);
+  // 新失守能满足升档门槛，但不能替换上轮审批依据。推进到下一轮，避开同类会话防连点窗口。
+  t.mock.method(Date, 'now', () => afterRewrite + 120000);
+  const afterFailures = promotion();
+  assert.equal(afterFailures.eligible, true);
+  assert.equal(afterFailures.failedSessions, 2);
+  await assert.rejects(approve(guard), /重新核验/);
+  assert.equal(getProjectMemoryById(id, opts).tier, 'T1');
+  assert.ok((await rpc('decideProposal', { proposalId: guard, action: 'reject' })).ok);
+  const next = await rpc('runSemanticEvolveNow', { kind: 'review' });
+  assert.ok(next.ok, next.summary);
+  const candidate = (await rpc('reviewMemories')).candidates.find(c => c.targetKind === 'tier_change');
+  assert.ok(candidate);
+  const imported = submit(next, [candidate]);
+  assert.ok(imported.ok, imported.error);
+  const [freshGuard] = (await rpc('getReport', { runId: next.runId })).decisions[0].proposalIds;
+  assert.notEqual(freshGuard, guard);
+  assert.equal((await approve(freshGuard)).ok, true);
   assert.equal(getProjectMemoryById(id, opts).tier, 'T3');
 });

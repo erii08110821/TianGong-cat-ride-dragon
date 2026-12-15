@@ -7,6 +7,7 @@ import { randomInt } from 'node:crypto';
 import { join } from 'node:path';
 import { withFileLockSync } from './atomic-fs.mjs';
 import { parseCheckedJson } from './checked-json.mjs';
+import { checkProposalEvidenceInTx } from './evolution-reports.mjs';
 import {
   insertMemoryEventInTx, insertMemoryRevisionInTx, markRevisionRolledBackInTx, openEvolutionDb,
   readMemorySnapshotInTx, withEvolutionWriteTransaction, writeMemoryHealthInTx
@@ -227,6 +228,11 @@ export function listRulePatches(opts = {}) {
   } catch { return []; }
 }
 
+function verifyEvidence(db, plan, opts, status) {
+  const proof = checkProposalEvidenceInTx(db, plan.proposalId, { dataDir: opts.dataDir, now: nowOf(opts), status });
+  check(proof.ok, proof.reason, proof.error);
+}
+
 export function approveRulePatch(opts = {}) {
   try {
     const accepted = write(opts, db => {
@@ -241,6 +247,7 @@ export function approveRulePatch(opts = {}) {
           check(gate?.eligible, 'promotion_not_ready', gate?.reason || '改写后的失守证据不足');
         }
       }
+      verifyEvidence(db, plan, opts, 'pending');
       confirm(plan, opts);
       assertVacant(db, plan);
       const ts = nowOf(opts);
@@ -449,6 +456,7 @@ function execute(opts, status) {
         }
         unresolved = false;
         if (row.intent || rollback) ensureCold(opts, plan);
+        if (!restoring) verifyEvidence(db, plan, opts, 'approved');
         if (!rollback) verifyMemory(db, row, plan, opts, undo);
         prepareChange(db, row, plan, opts, file, restoring);
         // 并发消费者只能完成自己这一轮准备的操作，不能用前一次的立即写入许可接管后一次。
@@ -468,6 +476,8 @@ function execute(opts, status) {
       const current = readPatchFile(plan.outputPath);
       const recovered = file.recovered && current.hash === file.finalHash;
       check(recovered || (!file.recovered && current.hash === file.expected), 'file_changed', '规则文件已变化。');
+      // 准备与发布分属两个事务。升档会改变证据快照，必须在持锁后、写入修订前核验；补记和撤销不重新授权。
+      if (!restoring && !recovered) verifyEvidence(db, plan, opts, 'approved');
       const mem = rollback ? null : verifyMemory(db, row, plan, opts, undo);
       if (!recovered) {
         checkOwner(db, row, plan, file);

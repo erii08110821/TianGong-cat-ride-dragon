@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   acquireExclusiveLock, backfillDispatchBriefConversations, consumeMemoryFeedbackSignals,
   insertFrictionSignals, listMemoryEvents, openEvolutionDb, recordMemoryEvents, releaseExclusiveLock,
-  upsertProjectMemory, updateMemoryContent
+  dispatchCandidateKey, upsertProjectMemory, updateMemoryContent
 } from '../src/core/evolution-store.mjs';
 import { collectClusterEvidence, markWorkspaceEvolveReviewed, scanWorkspaceEvolution } from '../src/core/evolution-scan.mjs';
 import { collectFrictionSignalsOnce } from '../src/core/friction-collector.mjs';
@@ -390,4 +390,49 @@ test('只有升级时迁入的旧指纹可回溯，普通新增及自动补充�
   assert.equal(f.events(old).length, 1);
   assert.deepEqual(f.events(fresh), []);
   assert.deepEqual(f.events(learned), []);
+});
+
+
+test('A4 迟到实送只证伪漏送，宽类别不能直接判为失守，后续人工修订原样保留', async t => {
+  const f = await fixture(t);
+  const id = f.memory({ errorCategories: ['regex_parse_error'] });
+  f.summary('worker', { parent: 'main' });
+  f.signal('cmd_fail', 3, 'worker', { command: 'rg pattern', category: 'regex_parse_error' });
+  assert.equal((await f.attribute()).inserted, 1);
+  const [miss] = f.events(id);
+  assert.equal(miss.eventType, 'missed');
+  f.deliver(id, '', 2, 'dispatch_brief', { workerName: 'worker', pendingWorkers: [dispatchCandidateKey('worker')] });
+  assert.equal((await f.attribute()).updated, 1);
+  assert.equal(f.events(id)[0].eventType, 'related');
+  const changed = updateMemoryContent(id, { body: '人工确认的新内容' }, { ...f.ctx, now: at(5), actor: 'panel', reason: '人工修改' });
+  assert.ok(changed.ok);
+  const versions = f.query('SELECT * FROM memory_revisions');
+  f.deliver(id, 'worker', 2, 'dispatch_brief', { workerStartedMs: at(2), workerName: 'worker' });
+  assert.equal((await f.attribute()).updated, 1);
+  const [cleared] = f.events(id);
+  assert.equal(cleared.id, miss.id);
+  assert.equal(cleared.eventType, 'related');
+  assert.equal(cleared.detail.correction.original, 'missed');
+  assert.equal(cleared.detail.correction.state, 'review');
+  assert.ok(cleared.detail.deliveryId);
+  assert.equal((await f.attribute()).updated, 0);
+  assert.deepEqual(f.query('SELECT * FROM memory_revisions'), versions);
+  const [link] = scanWorkspaceEvolution(f.ctx).recurrences[0].relatedMemories[0].recurrences;
+  assert.equal(link.delivered, true);
+  assert.equal(link.applicability, 'review');
+});
+
+test('A4 历史修订：旧触发器后来被替换，前后操作分别按当时条件核对', async t => {
+  const f = await fixture(t);
+  const id = f.memory({ errorCategories: ['regex_parse_error'] });
+  const rev = updateMemoryContent(id, { body: '先前条件' }, { ...f.ctx, now: at(1), actor: 'panel', reason: '首次记录' });
+  assert.ok(rev.ok);
+  const changed = updateMemoryContent(id, { body: '当前条件', triggers: [{ kind: 'error_category', value: 'inline_script_syntax' }] },
+    { ...f.ctx, now: at(5), actor: 'panel', reason: '更新适用条件' });
+  assert.ok(changed.ok);
+  for (const [n, category] of [[2, 'regex_parse_error'], [3, 'inline_script_syntax'], [6, 'regex_parse_error'], [7, 'inline_script_syntax']]) {
+    f.signal('cmd_fail', n, 'run-' + n, { category, command: 'example' });
+  }
+  assert.ok((await f.attribute()).ok);
+  assert.deepEqual(f.events(id).map(e => e.conversationId), ['run-2', 'run-7']);
 });

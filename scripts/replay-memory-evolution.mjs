@@ -388,7 +388,8 @@ function readEvidence(ctx, source, deployAfter) {
         return r.ts > source.adopted && (p.ids ?? p.memoryIds)?.includes(source.id);
       }).map(r => ({ ...r, channel: 'memory_hit' }));
     const sent = events.filter(e => e.event_type === 'delivered' && e.ts > source.adopted && e.conversation_id &&
-      (e.channel !== 'dispatch_brief' || e.parent_conversation_id !== e.conversation_id));
+      (e.channel !== 'dispatch_brief' || (e.parent_conversation_id !== e.conversation_id &&
+        !e.detail.pendingWorkers?.includes(store.dispatchCandidateKey(e.conversation_id)))));
     const deliveries = hits.concat(sent).sort((a, b) => a.ts - b.ts);
     const rows = source.events.map(({ row, category, child, index, session, confirmed, reproduced, commandMs, commandHash }) => {
       const { conversation_id: cid, ts } = row;

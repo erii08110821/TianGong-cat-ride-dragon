@@ -18,6 +18,7 @@ import { getAntigravityRoot, isAutomationHookPayload, isSwarmSystemRoleName } fr
 import { appendEvent } from '../../core/events.mjs';
 import { unwrapJsonString } from '../../core/insights-contract.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
+import { classifyToolResult, pendingToolBatch, resultHeader, toolCallKey } from '../../core/tool-result.mjs';
 import { hasEscapeHatch } from './helpers.mjs';
 
 const MAX_TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
@@ -51,19 +52,30 @@ const BATCH_CHECKS_TOOLS = new Set([
   'mcp__agy-fast__fast_run_checks'
 ]);
 
-const DIRECT_LIVE_VERIFY_TOOLS = new Set([
-  'webview_browser',
-  'dev_server_start',
-  'dev_server_logs',
-  'mcp_tiangong_tiangong_dev_server_start',
-  'mcp_tiangong_tiangong_dev_server_logs'
-]);
+// 只认实际观察页面/应用的工具。启动服务、查历史日志、派工、投递消息均不是本轮实测。
+const OBSERVATION_TOOL_RE = /^(?:webview_browser|(?:browser_|playwright_|puppeteer_|chrome_devtools_)?(?:navigate(?:_page)?|(?:take_)?(?:screenshot|snapshot)|evaluate(?:_script)?|scrape|click|type|wait_for|waitfor|network_requests|list_network_requests))$/i;
+const BROWSER_SERVER_RE = /^(?:playwright|chrome[-_]devtools|puppeteer|browser|windows[-_]mcp)$/i;
 
-const MCP_LIVE_TOOL_PATTERNS = [
-  /^dev_server_(?:start|logs)$/i,
-  /^(?:playwright|browser|chrome_devtools|puppeteer)/i,
-  /^(?:app|screenshot|snapshot|click|type|scrape|powershell|waitfor)$/i
+function isObservationTool(tool, server = '') {
+  const name = tool.replace(/^mcp_+(?:playwright|chrome[-_]devtools|puppeteer|browser|windows[-_]mcp)_+/i, '');
+  return OBSERVATION_TOOL_RE.test(name) && (name !== tool || BROWSER_SERVER_RE.test(server) ||
+    /^(?:webview_browser|browser_|playwright_|puppeteer_|chrome_devtools_)/i.test(name));
+}
+
+const OBSERVATION_EVIDENCE = [
+  /^[-# ]*(?:(?:Page |DOM )?Snapshot|(?:Page )?Title):[ \t]*\S/im,
+  /^[-# ]*(?:Screenshot|Captured screenshot|Saved screenshot|Took a screenshot)\b[^\r\n]*\.(?:png|jpe?g|webp)\b/im,
+  /^(?:[ \t]*- [^\r\n]*\[ref=\w+\]|uid=\S+ RootWebArea\b)/im,
+  /^\[?(?:GET|POST|PUT|PATCH|DELETE)\]? https?:\/\/\S+\s+=>\s+\[?2\d\d\b/im
 ];
+
+function hasObservationEvidence(entry) {
+  const { body } = resultHeader(entry.content);
+  const data = entry.structuredContent ?? entry.structured_content;
+  if (/^(?:Command exited with code|[-# ]*(?:Error|Failed|Timeout)\b)/im.test(body)) return false;
+  if (typeof data?.snapshot === 'string' && data.snapshot.trim()) return true;
+  return OBSERVATION_EVIDENCE.some(re => re.test(body));
+}
 
 const IGNORED_DOC_EXTS = new Set([
   '.md', '.mdx', '.txt', '.rst', '.adoc', '.log', '.csv', '.tsv',
@@ -157,11 +169,12 @@ const PKG_LEADING_VALUE_FLAGS = new Set([
 
 const BUILD_OR_PUBLISH_SCRIPT_RE = /(?:^|[-_.])(?:build|compile|publish|pack|bundle|lint|format|typecheck)(?:[-_.]|$)/i;
 
-const EXPLICIT_LIVE_PROGRAMS_RE = /^(?:tsx|ts-node|ts-node-esm|deno|uvicorn|gunicorn|flask|fastapi|django-admin|rails|ruby|php|perl|lua|java|kotlin|elixir|mix|iex|pwsh|powershell|bash|sh|zsh|cmd|start-process|saps|start|invoke-expression|invoke-command|icm|start-service|restart-service|ssh|psql|mysql|sqlite3|redis-cli|valkey-cli|mongosh|kubectl|helm|docker|podman|caddy|nginx)$/;
+const EXPLICIT_LIVE_PROGRAMS_RE = /^(?:tsx|ts-node|ts-node-esm|deno|flask|fastapi|django-admin|rails|ruby|php|perl|lua|java|kotlin|elixir|mix|iex|pwsh|powershell|bash|sh|zsh|cmd|invoke-expression|invoke-command|icm|ssh|psql|mysql|sqlite3|redis-cli|valkey-cli|mongosh|kubectl|helm|docker|podman)$/;
 
 const E2E_OR_LIVE_RE = /\b(?:playwright|cypress|puppeteer|selenium|webdriver|wdio|k6|locust|artillery|newman|hurl)\b|\b(?:e2e|end[-_]?to[-_]?end|integration|smoke|acceptance)\b/i;
 
-const NETWORK_OR_LIVE_CMD_RE = /^(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest|http|grpcurl|websocat|nc|ncat)\b|^docker(?:\s+compose)?\s+(?:up|run|exec)\b/i;
+const NETWORK_OR_LIVE_CMD_RE = /^(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest|http|grpcurl|websocat|nc|ncat)\b/i;
+const SERVER_SCRIPT_RE = /^(?:start|dev|serve|preview)(?:$|:)/;
 
 export function parseToolArgsObject(raw) {
   const unwrapped = unwrapJsonString(raw);
@@ -843,14 +856,21 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
     return 'ignored';
   }
 
-  // 3. 显式网络请求、接口探测或容器实跑 -> 实机验证
-  if (NETWORK_OR_LIVE_CMD_RE.test(cleaned)) {
-    return 'live';
-  }
+  // 3. 后台派生不算验证；显式请求、接口探测不受临时目录影响。
+  if (/\s&$/.test(cleaned)) return 'ignored';
+  if (NETWORK_OR_LIVE_CMD_RE.test(cleaned)) return 'live';
 
   // 3.5 临时/脑区目录自写验证脚手架或临时二进制 -> 次级验证（置于 E2E_OR_LIVE_RE 之前，防止临时脚本名含 smoke/e2e 绕过）
   if (isSecondaryScratchExecution(program, rawToken, rest, inScratchDir)) {
     return 'secondary';
+  }
+
+  // 仅启动服务或在后台派生进程，零退出也只说明启动命令返回。后续探测仍按独立阶段识别。
+  if (/^(?:start-service|restart-service|start-process|saps|start|uvicorn|gunicorn|nginx|caddy)$/.test(program) ||
+      /^(?:docker|podman)(?:\s+compose)?\s+(?:up|start|restart|run\b.*\s(?:-d|--detach))\b/i.test(cleaned) ||
+      /^(?:python3?|py)\s+-m\s+(?:http\.server|uvicorn)\b/i.test(cleaned) ||
+      /^(?:node|tsx|ts-node)\s+["']?(?:\S*[\\/])?(?:dev[-_]?server|server)\.[cm]?[jt]s["']?(?:\s|$)/i.test(cleaned) && !/\s--(?:probe|smoke|test)\b/i.test(rest)) {
+    return 'ignored';
   }
 
   // 4. 显式 E2E / 集成 / 冒烟 / 浏览器测试框架 -> 优先于单测规则升格为实机流程验证
@@ -886,12 +906,13 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
         scriptName = tokens[k].toLowerCase();
         break;
       }
-      if (!scriptName) return 'ignored';
-      if (/^(?:test|test:unit(?:[:_-][a-z0-9:_-]+)?|unit|build|build:[a-z0-9:_-]+|compile|lint|lint:[a-z0-9:_-]+|typecheck|typecheck:[a-z0-9:_-]+|type-check|check|check:types|tsc|format|fmt|verify:types|clean)$/.test(scriptName)) {
+      if (!scriptName || SERVER_SCRIPT_RE.test(scriptName)) return 'ignored';
+      if (/^(?:test|test:(?:unit|quick|related)(?:[:_-][a-z0-9:_-]+)?|unit|build|build:[a-z0-9:_-]+|compile|lint|lint:[a-z0-9:_-]+|typecheck|typecheck:[a-z0-9:_-]+|type-check|check|check:types|tsc|format|fmt|verify:types|clean)$/.test(scriptName)) {
         return 'build_or_unit';
       }
       return 'live';
     }
+    if (SERVER_SCRIPT_RE.test(sub)) return 'ignored';
     if (/^(?:build|compile|lint|typecheck|type-check|check|format|fmt)$/.test(sub)) {
       return 'build_or_unit';
     }
@@ -982,6 +1003,7 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
     if (/^(?:build|test|lint|typecheck|check|sync)$/.test(sub)) {
       return 'build_or_unit';
     }
+    if (!sub || sub.startsWith('-') || SERVER_SCRIPT_RE.test(sub)) return 'ignored';
     return 'live';
   }
   if (/^(?:mvn|mvnw|gradle|gradlew)$/.test(program)) {
@@ -1248,22 +1270,19 @@ function extractWorkerNameFromDescriptor(obj) {
   return String(desc.name || obj?.agentName || obj?.name || role).trim();
 }
 
-/**
- * 读取当前会话的 .system_generated/subagents/*.json，识别 browser 子代理（用于 send_message 复用放行）与 Swarm 业务 worker
- */
-function loadConversationSubagentMeta(brainConvDir) {
-  const browserIds = new Set();
+// 只读取 Swarm 业务 worker 元数据；browser 子代理的登记、派工与消息回执均不能证明实测。
+function loadConversationWorkers(brainConvDir) {
   const workers = [];
-  if (!brainConvDir) return { browserIds, workers };
+  if (!brainConvDir) return workers;
 
   const subDir = join(brainConvDir, '.system_generated', 'subagents');
-  if (!existsSync(subDir)) return { browserIds, workers };
+  if (!existsSync(subDir)) return workers;
 
   let files = [];
   try {
     files = readdirSync(subDir).filter((f) => f.endsWith('.json'));
   } catch {
-    return { browserIds, workers };
+    return workers;
   }
 
   for (const file of files) {
@@ -1282,16 +1301,14 @@ function loadConversationSubagentMeta(brainConvDir) {
     const typeName = String(desc.typeName || parsed.typeName || parsed.type || '').trim().toLowerCase();
     const spawnStep = Number.isFinite(Number(parsed.spawnStepIndex)) ? Number(parsed.spawnStepIndex) : null;
 
-    if (typeName === 'browser') {
-      browserIds.add(cid);
-    } else if (typeName === 'worker') {
+    if (typeName === 'worker') {
       const name = extractWorkerNameFromDescriptor(parsed);
       if (!isSwarmSystemRoleName(name)) {
         workers.push({ conversationId: cid, name, spawnStepIndex: spawnStep });
       }
     }
   }
-  return { browserIds, workers };
+  return workers;
 }
 
 /**
@@ -1394,10 +1411,18 @@ function inspectSwarmWorkerSubstantiveWrites(brainConvDir, workers, { lastUserSt
   };
 }
 
-function extractActionsFromToolCall(toolName, rawArgs, context = null) {
-  const lower = String(toolName || '').trim().toLowerCase();
-  const args = parseToolArgsObject(rawArgs);
+function extractActionsFromToolCall(toolName, rawArgs) {
+  let lower = String(toolName || '').trim().toLowerCase();
+  let args = parseToolArgsObject(rawArgs);
   const actions = [];
+  if (lower === 'call_mcp_tool') {
+    const server = unwrapString(args.ServerName ?? args.serverName).trim().toLowerCase();
+    lower = unwrapString(args.ToolName ?? args.toolName).trim().toLowerCase();
+    args = parseToolArgsObject(args.Arguments ?? args.arguments);
+    if (lower === 'apply_edits' || lower === 'run_checks') lower = `fast_${lower}`;
+    if (isObservationTool(lower, server)) return [{ type: 'live_tool', label: `${server || 'mcp'}:${lower}` }];
+    if (!BATCH_EDIT_TOOLS.has(lower) && !BATCH_CHECKS_TOOLS.has(lower)) return [];
+  }
 
   if (DIRECT_WRITE_TOOLS.has(lower)) {
     const p = unwrapString(
@@ -1432,7 +1457,7 @@ function extractActionsFromToolCall(toolName, rawArgs, context = null) {
         }
       }
     }
-    const verifyCmd = unwrapString(args.verify);
+    const verifyCmd = !isDry && unwrapString(args.verify);
     if (verifyCmd) {
       actions.push({ type: 'command', command: verifyCmd });
     }
@@ -1456,60 +1481,7 @@ function extractActionsFromToolCall(toolName, rawArgs, context = null) {
     return actions;
   }
 
-  if (DIRECT_LIVE_VERIFY_TOOLS.has(lower) || /^(?:browser_|mcp_.*(?:playwright|chrome_devtools|puppeteer|browser))/i.test(lower)) {
-    actions.push({ type: 'live_tool', label: toolName });
-    return actions;
-  }
-
-  if (lower === 'invoke_subagent') {
-    const subType = unwrapString(args.TypeName ?? args.typeName).toLowerCase();
-    if (subType === 'browser') {
-      actions.push({ type: 'live_tool', label: 'browser 子代理' });
-    }
-    return actions;
-  }
-
-  if (lower === 'send_message') {
-    const recipient = unwrapString(args.Recipient ?? args.recipient).trim();
-    if (recipient && context?.browserSubagentIds instanceof Set && context.browserSubagentIds.has(recipient)) {
-      actions.push({ type: 'live_tool', label: 'browser 子代理（复用）' });
-    }
-    return actions;
-  }
-
-  if (lower === 'call_mcp_tool') {
-    const innerTool = unwrapString(args.ToolName ?? args.toolName);
-    const innerServer = unwrapString(args.ServerName ?? args.serverName).toLowerCase();
-    const innerArgs = parseToolArgsObject(args.Arguments ?? args.arguments);
-
-    if (/^(?:fast_)?apply_edits$/i.test(innerTool)) {
-      if (!unwrapBool(innerArgs.dryRun)) {
-        const cwd = unwrapString(innerArgs.cwd);
-        for (const item of unwrapArray(innerArgs.edits)) {
-          const p = unwrapString(item?.path ?? item?.Path);
-          if (p) actions.push({ type: 'write', path: cwd && !/^[A-Za-z]:[\\/]|^\//.test(p) ? `${cwd}/${p}` : p });
-        }
-      }
-      const verifyCmd = unwrapString(innerArgs.verify);
-      if (verifyCmd) actions.push({ type: 'command', command: verifyCmd });
-      return actions;
-    }
-
-    if (/^(?:fast_)?run_checks$/i.test(innerTool)) {
-      for (const item of unwrapArray(innerArgs.commands)) {
-        const cmd = typeof item === 'string' ? unwrapString(item) : unwrapString(item?.command);
-        if (cmd) actions.push({ type: 'command', command: cmd });
-      }
-      return actions;
-    }
-
-    if (
-      MCP_LIVE_TOOL_PATTERNS.some((re) => re.test(innerTool)) ||
-      /(?:playwright|chrome-devtools|puppeteer|windows-mcp)/i.test(innerServer)
-    ) {
-      actions.push({ type: 'live_tool', label: `${innerServer || 'mcp'}:${innerTool}` });
-    }
-  }
+  if (isObservationTool(lower)) actions.push({ type: 'live_tool', label: toolName });
 
   return actions;
 }
@@ -1529,17 +1501,25 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
   }
 
   const turnEntries = lastUserIdx >= 0 ? list.slice(lastUserIdx + 1) : list;
-  const browserSubagentIds = options?.browserSubagentIds instanceof Set
-    ? options.browserSubagentIds
-    : new Set(Array.isArray(options?.browserSubagentIds) ? options.browserSubagentIds : []);
-  const toolContext = { browserSubagentIds };
-
   let seq = 0;
   let lastDirectWrite = null;
   const substantiveFiles = [];
   const substantiveFileSet = new Set();
   const verifications = [];
-  let pendingTruncatedBatchEdits = 0;
+  let batch = pendingToolBatch([]);
+
+  function recordWrite(path, call, actionSeq) {
+    if (!isSubstantiveCodePath(path)) return;
+    // 写入仍保守地按原请求锚定；截断参数由对应回执补路径，不能因回执晚到改变先后关系。
+    if (!lastDirectWrite || actionSeq > lastDirectWrite.seq) {
+      lastDirectWrite = { stepIndex: call.stepIndex, tsMs: call.tsMs, seq: actionSeq, call };
+    }
+    const base = basename(redactCredentialText(path).replace(/\\/g, '/'));
+    if (base && !substantiveFileSet.has(base)) {
+      substantiveFileSet.add(base);
+      if (substantiveFiles.length < 5) substantiveFiles.push(base);
+    }
+  }
 
   for (let i = 0; i < turnEntries.length; i += 1) {
     const entry = turnEntries[i];
@@ -1548,65 +1528,45 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
     const stepIndex = Number.isFinite(Number(entry.step_index)) ? Number(entry.step_index) : i;
     const tsMs = parseEntryTimestampMs(entry.created_at);
 
-    // 兜底：仅当上一条 apply_edits 的 edits 参数被截断且未能解析出路径时，
-    // 从紧随其后的 GENERIC 返回摘要（Applied edits to N file(s): - <path>: updated）补齐修改文件，
-    // 避免覆盖已完整解析的 apply_edits(verify: ...) 实机验证结果。
-    if (
-      pendingTruncatedBatchEdits > 0 &&
-      typeUpper === 'GENERIC' &&
-      typeof entry.content === 'string' &&
-      entry.content.includes('Applied edits to ')
-    ) {
-      pendingTruncatedBatchEdits -= 1;
-      const genericPaths = extractAppliedEditPathsFromGeneric(entry.content);
-      for (const p of genericPaths) {
-        if (isSubstantiveCodePath(p)) {
-          seq += 1;
-          lastDirectWrite = { stepIndex, seq, tsMs };
-          const base = basename(redactCredentialText(p).replace(/\\/g, '/'));
-          if (base && !substantiveFileSet.has(base)) {
-            substantiveFileSet.add(base);
-            if (substantiveFiles.length < 5) substantiveFiles.push(base);
-          }
-        }
+    if (typeUpper === 'TRANSCRIPT_GAP') batch.discardUnnumbered();
+    if (typeUpper === 'GENERIC') {
+      const call = batch.take(entry);
+      if (!call || (tsMs && tsMs < call.tsMs)) continue;
+      if (call.truncatedSeq) {
+        for (const path of extractAppliedEditPathsFromGeneric(entry.content)) recordWrite(path, call, call.truncatedSeq);
       }
+      if (!call.check || classifyToolResult(entry, { command: call.command }) !== 'completed') continue;
+      if (!call.command && !hasObservationEvidence(entry)) continue;
+      // curl 等客户端默认也会为 HTTP 错误响应返回零退出码。
+      if (call.command && call.check.kind === 'live' && /^HTTP\/\d(?:\.\d)?[ \t]+[45]\d\d\b/im.test(entry.content)) continue;
+      verifications.push({ ...call.check, stepIndex: call.stepIndex, tsMs: call.tsMs, call });
       continue;
     }
+    if (typeUpper !== 'PLANNER_RESPONSE' || !entry.tool_calls?.length || !Array.isArray(entry.tool_calls)) continue;
 
-    if (typeUpper !== 'PLANNER_RESPONSE' || !Array.isArray(entry.tool_calls)) continue;
-
-    for (let j = 0; j < entry.tool_calls.length; j += 1) {
-      const tc = entry.tool_calls[j];
-      if (!tc || typeof tc !== 'object' || !tc.name) continue;
-      const actions = extractActionsFromToolCall(tc.name, tc.args ?? tc.arguments ?? tc.input, toolContext);
+    // 每个工具占一个回执槽位，包括无关工具和无法解析的请求，避免无编号结果顺移。
+    batch = pendingToolBatch(entry.tool_calls.map(tc => {
+      const call = { callKey: toolCallKey(tc?.id ?? tc?.tool_call_id ?? tc?.toolCallId), turnIndex: i, stepIndex, tsMs };
+      if (!tc?.name) return call;
+      const actions = extractActionsFromToolCall(tc.name, tc.args ?? tc.arguments ?? tc.input);
       for (const act of actions) {
         seq += 1;
-        if (act.type === 'truncated_batch_edit') {
-          pendingTruncatedBatchEdits += 1;
-          continue;
-        }
-        if (act.type === 'write') {
-          if (isSubstantiveCodePath(act.path)) {
-            lastDirectWrite = { stepIndex, seq, tsMs };
-            const base = basename(redactCredentialText(act.path).replace(/\\/g, '/'));
-            if (base && !substantiveFileSet.has(base)) {
-              substantiveFileSet.add(base);
-              if (substantiveFiles.length < 5) substantiveFiles.push(base);
-            }
-          }
-          continue;
-        }
-
-        if (act.type === 'live_tool') {
-          verifications.push({ kind: 'live', label: act.label, stepIndex, seq, tsMs });
-        } else if (act.type === 'command') {
+        if (act.type === 'truncated_batch_edit') call.truncatedSeq = seq;
+        else if (act.type === 'write') recordWrite(act.path, call, seq);
+        else if (act.type === 'live_tool') call.check = { kind: 'live', label: act.label, seq };
+        else if (act.type === 'command') {
           const kind = classifyShellCommand(act.command);
-          if (kind !== 'ignored') {
-            verifications.push({ kind, label: compactCommandLabel(act.command), stepIndex, seq, tsMs });
+          // 批量检查只有一份退出码时，不把某一项的结果借给另一档验证。
+          if (call.command && call.check?.kind !== kind) {
+            call.check = null;
+            break;
           }
+          call.command = true;
+          if (kind !== 'ignored' && !call.check) call.check = { kind, label: compactCommandLabel(act.command), seq };
         }
       }
-    }
+      return call;
+    }));
   }
 
   const swarmSummary = options?.swarmWriteSummary?.hasSubstantiveWrite
@@ -1653,17 +1613,16 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
 
   if (hasSubstantiveWrite) {
     for (const v of verifications) {
-      let isAfter = false;
+      // 以发起验证的时点为准，不用较晚的回执时间跨越写入。并行同批只信写入工具自带的 verify。
+      if (lastDirectWrite && (v.seq <= lastDirectWrite.seq ||
+          (v.call.turnIndex === lastDirectWrite.call.turnIndex && v.call !== lastDirectWrite.call) ||
+          (v.tsMs && v.tsMs < lastDirectWrite.tsMs))) continue;
       if (useSwarmAnchor && swarmSummary) {
-        if (v.tsMs > 0 && swarmSummary.lastWriteTsMs > 0) {
-          isAfter = v.tsMs >= swarmSummary.lastWriteTsMs;
-        } else {
-          isAfter = v.stepIndex > swarmSummary.lastSpawnStep;
-        }
-      } else if (lastDirectWrite) {
-        isAfter = v.seq > lastDirectWrite.seq;
+        const afterWorker = v.tsMs > 0 && swarmSummary.lastWriteTsMs > 0
+          ? v.tsMs >= swarmSummary.lastWriteTsMs
+          : v.stepIndex > swarmSummary.lastSpawnStep;
+        if (!afterWorker) continue;
       }
-      if (!isAfter) continue;
 
       if (v.kind === 'live') {
         hasLiveAfterWrite = true;
@@ -1719,14 +1678,14 @@ function buildStopLiveVerifyReason(analysis) {
       ? `（如 ${analysis.buildOrUnitSamples.join('；')}）`
       : '';
     return [
-      `【天工实机验证门禁】检测到本轮修改了实质源码（${fileText}），但最后一次改动后仅执行了构建/静态检查/单元测试${sampleText}，尚未见真实入口的实机流程验证记录。`,
-      '单测与构建通过只能验证局部假设，无法保证真实链路已接通且产生预期效果。请先核查项目配置与本地环境，从真实入口用贴近真实的数据或真实运行环境跑通完整流程，核对实际输出、状态变化或日志（本地服务优先使用 dev_server_* 或真实接口，前端页面可派 browser 子代理检查控制台与核心渲染并仅回传文字结论）。',
+      `【天工实机验证门禁】检测到本轮修改了实质源码（${fileText}），但最后一次改动后仅见构建/静态检查/单元测试成功回执${sampleText}，尚未见真实入口的实机流程验证成功记录。`,
+      '单测与构建通过只能验证局部假设，无法保证真实链路已接通且产生预期效果。请先核查项目配置与本地环境，从真实入口用贴近真实的数据或真实运行环境跑通完整流程，核对接口响应、页面快照或实际输出。启动服务、派工或投递消息本身不能证明实测通过。',
       DEGRADED_RISK_DISCLOSURE_REQUIREMENT
     ].join('\n');
   }
 
   return [
-    `【天工实机验证门禁】检测到本轮修改了实质源码（${fileText}），但最后一次改动后尚未运行任何构建测试或实机流程验证即准备收尾。`,
+    `【天工实机验证门禁】检测到本轮修改了实质源码（${fileText}），但最后一次改动后尚未见构建测试或实机流程验证的成功回执。`,
     '请先运行必要构建/测试，并先核查本地环境后从真实入口用贴近真实的数据走通完整流程，核对实际输出、状态变化或日志确认生效。',
     DEGRADED_RISK_DISCLOSURE_REQUIREMENT
   ].join('\n');
@@ -1759,7 +1718,7 @@ export function evaluateLiveVerificationStopGate(payload, ctx, { getHierarchy } 
 
   const entries = hydrateTruncatedTurnEntries(rawEntries, transcriptPath);
   const brainConvDir = resolveBrainConversationDir(transcriptPath, conversationId, appDataDir);
-  const subMeta = loadConversationSubagentMeta(brainConvDir);
+  const workers = loadConversationWorkers(brainConvDir);
 
   let lastUserStepIndex = -1;
   let lastUserTsMs = 0;
@@ -1771,15 +1730,12 @@ export function evaluateLiveVerificationStopGate(payload, ctx, { getHierarchy } 
     }
   }
 
-  const swarmWriteSummary = inspectSwarmWorkerSubstantiveWrites(brainConvDir, subMeta.workers, {
+  const swarmWriteSummary = inspectSwarmWorkerSubstantiveWrites(brainConvDir, workers, {
     lastUserStepIndex,
     lastUserTsMs
   });
 
-  const analysis = analyzeCurrentTurnVerification(entries, {
-    browserSubagentIds: subMeta.browserIds,
-    swarmWriteSummary
-  });
+  const analysis = analyzeCurrentTurnVerification(entries, { swarmWriteSummary });
   if (!analysis.hasSubstantiveWrite || analysis.hasLiveAfterWrite) {
     return null;
   }

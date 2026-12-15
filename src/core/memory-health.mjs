@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isNoiseErrorCategory } from './error-fingerprint.mjs';
+import { hasPendingCorrectionInTx } from './memory-correction.mjs';
 import { isBroadCommandPattern } from './memory-delivery-format.mjs';
 import { MAX_MEMORY_TRIGGER_VALUE_CHARS } from './evolution-contract.mjs';
 import { normalizeEvolutionPolicy, readEvolutionPolicyInTx } from './evolution-policy.mjs';
@@ -126,6 +127,7 @@ export function evaluateMemoryHealth(memory, evidence, {
     const cid = e.conversationId;
     const type = e.eventType;
     // 提炼会话的送达原件留在时间线，但不参与使用、闲置和误送样本。独立的修订仍按原规则复核。
+    if (e.channel === 'memory_get' && e.detail?.receiptConflict) continue;
     if (e.evolveExcluded && ['delivered', 'used', 'held', 'missed', 'failed', 'misdelivered'].includes(type)) continue;
     if (type === 'used' || type === 'held' || (type === 'delivered' && e.channel === 'memory_get')) lastUsedMs = e.ts;
     if (e.ts < since || isDismissed?.(e)) continue;
@@ -300,17 +302,35 @@ function adjust(db, before, decision, events, now, proposalId = 0) {
   return { after, revisionId, adjustment: { ...decision, revisionId, eventId, actor } };
 }
 
-function draftFor(memory, decision, latestRevisionId) {
+function draftFor(db, memory, decision, latestRevisionId) {
   const action = decision.proposal;
   return {
     memoryIds: [memory.id], action, reason: action === 'archive' ? 'health_archive' : 'health_idle',
     baseRevisionId: latestRevisionId, baseLastUsedMs: decision.lastUsedMs,
+    ...(decision.eventIds.length && { baseEventDigest: memoryEvidenceDigestInTx(db, decision.eventIds) }),
     baseVersion: createHash('sha256').update(JSON.stringify(memory)).digest('hex')
   };
 }
 
+// 闲置天数或失守次数相同不代表依据未变。封存原件摘要，不把详情复制进收件箱或复审快照。
+export function memoryEvidenceDigestInTx(db, eventIds, revisionIds = []) {
+  const digest = createHash('sha256');
+  for (const [table, ids] of [['memory_events', eventIds], ['memory_revisions', revisionIds]]) {
+    if (!ids.length) continue;
+    const rows = db.prepare(`SELECT * FROM ${table} WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id`)
+      .iterate(JSON.stringify(ids));
+    let count = 0;
+    for (const row of rows) {
+      digest.update(JSON.stringify(row));
+      count++;
+    }
+    if (count !== ids.length) throw new Error('记忆原始证据已缺失');
+  }
+  return digest.digest('hex');
+}
+
 function propose(db, memory, decision, latestRevisionId, now) {
-  const draft = draftFor(memory, decision, latestRevisionId);
+  const draft = draftFor(db, memory, decision, latestRevisionId);
   const key = 'memory_health:' + createHash('sha256').update(JSON.stringify(draft)).digest('hex');
   if (db.prepare('SELECT 1 FROM evolution_inbox WHERE dedupe_key = ?').get(key)) return null;
   if (db.prepare("SELECT COUNT(*) AS n FROM evolution_inbox WHERE status = 'pending'").get().n >= 100) {
@@ -346,6 +366,10 @@ function daily(db, ctx) {
     WHERE status = 'active' AND source_type = 'native' AND created_ms <= ? ORDER BY id
   `).all(now);
   for (const { id } of memories) {
+    if (hasPendingCorrectionInTx(db, id)) {
+      result.deferred.push({ memoryId: id, reason: 'correction_pending' });
+      continue;
+    }
     const memory = readMemorySnapshotInTx(db, id);
     let context;
     try {
@@ -368,7 +392,7 @@ function daily(db, ctx) {
       if (after.status === 'archived' && memory.filePath) result.archives.push(memory);
       state = after;
       version = revisionId;
-    } else if (events.some(e => e.id > indexedThrough && (e.eventType === 'used' || e.channel === 'memory_get'))) {
+    } else if (events.some(e => e.id > indexedThrough && (e.eventType === 'used' || (e.channel === 'memory_get' && !e.detail?.receiptConflict)))) {
       queueMemoryHealthIndexInTx(db, id);
     }
     if (decision.proposal) {
@@ -401,20 +425,22 @@ export function runMemoryHealthAdjustment({ dataDir, now = Date.now(), skipIfLoc
 /** 批准闲置提案时重新计算，禁止使用经编辑的编号、动作、已过期版本或未完成对账的文件。 */
 export function applyMemoryHealthProposal(draft, { proposalId, dataDir, now = Date.now(), skipIfLocked = true } = {}) {
   const ctx = { dataDir, now: Number(now), skipIfLocked };
-  const invalid = { ok: false, reason: '闲置提案已变化或不再适用，请刷新后复核' };
+  const invalid = { ok: false, reason: '闲置提案或原依据已变化，请重新核验' };
   if (!Number.isSafeInteger(ctx.now) || ctx.now <= 0 || !Number.isSafeInteger(proposalId) || proposalId <= 0) return invalid;
   try {
     const outcome = withEvolutionWriteTransaction(db => {
       const item = db.prepare(`
         SELECT * FROM evolution_inbox WHERE id = ? AND target_kind = 'stale_cleanup' AND status = 'pending'
       `).get(proposalId);
+      const evidence = item && json(item.evidence_json);
       if (!item || item.created_ms > ctx.now || !isDeepStrictEqual(json(item.draft_payload_json), draft) ||
-          json(item.evidence_json).source !== 'memory_health' || draft?.memoryIds?.length !== 1) return invalid;
+          evidence.source !== 'memory_health' || draft?.memoryIds?.length !== 1 || evidence.memoryId !== draft.memoryIds[0]) return invalid;
       const memory = readMemorySnapshotInTx(db, draft.memoryIds[0]);
       if (!memory || memory.sourceType !== 'native' || memory.status !== 'active' || memory.pinned ||
           memory.workspaceHash !== item.workspace_hash || !SOFT_TIERS.has(memory.tier)) return invalid;
       const { decision, latestRevisionId, automatic, events } = readContext(db, memory, ctx.now);
-      if (automatic || !decision.proposal || !isDeepStrictEqual(draftFor(memory, decision, latestRevisionId), draft) ||
+      if (automatic || !decision.proposal || !isDeepStrictEqual(evidence.eventIds, decision.eventIds) ||
+          !isDeepStrictEqual(draftFor(db, memory, decision, latestRevisionId), draft) ||
           !isMemoryHealthFileCurrent(db, memory, ctx, draft.action === 'archive')) return invalid;
       const archive = draft.action === 'archive';
       const approved = { ...decision, tier: 'T0', ...(archive ? { status: 'archived', health: 'archived' } : {}) };

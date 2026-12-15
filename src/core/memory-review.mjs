@@ -8,7 +8,7 @@ import { readEvolutionPolicyInTx } from './evolution-policy.mjs';
 import { automaticScope } from './evolution-scheduler-scope.mjs';
 import { openEvolutionDb, readEvolveDeliveryConversationsInTx, readMemorySnapshotInTx } from './evolution-store.mjs';
 import { guardCalibration } from './guard-calibration.mjs';
-import { evaluateMemoryHealth, readMemoryHealthWindow } from './memory-health.mjs';
+import { evaluateMemoryHealth, memoryEvidenceDigestInTx, readMemoryHealthWindow } from './memory-health.mjs';
 import { activeGuardIssuedMsInTx } from './memory-tier-change.mjs';
 import { redactCredentialsDeep, redactCredentialText, redactSensitiveText } from './privacy-redact.mjs';
 import { validateRulePatchDraft } from './rule-patch-files.mjs';
@@ -350,6 +350,14 @@ function reviewTopic(m, peers, duplicates, context, now, guardRevision) {
   };
 }
 
+// 出题即固定原件，避免登记回合时把迟到的改判误认作当时依据。升档和扩域另有不在本地事件页内的反例。
+export function reviewEvidenceDigestInTx(db, { eventIds, snapshot }) {
+  const { revisionIds = [], promotion, expansion } = snapshot;
+  const events = new Set([...eventIds, ...(promotion?.eventIds || []), ...(expansion?.eventIds || [])]);
+  const revisions = new Set([...revisionIds, promotion?.revisionId].filter(validId));
+  return memoryEvidenceDigestInTx(db, [...events], [...revisions]);
+}
+
 export function reviewMemories({
   dataDir, now = Date.now(), workspaceHash = '', policy,
   automatic = false, scope = automatic ? automaticScope(dataDir) : null
@@ -389,6 +397,7 @@ export function reviewMemories({
       const topic = reviewTopic(m, groups.get(cause(m)), duplicates, contexts, now, guardRevision);
       if (topic) {
         topic.snapshot.revisionIds = topic.memoryIds.map(id => version.get(id).id);
+        topic.snapshot.evidenceDigest = reviewEvidenceDigestInTx(db, topic);
         topics.push(topic);
       }
     }

@@ -87,9 +87,20 @@ test('原项目的具名复审、面板和历史申请均不能在扩域后重�
   assert.ok(rollbackMemoryRevision(expanded.revisionId, { ...ctx, now: now + 200 }).ok);
   const current = preview(original.id);
   assert.equal(current.scope, 'project_private');
-  const approved = approve(original.id, current.approvalHash);
+  // 恢复原作用域不会复活旧复审的授权。原提案需重新复核生成，面板独立申请仍可批准与撤销。
+  const stale = approve(original.id, current.approvalHash);
+  assert.equal(stale.ok, false);
+  assert.equal(stale.reason, 'insufficient_evidence');
+  assert.match(stale.error, /重新核验/);
+  assert.equal(getProjectMemoryById(id, ctx).tier, 'T1');
+  const panelId = proposals[1];
+  const panel = preview(panelId);
+  assert.equal(panel.scope, 'project_private');
+  const approved = approve(panelId, panel.approvalHash);
   assert.ok(approved.ok, approved.error);
+  assert.equal(getProjectMemoryById(id, ctx).tier, 'T3');
   assert.ok(rollbackMemoryRevision(approved.revisionId, { ...ctx, now: now + 300 }).ok);
+  assert.equal(getProjectMemoryById(id, ctx).tier, 'T1');
 });
 
 test('原本全局的经验允许面板直接申请，旧式手动申请可带来源项目哈希', t => {

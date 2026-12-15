@@ -98,11 +98,12 @@ function readResults(entries, workspaceHash, now) {
         calls.push(result);
       }
     } else if (type === 'GENERIC') {
-      const result = batch.take(entry)?.result;
+      const call = batch.take(entry);
+      const result = call?.result;
       if (!result) continue;
       result.time = ts;
-      if (!result.callHash && !result.onlyCall || entry.is_error || entry.isError || entry.error) continue;
-      const outcome = extractCommandOutcome(entry.content);
+      if (!result.callHash && !result.onlyCall || batch.remaining.has(call)) continue;
+      const outcome = extractCommandOutcome(entry.content, entry);
       if (outcome.kind === 'success' && /^Command exited with code 0(?:\s|$)/i.test(outcome.cleanText)) {
         result.receiptHash = transcriptEntryHash(entry);
       }

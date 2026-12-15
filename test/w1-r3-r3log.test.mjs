@@ -242,6 +242,22 @@ test('W1R3-25 只有采纳、派工和首次复发严格有序才判通过', (t)
   assert.deepEqual(rows, [true, false, false, false, false, false, true].map((v) => [v, v]));
 });
 
+test('A3 工具失败不等于记忆确定未写入，超时与取消不得推断写入去向', () => {
+  const cases = [
+    [result(2, 'Error: tool execution timed out'), 'unknown'],
+    [{ ...result(2, saved), status: 'CANCELLED' }, 'unknown'],
+    [{ ...result(2, saved), is_error: true }, 'unknown'],
+    [result(2, '记忆未保存：参数无效'), 'failed'],
+    [result(2, saved), 'ok']
+  ];
+  for (const [entry, expected] of cases) {
+    const writeTrace = new Map();
+    extractTranscriptFrictionSignals([user(0), call(1, 'memory_save', good), entry],
+      sanitizeSessionState(null, cid), { now: t0 + 4000, writeTrace });
+    assert.deepEqual([...writeTrace.values()].flat().map(item => item.status), [expected]);
+  }
+});
+
 test('W1R3-26 空参、超时或无结果不能靠猜测写入去向通过回放', (t) => {
   const rows = [[], [result(6, 'Error: tool execution timed out')], [result(6, saved)]].map((tail, i) =>
     fixture(t).replay([call(5, 'memory_save', i === 1 ? good : {}), ...tail]));

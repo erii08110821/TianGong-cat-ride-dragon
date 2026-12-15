@@ -1316,6 +1316,12 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
         const cause = ev.eventType === 'health_adjusted' && Array.isArray(detail.conditions)
           ? detail.conditions.map(key => HEALTH_LABELS[String(key)]?.label).filter(Boolean).join('、')
           : '';
+        const review = detail.correction as { state?: string; original?: string; dependent?: boolean } | undefined;
+        const pending = review?.state === 'review'
+          ? `原${review.original === 'missed' ? '漏送' : '误送'}待复核，不参与计分${review.dependent ? '，请核对相关调整或提案' : ''}`
+          : detail.receiptConflict ? '读取回执冲突，待复核'
+          : detail.dispatchPending || detail.deliveryPending ? '送达待核实'
+          : detail.source === 'receipt_history' ? '旧回执已核实，不重复计分' : '';
         const proof = Number.isSafeInteger(detail.signalId) ? `线索 #${detail.signalId}` : '';
         const activity = [
           EVENT_TYPE_LABELS[ev.eventType] || ev.eventType,
@@ -1326,7 +1332,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
           detail.passKind === 'once' ? '单次放行' : detail.passKind === 'retry' ? '重试放行' : '',
           Array.isArray(detail.patterns) ? detail.patterns.join('、') : '',
           Number.isSafeInteger(detail.proposalId) ? `提案 #${detail.proposalId}` : '',
-          cause, proof
+          cause, proof, pending
         ].filter(Boolean).join(' · ');
         li.appendChild(createEl('span', 'evo-mc-timeline-text', activity + triggerText + stateText));
         if (ev.conversationId) li.appendChild(renderConversationLink(ev.conversationId));

@@ -817,6 +817,38 @@ test('friction-collector (M5): evolution.db 写库失败时不推进水位，恢
   }
 });
 
+test('A3 长输出只跳过宿主完整提示头，正文引用和伪造半段不能当退出码', () => {
+  const prefix = "The tool's output was truncated due to being too long. You can find the full output in a file at example.txt\n\n" +
+    'Here is a preview with the middle of the output truncated:\n';
+  const text = 'Command exited with code 0.\nCommand output:\nError: 这是测试输出';
+  assert.equal(extractCommandOutcome(prefix + text).kind, 'success');
+  assert.equal(extractCommandOutcome('引用：\n' + prefix + text).exitCode, null);
+  assert.equal(extractCommandOutcome(prefix.split('\n\n')[0] + '\n' + text).exitCode, null);
+});
+
+test('A3 命令状态：取消、后台启动和无码正文不能生成修复，带编号的后续终态只认一次', () => {
+  const start = Date.parse('2026-06-01T00:00:00Z');
+  const request = (id, delta) => ({ type: 'PLANNER_RESPONSE', ts: start + delta,
+    tool_calls: [{ name: 'run_command', id, args: { CommandLine: 'npm test' } }] });
+  const result = (id, delta, content, status = 'DONE') => ({
+    type: 'GENERIC', ts: start + delta, tool_call_id: id, content, status
+  });
+  const state = { recentFailedCmds: [] }, ctx = { conversationId: 'isolated', now: start + 100 };
+  const zero = 'Command exited with code 0.';
+  const first = extractTranscriptFrictionSignals([
+    request('a', 1), result('a', 2, 'Command exited with code 1.\nError: failed'),
+    request('b', 3), result('b', 4, zero, 'CANCELLED'),
+    request('c', 5), result('c', 6, '运行中'),
+    request('d', 7), result('d', 8, zero, 'ERROR'),
+    request('e', 9), result('e', 10, '说明中引用 ' + zero),
+    request('f', 11), result('f', 12, 'Tool is running as a background task with task id: example')
+  ], state, ctx);
+  assert.deepEqual(first.map(s => s.signalType), ['cmd_fail']);
+  const last = result('f', 14, zero);
+  const second = extractTranscriptFrictionSignals([result('f', 13, zero, 'RUNNING'), last, last], state, ctx);
+  assert.deepEqual(second.map(s => [s.signalType, s.ts]), [['cmd_fail_then_fix', start + 14]]);
+});
+
 test('friction-collector: 新版后台任务输出不误报 cmd_fail，多行测试报错聚焦摘要且与 computeErrorFingerprint 对齐', () => {
   const bgContent =
     'Tool is running as a background task with task id: 1a3b4506-0fbc-4e82-971d-702f8c5a74f3/task-562\nTask Description: Remove-Item temp.mjs -Force -ErrorAction SilentlyContinue';

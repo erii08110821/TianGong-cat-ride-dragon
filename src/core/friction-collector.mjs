@@ -25,8 +25,15 @@ import {
 import {
   getAntigravityRoot,
   getSwarmChildren,
-  readConversationSummaries
+  readConversationSummaries,
+  readConversationSteps
 } from './antigravity-db.mjs';
+import { prepareDeliveryRecovery, finishDeliveryRecovery } from './delivery-recovery.mjs';
+import { classifyToolResult, commandExitCode, pendingToolBatch, resultHeader, toolCallKey } from './tool-result.mjs';
+export { pendingToolBatch } from './tool-result.mjs';
+import { decodeFields, nestedFields, stringField } from './protobuf.mjs';
+import { DISPATCH_BRIEF_HEADER, DISPATCH_BRIEF_MARKER } from './memory-delivery-format.mjs';
+import { SUBSESSION_MAX_LINES } from './evolution-contract.mjs';
 import {
   ERROR_SIGNAL_RE,
   classifyErrorCategory,
@@ -159,11 +166,8 @@ const BATCH_EDIT_TOOLS = new Set([
   'mcp__agy-fast__fast_apply_edits'
 ]);
 
-const COMMAND_EXIT_CODE_RE = /Command exited with code (\d+)/i;
-const COMMAND_EXIT_CODE_HEAD_RE = /^Command exited with code \d+/i;
-const COMMAND_BACKGROUND_RE = /^(?:Command running in background|Started background command|Background command ID|Tool is running as a background task)/i;
 const ESCAPE_TAG_RE = /(?:^|[^a-z0-9_-])(#(?:skip-[a-z0-9-]+|force|allow-danger|allow-3p|continue|memory-stale))(?![a-z0-9_-])/i;
-const HEADER_PREFIX_RE = /^(?:Created At|Completed At):\s*[^\r\n]*\r?\n?/gim;
+
 const ANSI_STRIP_RE = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]/g;
 const COMMAND_SUBRUNNERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'npx']);
 
@@ -319,39 +323,220 @@ function parseMemoryGetIds(args) {
   return out;
 }
 
-// 仅接受本次请求实际返回的条目。回执正文（含记忆全文）不落盘，入队只留编号和时间。
-function memoryGetReceipt(call, entry, conversationId, workspaceHash) {
-  if (!call.ts || !Array.isArray(call.ids) || entry.is_error || entry.isError || entry.error || entry.ok === false) return null;
+// 核对上次水位末尾，区分正常追加与末条回执被同长或更长的记录替换。
+function readCheckpoint(file, offset) {
+  if (!(offset > 0)) return '';
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+    const bytes = Buffer.alloc(Math.min(offset, 4096));
+    if (readSync(fd, bytes, 0, bytes.length, offset - bytes.length) !== bytes.length) return '';
+    return createHash('sha256').update(bytes).digest('hex');
+  } catch { return ''; } finally {
+    if (fd !== undefined) try { closeSync(fd); } catch { /* 只读 */ }
+  }
+}
+
+// 仅在增量页含全文调用时按索引点读。原始载荷、调用标识和记忆正文都不写入状态。
+function readEvidenceFor(appDataDir, conversationId, path) {
+  const root = getAntigravityRoot(appDataDir);
+  let full, lastIndex, lastStep;
+  return {
+    step(index) {
+      if (!Number.isSafeInteger(index) || index < 0) return null;
+      if (index === lastIndex) return lastStep;
+      if (!isManagedHomePath(root, join(root, 'conversations', `${conversationId}.db`))) return null;
+      lastIndex = index;
+      [lastStep] = readConversationSteps(conversationId, { appDataDir, afterIdx: index - 1, throughIdx: index,
+        includePayload: true, includeMetadata: true, maxPayloadBytes: MAX_TRANSCRIPT_LINE_BYTES });
+      return lastStep;
+    },
+    complete(entry) {
+      if (!Number.isSafeInteger(entry.step_index)) return null;
+      if (!full) {
+        const file = join(dirname(path), 'transcript_full.jsonl');
+        if (!isManagedHomePath(root, file)) return null;
+        full = new Map();
+        for (const item of readTranscriptIncrementalChunk(file, 0, MAX_TRANSCRIPT_LINE_BYTES).entries) {
+          full.set(item.step_index, full.has(item.step_index) ? null : item);
+        }
+      }
+      const item = full.get(entry.step_index);
+      return item?.type === 'GENERIC' && item.created_at === entry.created_at &&
+        item.status === entry.status && !item.truncated_fields?.includes?.('content') &&
+        toolCallKey(item.tool_call_id ?? item.toolCallId) === toolCallKey(entry.tool_call_id ?? entry.toolCallId) ? item : null;
+    }
+  };
+}
+
+// 旧回执按请求时刻定位原始槽位。只读本页涉及的会话，不重放其它工具或重新产生摩擦线索。
+export function recoverReadReceipts(page, opts) {
+  const groups = new Map(), recovered = [];
+  for (const row of page.calls || []) {
+    const cid = row.conversation_id;
+    if (!isSafeConversationId(cid) || safeSignalIdentifier(cid) !== cid) continue;
+    if (!groups.has(cid)) groups.set(cid, new Map());
+    const detail = JSON.parse(row.detail_json), calls = groups.get(cid);
+    if (!calls.has(detail.receiptUid)) calls.set(detail.receiptUid, []);
+    calls.get(detail.receiptUid).push(row);
+  }
+  if (!groups.size) return recovered;
+  const cids = [...groups.keys()];
+  const scopes = createWorkspaceContext(cids, opts.appDataDir);
+  const verdicts = readConversationEvolveVerdicts(cids, opts);
+  for (const [cid, expected] of groups) {
+    const scope = scopes.scopeFor(cid);
+    if (scope.pending || verdicts.get(cid) !== false) continue;
+    const file = transcriptPathFor(scopes.brainDir, cid);
+    if (!isManagedHomePath(dirname(scopes.brainDir), file)) continue;
+    const times = new Set([...expected.values()].map(rows => JSON.parse(rows[0].detail_json).requestedMs));
+    const entries = readTranscriptIncrementalChunk(file, 0, MAX_TRANSCRIPT_LINE_BYTES * 2).entries;
+    const evidence = readEvidenceFor(opts.appDataDir, cid, file), found = new Map();
+    for (const [i, entry] of entries.entries()) {
+      if (entry.type !== 'PLANNER_RESPONSE' || !times.has(parseEntryTimestampMs(entry, 0))) continue;
+      const calls = extractToolCallsFromEntry(entry);
+      if (!calls.some(c => c.memoryGetIds?.length)) continue;
+      const batch = pendingToolBatch(calls.map((c, index) => c.memoryGetIds?.length ? readRequest(c, entry, index, evidence) : c));
+      for (let k = i + 1; k < entries.length && batch.remaining.size; k++) {
+        const reply = entries[k];
+        if (reply.type !== 'GENERIC') break;
+        const raw = readResultStep(evidence.step(reply.step_index));
+        if (!raw) continue;
+        const call = batch.take(reply, toolCallKey(reply.tool_call_id ?? reply.toolCallId) || raw.callKey);
+        if (call?.kind !== 'memory_get') continue;
+        const sig = memoryGetReceipt(call, reply, cid, scope.workspaceHash, raw, evidence);
+        if (!sig || sig.rejected || sig.receiptSource !== 'steps.completed' || sig.receiptTs > opts.now) continue;
+        const rows = expected.get(sig.legacyUid);
+        if (!rows || rows.length !== sig.ids.length || rows.some(r => !sig.ids.includes(r.memory_id) ||
+            r.workspace_hash !== scope.workspaceHash || r.ts !== parseEntryTimestampMs(reply, 0))) continue;
+        found.set(sig.legacyUid, found.has(sig.legacyUid) ? null : { ...sig,
+          priorReceipts: rows.map(r => [r.id, r.memory_id, r.detail_json]) });
+      }
+    }
+    for (const sig of found.values()) if (sig) recovered.push(sig);
+  }
+  return recovered;
+}
+
+function decodeReadCall(bytes) {
+  const fields = decodeFields(bytes);
+  if (![1, 2, 3].every(k => fields.get(k)?.length === 1)) return null;
+  const callKey = toolCallKey(stringField(fields, 1));
+  if (!callKey || !MEMORY_GET_TOOL_RE.test(stringField(fields, 2))) return null;
+  return { callKey, ids: parseMemoryGetIds(parseToolArgs(stringField(fields, 3))) };
+}
+
+function sameClock(raw, ms) {
+  if (!raw) return true;
+  const timestamp = Date.parse(raw);
+  return /T\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)$/.test(raw)
+    ? Math.floor(ms / 1000) * 1000 === timestamp : Math.floor(ms) === timestamp;
+}
+
+function readRequest(call, entry, index, evidence) {
+  const step = evidence?.step(entry.step_index);
+  const ts = parseEntryTimestampMs(entry, 0);
+  const request = { kind: 'memory_get', ts, ids: call.memoryGetIds, index, callKey: call.callKey,
+    requestStep: entry.step_index, transcriptTs: ts, explicitKey: call.callKey };
+  if (entry.status && !['DONE', 'COMPLETED', 'SUCCESS'].includes(entry.status)) request.invalid = true;
+  if (!step) return request;
+  try {
+    const messages = nestedFields(decodeFields(step.stepPayload), 20).get(7) || [];
+    const raw = decodeReadCall(messages[index]);
+    const created = step.timings.createdMs;
+    if (step.stepType !== '15' || step.status !== '3' || step.hasError || !raw || !created ||
+        !sameClock(entry.created_at, created) || (call.callKey && call.callKey !== raw.callKey) ||
+        String(raw.ids) !== String(request.ids) || messages.length !== entry.tool_calls.length ||
+        messages.filter(m => toolCallKey(stringField(decodeFields(m), 1)) === raw.callKey).length !== 1) {
+      return { ...request, invalid: true };
+    }
+    return { ...request, callKey: raw.callKey, ts: Math.floor(created), raw: true };
+  } catch { return { ...request, invalid: true }; }
+}
+
+// AG 请求载荷 20/7 与工具步骤 metadata[4] 按调用号配对。字段 7 是工具结束，
+// 字段 8 才是宿主完成；MCP 可能在两者之间取时写账。
+function readResultStep(step) {
+  if (!step) return null;
+  try {
+    const calls = decodeFields(step.metadata).get(4) || [];
+    const call = calls.length === 1 && decodeReadCall(calls[0]);
+    if (!call) return null;
+    const { createdMs, completedMs } = step.timings;
+    const result = nestedFields(decodeFields(step.stepPayload), 140);
+    const body = (result.get(2) || []).map(part => stringField(decodeFields(part), 1)).join('').trim();
+    return { ...call, body, start: Math.floor(createdMs), end: Math.floor(completedMs),
+      valid: step.stepType === '132' && step.status === '3' && !step.hasError && createdMs > 0 && completedMs >= createdMs };
+  } catch { return null; }
+}
+
+function returnedIds(call, entry, body) {
   const structured = entry.structuredContent ?? entry.structured_content;
-  let receiptTs = parseEntryTimestampMs(entry, 0);
-  const text = typeof entry.content === 'string' ? entry.content.trim() : '';
-  const header = /^(?:Created At:[^\r\n]*\r?\n)?(?:Completed At:([^\r\n]*)\r?\n)?/i.exec(text);
-  const completed = Date.parse(header[1] || '');
-  if (completed > 0) receiptTs = Math.max(receiptTs, completed);
-  if (receiptTs < call.ts) return null;
-  let ids, numbered = true;
+  let ids;
   if (structured) {
-    if (structured.ok !== true || !Array.isArray(structured.items)) return null;
-    ids = call.ids.filter(id => structured.items.some(item => item?.id === id));
+    if (structured.ok !== true || !Array.isArray(structured.items)) return [];
+    ids = structured.items.map(item => item?.id);
+    if (ids.some(id => structured.missing?.includes?.(id))) return [];
+    if (body && /^(?:未找到|未读取|没有找到|not found|permission denied|access denied)/i.test(body)) return [];
   } else {
-    const body = text.slice(header[0].length).trimStart();
-    if (call.ids.length === 1 && /^(?:成功|success)$/i.test(body)) {
-      ids = call.ids;
-      numbered = false;
-    } else {
-      // formatMemoryGetResult 的首行必须是记忆标题，错误回执里引用标题不算成功。
-      if (!/^#\d+ \[[a-z_]+\] /.test(body)) return null;
-      const found = new Set();
-      for (const match of body.matchAll(/(?:^|\r?\n\r?\n)#(\d+) \[[a-z_]+\] /g)) found.add(Number(match[1]));
-      const missing = /(?:^|\r?\n\r?\n)未找到：([#\d、]+)$/.exec(body);
-      if (missing) for (const ref of missing[1].split('、')) found.delete(Number(ref.slice(1)));
-      ids = call.ids.filter(id => found.has(id));
+    if (!/^#\d+ \[[a-z_]+\] \S/.test(body)) return [];
+    ids = [...body.matchAll(/(?:^|\r?\n\r?\n)#(\d+) \[[a-z_]+\] \S/g)].map(m => Number(m[1]));
+    const missing = /(?:^|\r?\n\r?\n)未找到：([#\d、]+)$/.exec(body);
+    if (missing) {
+      const excluded = missing[1].split('、').map(ref => Number(ref.slice(1)));
+      ids = ids.filter(id => !excluded.includes(id));
     }
   }
-  if (!ids.length) return null;
-  const sig = { signalType: 'memory_get_call', ts: call.ts, receiptTs, conversationId, workspaceHash, ids, numbered };
-  sig.uid = computeSignalUid({ ...sig, target: [receiptTs, call.callKey || call.index, ...ids].join(',') });
-  return sig;
+  if (new Set(ids).size !== ids.length || ids.some(id => !call.ids.includes(id))) return [];
+  return ids;
+}
+
+function memoryGetReceipt(call, entry, conversationId, workspaceHash, raw, evidence) {
+  if (!call.ts || !Array.isArray(call.ids)) return null;
+  const at = parseEntryTimestampMs(entry, 0);
+  const sig = { signalType: 'memory_get_call', ts: call.ts, conversationId, workspaceHash, ids: call.ids };
+  // 回执被重写时用请求身份找到原件，不因完成时间或返回编号变化而认领第二次。
+  const transcriptTs = call.transcriptTs || call.ts;
+  const identity = call.explicitKey || [call.requestStep, call.index, ...call.ids].join(',');
+  sig.requestRef = computeSignalUid({ ...sig, ts: transcriptTs, target: identity });
+  sig.uid = call.callKey ? computeSignalUid({ ...sig, ts: 0, target: call.callKey }) : sig.requestRef;
+  const legacyUid = ids => computeSignalUid({ ...sig, ts: transcriptTs, target: [at, call.explicitKey || call.index, ...ids].join(',') });
+  sig.legacyUid = legacyUid(call.ids);
+  const reject = reason => ({ ...sig, receiptTs: Math.max(call.ts, at), rejected: reason });
+  const state = classifyToolResult(entry);
+  if (state === 'started' || state === 'request') return null;
+  if (state === 'failed' || state === 'cancelled') return reject(state);
+  if (call.invalid || !at || at < (call.transcriptTs || call.ts)) return reject('request');
+  const truncated = entry.truncated_fields?.includes?.('content');
+  if (truncated && entry.status && !['DONE', 'COMPLETED', 'SUCCESS'].includes(entry.status)) return reject('incomplete');
+  const complete = truncated ? evidence?.complete(entry) : entry;
+  if (complete && classifyToolResult(complete) !== 'completed') return reject('incomplete');
+  const { created, completed, body } = resultHeader((complete || entry).content);
+  let text = body;
+  if (call.raw || raw) {
+    if (!call.raw || !raw?.valid || !raw.body || raw.callKey !== call.callKey || String(raw.ids) !== String(call.ids) ||
+        call.requestStep >= entry.step_index || raw.start < call.ts || !sameClock(entry.created_at, raw.start) ||
+        !sameClock(created, raw.start) || !sameClock(completed, raw.end) || (complete && raw.body !== body)) return reject('conflict');
+    text = raw.body;
+    sig.toolStartedMs = raw.start;
+    sig.receiptTs = raw.end;
+    sig.receiptSource = 'steps.completed';
+  } else {
+    if (!complete) return reject('incomplete');
+    // 旧数值转录的 ts 本身是回执时刻，不依赖可选的展示头。
+    const numeric = Number.isFinite(entry.ts);
+    const start = created == null || numeric ? call.ts : Date.parse(created);
+    const end = completed == null || numeric ? at : Date.parse(completed);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < Math.max(at, start, call.ts)) return reject('clock');
+    sig.toolStartedMs = Math.max(start, call.ts);
+    sig.receiptTs = end;
+    sig.receiptSource = completed == null || numeric ? 'transcript' : 'transcript.completed';
+  }
+  const numbered = !(call.ids.length === 1 && /^(?:成功|success)$/i.test(text) &&
+    !complete?.structuredContent && !complete?.structured_content);
+  const ids = numbered ? returnedIds(call, complete || entry, text) : call.ids;
+  if (!ids.length) return reject('result');
+  return { ...sig, ids, numbered, legacyUid: legacyUid(ids) };
 }
 
 /**
@@ -559,34 +744,6 @@ export function extractToolCallsFromEntry(entry, { traceWrites = false, traceRea
   return calls;
 }
 
-function toolCallKey(id) {
-  return id == null || id === '' ? '' : createHash('sha256').update(String(id)).digest('hex');
-}
-
-/** 有编号和无编号调用分别配对。无编号回执只消费无编号槽位，不能抢占后到的明确编号。 */
-export function pendingToolBatch(calls) {
-  const remaining = new Set(calls);
-  const ordered = new Set();
-  const keyed = new Map();
-  for (const call of remaining) {
-    if (call.callKey) keyed.set(call.callKey, keyed.has(call.callKey) ? null : call);
-    else ordered.add(call);
-  }
-  const sequence = ordered.values();
-  return {
-    discardUnnumbered() {
-      for (const call of ordered) remaining.delete(call);
-      ordered.clear();
-    },
-    take(entry) {
-      const key = toolCallKey(entry.tool_call_id ?? entry.toolCallId);
-      const call = key ? keyed.get(key) : sequence.next().value;
-      return call && remaining.delete(call) ? call : null;
-    },
-    remaining
-  };
-}
-
 // 跨扫描只保存最近 32 项的完整详情，更早的调用仍占一个回执位置。记忆读写只含工具名、摘要及编号，
 // 必须保留判定所需信息。整批的输入已受 transcript 单次读取字节上限约束。
 function compactPendingCalls(calls) {
@@ -679,16 +836,21 @@ export function isSameCommandTarget(failedCmd, successCmd) {
 /**
  * 解析 GENERIC 命令输出判定成功/失败/中性
  */
-export function extractCommandOutcome(content) {
+export function extractCommandOutcome(content, entry = {}) {
   const raw = typeof content === 'string' ? content : '';
   if (!raw.trim()) return { kind: 'neutral', exitCode: null, cleanText: '', multilineText: '' };
 
-  const withoutHeaders = raw.replace(HEADER_PREFIX_RE, '').trim();
+  const { body: withoutHeaders } = resultHeader(raw);
   const multilineText = withoutHeaders.replace(ANSI_STRIP_RE, '').trim();
   const cleanText = multilineText.replace(/\s+/g, ' ').trim();
   if (!cleanText) return { kind: 'neutral', exitCode: null, cleanText: '', multilineText: '' };
 
-  if (!COMMAND_EXIT_CODE_HEAD_RE.test(withoutHeaders)) {
+  const state = classifyToolResult({ ...entry, content: raw }, { command: true });
+  if (state === 'cancelled' || state === 'request' || state === 'started') {
+    return { kind: state === 'started' ? 'background' : 'neutral', exitCode: null, cleanText, multilineText };
+  }
+  const exitCode = commandExitCode(withoutHeaders);
+  if (exitCode === null) {
     // 钩子拦截（已由 gate_intercept 记录）与错配到命令的其他工具输出（如 read_file 正文）均不是命令失败
     const category = classifyErrorCategory(multilineText);
     if (category === 'noise_hook_denied' || category === 'noise_misattributed_output') {
@@ -696,26 +858,15 @@ export function extractCommandOutcome(content) {
     }
   }
 
-  const exitMatch = COMMAND_EXIT_CODE_RE.exec(withoutHeaders);
-  const exitCode = exitMatch ? Number(exitMatch[1]) : null;
-  if (exitCode === 0) {
-    return { kind: 'success', exitCode: 0, cleanText, multilineText };
-  }
-
-  if (exitCode === null && COMMAND_BACKGROUND_RE.test(multilineText)) {
-    return { kind: 'background', exitCode: null, cleanText, multilineText };
-  }
+  if (state === 'completed') return { kind: 'success', exitCode: 0, cleanText, multilineText };
+  if (exitCode === 0) return { kind: 'neutral', exitCode: null, cleanText, multilineText };
 
   if (ERROR_SIGNAL_RE.test(cleanText)) {
     return { kind: 'fail', exitCode, cleanText, multilineText };
   }
 
-  if (exitCode !== null && exitCode > 0) {
-    // 非零退出但无错误关键词（如 rg/grep 无匹配返回 1），不误报为 cmd_fail，也不视作成功修复
-    return { kind: 'neutral', exitCode, cleanText, multilineText };
-  }
-
-  return { kind: 'success', exitCode: 0, cleanText, multilineText };
+  // 无退出码或非零但无错误关键词（如 rg 无匹配），不推断失败，也不视作修复。
+  return { kind: 'neutral', exitCode, cleanText, multilineText };
 }
 
 function createEmptySessionState(convId) {
@@ -777,6 +928,7 @@ export function sanitizeSessionState(raw, convId) {
   base.offset = Number.isFinite(Number(raw.offset)) && Number(raw.offset) >= 0 ? Math.trunc(Number(raw.offset)) : 0;
   base.discardLine = raw.discardLine === true;
   base.catchingUp = raw.catchingUp === true;
+  if (/^[a-f0-9]{64}$/.test(raw.readCheckpoint)) base.readCheckpoint = raw.readCheckpoint;
   base.lastMtimeMs = Number.isFinite(Number(raw.lastMtimeMs)) && Number(raw.lastMtimeMs) >= 0 ? Math.trunc(Number(raw.lastMtimeMs)) : 0;
   base.lastSeenMs = Number.isFinite(Number(raw.lastSeenMs)) && Number(raw.lastSeenMs) >= 0 ? Math.trunc(Number(raw.lastSeenMs)) : 0;
   base.workspaceHash = typeof raw.workspaceHash === 'string' ? safeSignalIdentifier(raw.workspaceHash.trim()) : '';
@@ -909,6 +1061,7 @@ export function extractTranscriptFrictionSignals(
     repeatThreshold = DEFAULT_REPEAT_EDIT_THRESHOLD,
     finalizeIdle = true,
     onAssistantSummary = null,
+    readEvidence = null,
     // 回放专用。入参仅留在内存，不进入线索、待审提案和跨轮状态。
     writeTrace = null
   } = {}
@@ -1062,10 +1215,7 @@ export function extractTranscriptFrictionSignals(
       if (open) open.lastActivityTs = entryTs;
       for (const call of calls) {
         if (call.memoryGetIds?.length) {
-          pendingQueue.push({
-            kind: 'memory_get', ts: parseEntryTimestampMs(entry, 0), ids: call.memoryGetIds,
-            index: pendingQueue.length, callKey: call.callKey
-          });
+          pendingQueue.push(readRequest(call, entry, pendingQueue.length, readEvidence));
           continue;
         }
         if (open && call.editPaths.length > 0) {
@@ -1112,10 +1262,13 @@ export function extractTranscriptFrictionSignals(
     }
 
     if (typeUpper === 'GENERIC') {
-      const matchedCall = pendingBatch.take(entry);
+      const raw = pendingBatch.hasRawRead
+        ? readResultStep(readEvidence?.step(entry.step_index)) : null;
+      const explicit = toolCallKey(entry.tool_call_id ?? entry.toolCallId);
+      const matchedCall = pendingBatch.take(entry, explicit || raw?.callKey);
       if (sessionState.openIntent) sessionState.openIntent.lastActivityTs = entryTs;
       if (matchedCall?.kind === 'memory_get') {
-        const receipt = memoryGetReceipt(matchedCall, entry, conversationId, workspaceHash);
+        const receipt = memoryGetReceipt(matchedCall, entry, conversationId, workspaceHash, raw, readEvidence);
         if (receipt) signals.push(receipt);
         continue;
       }
@@ -1124,7 +1277,9 @@ export function extractTranscriptFrictionSignals(
       if (matchedCall?.kind === 'memory_save') {
         const open = sessionState.openIntent;
         if (open && isMemoryWriteToolName(matchedCall.toolName)) {
-          const receipt = memoryWriteReceipt(matchedCall.toolName, entry.content);
+          // 传输失败或取消不证明写入未发生；只有业务回执能确认保存或明确拒绝。
+          const receipt = classifyToolResult(entry) === 'completed'
+            ? memoryWriteReceipt(matchedCall.toolName, entry.content) : { status: 'unknown' };
           if (matchedCall.updateId && receipt.id && matchedCall.updateId !== receipt.id) receipt.status = 'unknown';
           const item = pendingTrace?.get(matchedCall);
           if (item) Object.assign(item, { status: receipt.status, receipt });
@@ -1138,7 +1293,7 @@ export function extractTranscriptFrictionSignals(
       }
 
       // 若截断批量编辑在工具参数中未解析出路径，从紧随其后的 GENERIC Applied edits 补齐计数
-      if (matchedCall?.truncatedBatchEdit && entry.content.includes('Applied edits to ')) {
+      if (matchedCall?.truncatedBatchEdit && classifyToolResult(entry) === 'completed' && entry.content.includes('Applied edits to ')) {
         for (const p of extractAppliedEditPathsFromGeneric(entry.content)) {
           recordFileEdit(p, entryTs, matchedCall.toolName, entry);
         }
@@ -1150,7 +1305,7 @@ export function extractTranscriptFrictionSignals(
         continue;
       }
 
-      const outcome = extractCommandOutcome(entry.content);
+      const outcome = extractCommandOutcome(entry.content, entry);
       if (outcome.kind === 'fail' || (outcome.kind === 'neutral' && outcome.exitCode > 0)) {
         const cmdTarget = matchedCall.command.slice(0, 240);
         const rawForFingerprint = outcome.multilineText || outcome.cleanText;
@@ -1831,11 +1986,8 @@ function discoverRecentSessionTranscripts({ appDataDir, nowMs, windowMs, maxSess
   return recent.filter(safe).concat(extra);
 }
 
-/**
- * 读取 transcript 首条记录（用于识别会话类型，永不整文件读取）：
- * 首行超过读取上限无法完整解析时，退回用原始前缀文本提取 type 与开头内容
- */
-function readTranscriptFirstEntry(transcriptPath, maxBytes = TRANSCRIPT_HEAD_BYTES) {
+// sender 允许用首行前缀识别，派工核验只接受完整的 JSON 记录。
+function readTranscriptHead(transcriptPath, maxBytes = TRANSCRIPT_HEAD_BYTES) {
   let fd = null;
   try {
     if (!existsSync(transcriptPath)) return null;
@@ -1845,22 +1997,7 @@ function readTranscriptFirstEntry(transcriptPath, maxBytes = TRANSCRIPT_HEAD_BYT
     const buf = Buffer.allocUnsafe(toRead);
     fd = openSync(transcriptPath, 'r');
     const n = readSync(fd, buf, 0, toRead, 0);
-    const text = buf.subarray(0, n).toString('utf8');
-    const nl = text.indexOf('\n');
-    const firstLine = (nl >= 0 ? text.slice(0, nl) : text).trim();
-    if (!firstLine) return null;
-    try {
-      const obj = JSON.parse(firstLine);
-      if (obj && typeof obj === 'object') return obj;
-    } catch {
-      // 首行被截断：用前缀文本兜底
-    }
-    const typeMatch = /"type"\s*:\s*"([A-Z_]+)"/.exec(firstLine);
-    const contentIdx = firstLine.indexOf('"content"');
-    return {
-      type: typeMatch ? typeMatch[1] : '',
-      content: contentIdx >= 0 ? firstLine.slice(contentIdx) : firstLine
-    };
+    return buf.subarray(0, n).toString('utf8');
   } catch {
     return null;
   } finally {
@@ -1870,23 +2007,119 @@ function readTranscriptFirstEntry(transcriptPath, maxBytes = TRANSCRIPT_HEAD_BYT
   }
 }
 
+function readTranscriptFirstEntry(transcriptPath) {
+  const firstLine = readTranscriptHead(transcriptPath)?.split('\n', 1)[0].trim();
+  if (!firstLine) return null;
+  try { return JSON.parse(firstLine); } catch {
+    const contentIdx = firstLine.indexOf('"content"');
+    return {
+      type: /"type"\s*:\s*"([A-Z_]+)"/.exec(firstLine)?.[1] || '',
+      content: contentIdx >= 0 ? firstLine.slice(contentIdx) : firstLine
+    };
+  }
+}
+
 function transcriptPathFor(brainDir, convId) {
   return join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
 }
 
-// 摘要只有最后修改时间，用它排序会把持续较久的前一批放到后一批之后。
-function dispatchWorkers(parentId, names, appDataDir, brainDir) {
-  const workers = getSwarmChildren(parentId, { appDataDir }).allWorkers;
+// 只认任务末尾由渲染器追加的完整段。正文里的编号、多个补注、半行均不能作为回执。
+function dispatchIds(text, wrapped) {
+  const parts = String(text || '').replace(/\r\n/g, '\n').split(DISPATCH_BRIEF_MARKER);
+  if (parts.length !== 2 || !parts[0].endsWith('\n\n')) return null;
+  const lines = (DISPATCH_BRIEF_MARKER + parts[1]).split('\n');
+  if (wrapped && lines.pop() !== '</SYSTEM_MESSAGE>') return null;
+  if (lines.shift() !== DISPATCH_BRIEF_HEADER || !lines.length || lines.length > SUBSESSION_MAX_LINES) return null;
+  const ids = lines.map(line => Number(/^- #([1-9]\d*) \[[\w-]+\] \S/.exec(line)?.[1]));
+  return ids.every(Number.isSafeInteger) && new Set(ids).size === ids.length ? ids.sort((a, b) => a - b) : null;
+}
+
+// AG 的原始派工步骤内有三份同源任务文本，不是三次送达。
+function rawDispatchIds(payload) {
+  try {
+    const fields = decodeFields(payload);
+    const copies = [[114, 1], [114, 2, 10, 1], [114, 4, 4]].map(path => {
+      let message = fields;
+      for (const key of path.slice(0, -1)) {
+        if (message.get(key)?.length !== 1) return null;
+        message = nestedFields(message, key);
+      }
+      const field = path.at(-1);
+      return message.get(field)?.length === 1 ? dispatchIds(stringField(message, field), false) : null;
+    });
+    return copies.every(ids => ids && String(ids) === String(copies[0])) ? copies[0] : null;
+  } catch { return null; }
+}
+
+function dispatchOpening(cid, appDataDir, brainDir) {
+  const root = dirname(brainDir), plain = transcriptPathFor(brainDir, cid);
+  const steps = isManagedHomePath(root, join(root, 'conversations', `${cid}.db`))
+    ? readConversationSteps(cid, { appDataDir, afterIdx: -1, throughIdx: 1, includePayload: true,
+      maxPayloadBytes: 4 * TRANSCRIPT_HEAD_BYTES }) : [];
+  const clocks = [], copies = [], parents = new Set();
+  let legacy = false, conflict = false;
+  if (steps.length) {
+    const [first, opening] = steps;
+    if (steps.some((step, i) => step.idx !== i || step.stepType !== '101' || step.status !== '3' || step.hasError)) conflict = true;
+    const created = first.timings.createdMs;
+    if (created > 0) clocks.push({ startedMs: created, startSource: 'steps.created', startPrecision: 'exact' });
+    if (opening?.timings.createdMs && opening.timings.createdMs < created) conflict = true;
+    if (opening?.stepPayload) copies.push(rawDispatchIds(opening.stepPayload));
+  }
+  for (const file of [plain, join(dirname(plain), 'transcript_full.jsonl')]) {
+    if (!isManagedHomePath(root, file)) continue;
+    const lines = readTranscriptHead(file)?.split('\n', 2);
+    if (!lines) continue;
+    let first, opening;
+    try { first = JSON.parse(lines[0]); } catch { continue; }
+    const startedMs = parseEntryTimestampMs(first, 0);
+    // 只对宿主的整秒 UTC 字符串使用截秒区间；数值时间和显式 .000 不扩窗。
+    const truncated = first?.ts == null && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(first?.created_at);
+    if (startedMs) clocks.push({ startedMs, startSource: file === plain ? 'transcript' : 'transcript_full',
+      startPrecision: truncated ? 'second' : 'exact' });
+    // 历史数值时钟的用户首条记录没有 AG 系统派工段，仍可核验原有派工账。
+    if (first?.type === 'USER_INPUT' && first.source === 'USER_EXPLICIT' && first.step_index == null &&
+        typeof first.ts === 'number' && !steps.length &&
+        !first.truncated_fields?.length && !String(first.content).includes(DISPATCH_BRIEF_MARKER)) {
+      legacy = true;
+      continue;
+    }
+    if (first?.type !== 'SYSTEM_MESSAGE' || first.step_index !== 0 || first.status !== 'DONE' ||
+        first.source !== 'SYSTEM') { conflict = true; continue; }
+    const sender = senderFromEntry(first);
+    if (sender) parents.add(sender);
+    try { opening = JSON.parse(lines[1]); } catch { continue; }
+    if (opening?.type !== 'SYSTEM_MESSAGE' || opening.step_index !== 1 || opening.status !== 'DONE' ||
+        opening.source !== 'SYSTEM') { conflict = true; continue; }
+    if (Array.isArray(opening.truncated_fields) && opening.truncated_fields.includes('content')) continue;
+    copies.push(dispatchIds(opening.content, true));
+  }
+  const clock = clocks.find(c => c.startPrecision === 'exact') || clocks[0];
+  if (clocks.some(c => c.startPrecision === 'second' ? Math.floor(clock.startedMs / 1000) * 1000 !== c.startedMs
+    : Math.floor(clock.startedMs) !== Math.floor(c.startedMs))) conflict = true;
+  if (copies.some(ids => !ids || String(ids) !== String(copies[0]))) conflict = true;
+  return { ...clock, startedMs: clock?.startedMs || 0, parents, briefIds: copies[0],
+    pendingReason: conflict ? 'conflict' : !copies.length && !legacy ? 'opening' : '' };
+}
+
+function dispatchWorkers(parentId, names, appDataDir, ctx) {
+  const workers = getSwarmChildren(parentId, { appDataDir }).allWorkers.filter(w =>
+    names.has(w.agentName.trim().toLowerCase()) && isSafeConversationId(w.conversationId) &&
+    safeSignalIdentifier(w.conversationId) === w.conversationId);
+  prefetchSummaries(ctx.summaryById, [parentId, ...workers.map(w => w.conversationId)], appDataDir);
+  const parent = summaryFor(ctx, parentId), parentScope = resolveSummaryWorkspace(parentId, ctx);
   const matches = [];
-  for (const worker of workers) {
-    const cid = worker.conversationId;
-    if (!names.has(worker.agentName.trim().toLowerCase()) || !isSafeConversationId(cid) || safeSignalIdentifier(cid) !== cid) continue;
-    const plain = transcriptPathFor(brainDir, cid);
-    const starts = [plain, join(dirname(plain), 'transcript_full.jsonl')]
-      .filter(file => isManagedHomePath(dirname(brainDir), file))
-      .map(file => parseEntryTimestampMs(readTranscriptFirstEntry(file), 0)).filter(Boolean);
-    const startedMs = starts.length ? Math.min(...starts) : 0;
-    matches.push({ conversationId: cid, agentName: worker.agentName, modifiedMs: worker.modifiedMs, startedMs });
+  for (const { conversationId: cid, agentName, modifiedMs } of workers) {
+    const child = summaryFor(ctx, cid);
+    const { parents, ...evidence } = dispatchOpening(cid, appDataDir, ctx.brainDir);
+    if (child?.parentConversationId) parents.add(child.parentConversationId);
+    if ([...parents].some(id => id !== parentId)) evidence.pendingReason = 'parent';
+    const scope = resolveSummaryWorkspace(cid, ctx);
+    if (!child || !parent || parentScope.pending || scope.pending ||
+        (parent.projectId && child.projectId && parent.projectId !== child.projectId)) evidence.pendingReason = 'scope';
+    matches.push({ conversationId: cid, agentName, modifiedMs, ...evidence,
+      workspaceHash: scope.pending ? null : scope.workspaceHash,
+      parentHash: parentScope.pending ? null : parentScope.workspaceHash });
   }
   return matches;
 }
@@ -1934,6 +2167,10 @@ function transcriptSenderOf(ctx, cid) {
   const full = join(dirname(plain), 'transcript_full.jsonl');
   const read = (file) => isManagedHomePath(dirname(ctx.brainDir), file) ? readTranscriptFirstEntry(file) : null;
   const first = read(plain) || read(full);
+  return senderFromEntry(first);
+}
+
+function senderFromEntry(first) {
   if (String(first?.type || '').toUpperCase() !== 'SYSTEM_MESSAGE') return '';
   const content = typeof first?.content === 'string' ? first.content : '';
   const m = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(content);
@@ -2617,6 +2854,10 @@ export function collectFrictionSignalsOnce({
       return { ...baseResult, skipped: true, reason: 'exclusive_lock' };
     }
 
+    const recoveryOptions = { dataDir, appDataDir, now: nowMs, skipIfLocked };
+    let recovery;
+    try { recovery = prepareDeliveryRecovery(recoveryOptions); } catch { /* 无法核实备份时保留水位 */ }
+    if (!recovery?.ok) return { ...baseResult, ok: false, reason: recovery?.reason || 'recovery_unavailable' };
     let mergedPending = { skipped: false, inserted: 0, truncated: false };
     if (mergePending) {
       mergedPending = mergePendingSignalsFile({ dataDir, now: nowMs, skipIfLocked });
@@ -2728,8 +2969,11 @@ export function collectFrictionSignalsOnce({
         continue;
       }
 
-      const chunk = readTranscriptIncrementalChunk(item.transcriptPath, prev.offset, MAX_TRANSCRIPT_TAIL_BYTES, prev.discardLine);
-      if (chunk.fileSize < prev.offset && chunk.nextOffset !== prev.offset) {
+      const replaced = prev.readCheckpoint && item.size >= prev.offset &&
+        readCheckpoint(item.transcriptPath, prev.offset) !== prev.readCheckpoint;
+      const chunk = readTranscriptIncrementalChunk(item.transcriptPath, replaced ? 0 : prev.offset,
+        MAX_TRANSCRIPT_TAIL_BYTES, !replaced && prev.discardLine);
+      if (replaced || (chunk.fileSize < prev.offset && chunk.nextOffset !== prev.offset)) {
         // 文件截短后从头重读，不让上次结尾的轮次、未收口意图或回执队列接到开头。
         prev.latestIntentTs = 0;
         prev.latestIntentTurn = 0;
@@ -2761,11 +3005,15 @@ export function collectFrictionSignalsOnce({
         const extracted = extractTranscriptFrictionSignals(chunk.entries, prev, {
           conversationId: item.convId,
           workspaceHash: workspace,
+          readEvidence: readEvidenceFor(appDataDir, item.convId, item.transcriptPath),
           onAssistantSummary: (ts, summary) => timeline.push({ ts, summary }),
           finalizeIdle: false,
           now: nowMs
         });
         for (const sig of extracted) output.push(sig);
+        if (prev.readCheckpoint || extracted.some(sig => sig.signalType === 'memory_get_call')) {
+          prev.readCheckpoint = readCheckpoint(item.transcriptPath, prev.offset);
+        }
       }
 
       if (!chunk.catchingUp) finishIdle();
@@ -2868,11 +3116,20 @@ export function collectFrictionSignalsOnce({
         collectedSignals.splice(i, 1);
       } else if (collectedSignals[i]?.signalType === 'memory_get_call') {
         const receipt = collectedSignals[i];
-        if (receipt.receiptTs && receipt.uid) memoryGetCalls.set(receipt.uid, receipt);
+        if (receipt.receiptTs && receipt.uid && (!memoryGetCalls.has(receipt.uid) || receipt.rejected)) {
+          memoryGetCalls.set(receipt.uid, receipt);
+        }
         collectedSignals.splice(i, 1);
       }
     }
 
+    for (const call of recoverReadReceipts(recovery, recoveryOptions)) {
+      if (!memoryGetCalls.get(call.uid)?.rejected) memoryGetCalls.set(call.uid, call);
+    }
+    // 旧版暂存键包含回执秒值，补齐宿主时钟后以新证据覆盖同一请求，不再作为竞争者。
+    for (const call of memoryGetCalls.values()) {
+      if (call.legacyUid && call.legacyUid !== call.uid) memoryGetCalls.delete(call.legacyUid);
+    }
     let fallbackEnabled = instantMemoryEnabled;
     if (fallbackEnabled === null || fallbackEnabled === undefined) {
       try {
@@ -2955,7 +3212,10 @@ export function collectFrictionSignalsOnce({
         const parentConversationId = isSafeConversationId(parent) && parent !== c.conversationId ? parent : '';
         return { ...c, parentConversationId, isSubsession: Boolean(parentConversationId) };
       }), { dataDir, now: nowMs, skipIfLocked });
+      if (getRes.error || getRes.skipped) return { ...baseResult, ok: false, reason: 'receipt_retry' };
       for (const uid of getRes.pending) {
+        // 原件比对清单只用于本轮事务，后续重试不把旧回执正文或已变的行快照带入队列。
+        delete memoryGetCalls.get(uid).priorReceipts;
         if (reviewed.has(uid)) reviewed.set(uid, false);
         else held.push(memoryGetCalls.get(uid));
       }
@@ -2963,11 +3223,13 @@ export function collectFrictionSignalsOnce({
         dataDir,
         now: nowMs,
         skipIfLocked,
-        resolveChildren: (parentId, names) => dispatchWorkers(parentId, names, appDataDir, evolveCtx.brainDir)
+        resolveChildren: (parentId, names) => dispatchWorkers(parentId, names, appDataDir, workspaceCtx)
       });
+      if (briefRes.error || briefRes.skipped) return { ...baseResult, deliveryBackfill, ok: false, reason: 'dispatch_retry' };
+      finishDeliveryRecovery(recovery, recoveryOptions);
       deliveryBackfill = { memoryGet: Number(getRes.updated || 0), dispatchBrief: Number(briefRes.updated || 0) };
     } catch {
-      // 回填失败不影响采集
+      return { ...baseResult, ok: false, reason: 'delivery_retry' };
     }
 
     let backfill = { updated: 0, changed: false };
@@ -3008,6 +3270,7 @@ export function collectFrictionSignalsOnce({
       mergedPending,
       feedback,
       deliveryBackfill,
+      ...(recovery.done ? {} : { recovery: { done: recovery.next.done, checked: recovery.calls.length } }),
       backfilledWorkspaceSignals: backfill.updated,
       deferredEvents: nextDeferred.length,
       heldSignals: heldResult.value,

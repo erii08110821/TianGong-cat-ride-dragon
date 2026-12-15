@@ -18,7 +18,7 @@ function pbVarint(fieldNum, value) {
   return Buffer.concat([encodeVarint((fieldNum << 3) | 0), encodeVarint(value)]);
 }
 
-function pbBytes(fieldNum, buf) {
+export function pbBytes(fieldNum, buf) {
   const payload = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf), 'utf8');
   return Buffer.concat([encodeVarint((fieldNum << 3) | 2), encodeVarint(payload.length), payload]);
 }

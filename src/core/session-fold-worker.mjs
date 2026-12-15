@@ -541,7 +541,7 @@ function extractLightweightEntry(raw, seqFallback) {
   const nextSeq = Math.max(seqFallback + 1, stepIndex + 1);
 
   const type = String(raw.type || 'UNKNOWN').trim().toUpperCase();
-  const status = String(raw.status || 'UNKNOWN').trim().toUpperCase();
+  const status = raw.cancelled || raw.canceled ? 'CANCELLED' : String(raw.status || 'UNKNOWN').trim().toUpperCase();
   const tsMs = parseIsoTimestampMs(raw.created_at);
   const model = String(raw.model || '').trim();
   const contentStr = typeof raw.content === 'string' ? raw.content : '';
@@ -614,7 +614,8 @@ function extractLightweightEntry(raw, seqFallback) {
         : contentStr)
     : '';
   const hasError = Boolean(
-    raw.error ||
+    raw.error || raw.is_error || raw.isError || raw.ok === false ||
+    raw.structuredContent?.ok === false || raw.structured_content?.ok === false ||
     status === 'ERROR' ||
     status === 'FAILED' ||
     type === 'ERROR_MESSAGE'
@@ -894,7 +895,7 @@ function runFold() {
       const stepIndex = Number.isInteger(raw.step_index) ? raw.step_index : seqFallback;
       seqFallback = Math.max(seqFallback + 1, stepIndex + 1);
       const type = String(raw.type || 'UNKNOWN').trim().toUpperCase();
-      const status = String(raw.status || 'UNKNOWN').trim().toUpperCase();
+      const status = raw.cancelled || raw.canceled ? 'CANCELLED' : String(raw.status || 'UNKNOWN').trim().toUpperCase();
       const tsMs = parseIsoTimestampMs(raw.created_at);
       const model = String(raw.model || '').trim();
       const contentStr = typeof raw.content === 'string' ? raw.content : '';
@@ -990,7 +991,8 @@ function runFold() {
         genericDurationMs: (genericSig.genericTsStartMs !== null && genericSig.genericTsEndMs !== null)
           ? Math.max(0, genericSig.genericTsEndMs - genericSig.genericTsStartMs)
           : null,
-        hasError: Boolean(raw.error || status === 'ERROR' || status === 'FAILED' || type === 'ERROR_MESSAGE'),
+        hasError: Boolean(raw.error || raw.is_error || raw.isError || raw.ok === false ||
+          raw.structuredContent?.ok === false || raw.structured_content?.ok === false || status === 'ERROR' || status === 'FAILED' || type === 'ERROR_MESSAGE'),
         hasTruncatedContent: hasTruncatedMarker(raw)
       });
     };

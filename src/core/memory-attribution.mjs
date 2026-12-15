@@ -2,6 +2,8 @@
  * §7.1、§8.1 采集后的逐条归因。只读快照阶段取证，短写事务提交账本及处理标志。
  * processed=2 表示已有证据，不冒充人工审阅。晚到的旧编号、送达、父关系每轮同样参与核对。
  */
+import { recoveryJournal } from './correction-journal.mjs';
+import { correctionFor } from './memory-correction.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
@@ -16,11 +18,11 @@ import { matchCommandPattern } from './memory-delivery-format.mjs';
 import { EVOLVE_SIGNAL_TYPES, SIGNAL_RETENTION_DAYS } from './evolution-contract.mjs';
 import { noiseEditSql } from './evolution-noise.mjs';
 import {
-  checkExclusiveLockSkip, excludeEvolveDeliveriesInTx, insertMemoryEventInTx, openEvolutionDb,
+  checkExclusiveLockSkip, dispatchCandidateKey, excludeEvolveDeliveriesInTx, insertMemoryEventInTx, openEvolutionDb,
   readEvolveDeliveryConversationsInTx, withEvolutionWriteTransaction
 } from './evolution-store.mjs';
 import {
-  correctedMemoryIds, readScanMemories, readSignalHistory, signalActionTime, signalMemoryRelation, triggersAt
+  correctedMemoryIds, readScanMemories, readSignalHistory, revisionAt, signalActionTime, signalMemoryRelation, triggersAt
 } from './evolution-attribution.mjs';
 import {
   prepareEvolutionSignal, describeCluster, displayPathForWorkspace, restrictBlueprintContext
@@ -209,15 +211,27 @@ function planChanges(db, nowMs) {
 
 function commitPlan(db, plan) {
   excludeEvolveDeliveriesInTx(db, plan.exclude);
-  const update = db.prepare('UPDATE memory_events SET event_type=?,ts=?,channel=?,conversation_id=?,parent_conversation_id=?,is_subsession=?,workspace_hash=?,detail_json=? WHERE id=?');
+  const recordRecovery = recoveryJournal(db);
+  const update = db.prepare('UPDATE memory_events SET event_type=?,ts=?,channel=?,conversation_id=?,parent_conversation_id=?,is_subsession=?,workspace_hash=?,detail_json=? WHERE id=? AND memory_id=? AND event_type=? AND detail_json=?');
   let inserted = 0, updated = 0;
   for (const { prior, event, json } of plan.pending.values()) {
     if (prior) {
-      update.run(event.eventType, event.ts, event.channel, event.conversationId, event.parentConversationId,
-        Number(event.isSubsession), event.workspaceHash, json, prior.id);
+      const correction = event.detail.correction;
+      if (correction && !prior.detail.correction) {
+        const latest = db.prepare('SELECT MAX(id) AS id FROM memory_revisions WHERE memory_id=?').get(event.memoryId).id || 0;
+        if (latest !== correction.checkedRevision || prior.id !== correction.originalId) throw new Error('纠偏依据已变化');
+      }
+      if (update.run(event.eventType, event.ts, event.channel, event.conversationId, event.parentConversationId,
+        Number(event.isSubsession), event.workspaceHash, json, prior.id, event.memoryId, prior.event_type,
+        prior.detail_json).changes !== 1) throw new Error('归因原件已变化');
+      if (correction) recordRecovery(prior.id);
+      else if (event.detail.deliveryId) recordRecovery(prior.id, event.detail.deliveryId);
       updated++;
     } else {
-      if (!insertMemoryEventInTx(db, event)) throw new Error('证据未入库');
+      const id = insertMemoryEventInTx(db, event);
+      if (!id) throw new Error('证据未入库');
+      const proofId = event.detail.deliveryId || event.detail.receiptId;
+      if (proofId) recordRecovery(id, proofId);
       inserted++;
     }
   }
@@ -316,7 +330,9 @@ function attributeWorkspace(db, group, opts, plan) {
       if (!(m.adoptedMs > 0 && commandTs > m.adoptedMs)) continue;
       const key = 'signal/' + row.id;
       const previous = plan.previous.get(keyOf(id, key));
-      const relation = previous?.detail.relation || signalMemoryRelation(triggersAt(m, commandTs), topic, input);
+      const active = triggersAt(m, commandTs);
+      const matched = signalMemoryRelation(active, topic, input);
+      const relation = matched || previous?.detail.relation;
       if (!relation) continue;
       const participant = participants.get(cid)?.get(id);
       const d = participant?.first.ts < commandTs ? participant.first : null;
@@ -327,10 +343,32 @@ function attributeWorkspace(db, group, opts, plan) {
         if (safeId(previous.parent_conversation_id)) base.parentConversationId = previous.parent_conversation_id;
       }
       const waiting = !d && pending.get(cid)?.get(id) <= commandTs;
-      const type = !cid || waiting || !FAILURE_TYPES.has(row.signal_type) ? 'related' : d ? 'failed' : 'missed';
+      let type = !cid || waiting || !FAILURE_TYPES.has(row.signal_type) ? 'related' : d ? 'failed' : 'missed';
+      let correction = previous?.detail.correction;
+      // 迟到实送能证伪漏送，不能凭旧主题、命令族或错误大类推断失守。
+      // 精确指纹、显式纠正或当时操作与类别同时命中，才有独立的适用依据。
+      const wasMissed = previous?.event_type === 'missed' || previous?.detail.wasMissed;
+      if (!correction && wasMissed && d) {
+        const version = revisionAt(m, commandTs);
+        const same = version?.valid && version.id === revisionAt(m, d.ts)?.id;
+        // 早期显式映射无历史修订。仅当时已明确生效的内联脚本约束且真实命令也匹配才作正判。
+        const inline = matched === 'error_category' && active.category === 'powershell_cli' &&
+          topic.category === 'inline_script_syntax' && ['node -e', 'python -c', 'python3 -c']
+            .some(pattern => matchCommandPattern(pattern, payload.command || row.target));
+        const specific = matched === 'explicit' || matched === 'fingerprint' ||
+          (matched === 'error_category' && active.failureCommands?.some(p => matchCommandPattern(p, payload.command || row.target)));
+        if (!(same && (specific || inline)) && !(inline && !m.versions)) {
+          correction = correctionFor(db, previous, version, same ? 'applicability' : 'revision');
+        }
+      }
+      if (correction) type = 'related';
       const detail = { ...disposition(input, topic), relation, ...deliveryRef(d), features: features(topic, input),
-        ...(waiting ? { deliveryPending: true } : {}) };
-      if (participant) participant.relatedSignal = true;
+        ...(waiting ? { deliveryPending: true, ...(wasMissed ? { wasMissed: true } : {}) } : {}),
+        ...(correction ? { correction } : {}) };
+      if (participant) {
+        participant.relatedSignal = true;
+        if (correction) participant.pendingReview = true;
+      }
       if (type === 'failed') participant.failures.push(commandTs);
       if (topic.type === 'cmd_fail') failures.add(pairKey(cid, row.ts, row.fingerprint, payload.command));
       plan.set(base, type, row.ts, key, detail);
@@ -365,7 +403,9 @@ function attributeWorkspace(db, group, opts, plan) {
         });
       }
       const heldKey = 'held/' + digest(cid);
-      const uncertain = facts?.uncertain.has(id);
+      // 补齐的全文回执说明实际取到，不能单凭回填把整场历史会话新增为守住。
+      const onlyBackfill = uses.length && uses.every(u => u.delivery?.recoveredRead);
+      const uncertain = part.pendingReview || facts?.uncertain.has(id) || onlyBackfill;
       if (facts?.ended && uses.length && !contrary.length && !uncertain && uses.every(u => u.ts <= facts.last)) {
         plan.set(base, 'held', facts.last, heldKey, { ...deliveryRef(first), relation: 'session_end' });
       } else if (contrary.length || summary?.isRunning || (facts && (!facts.ended || uncertain))) {
@@ -374,7 +414,14 @@ function attributeWorkspace(db, group, opts, plan) {
       for (const reminder of reminders) {
         if (!reminder.deliveryId) continue;
         const key = 'misdelivery/' + deliveryKey(reminder);
-        if (uses.length || part.relatedSignal || corrected || facts?.related.has(id) ||
+        const previous = plan.previous.get(keyOf(id, key));
+        // 沿用全会话相关性保护。读取早于提醒不能证明提醒有效，也不能在补证后仍断言完全无关。
+        if (previous?.detail.correction) continue;
+        if (previous?.event_type === 'misdelivered' && part.gets?.length) {
+          const reason = part.gets.some(d => d.ts > reminder.ts) ? 'late_read' : 'read_before_reminder';
+          const correction = correctionFor(db, previous, revisionAt(part.memory, reminder.ts), reason);
+          plan.set(baseFor(id, cid, reminder), 'related', previous.ts, key, { ...previous.detail, correction });
+        } else if (uses.length || part.relatedSignal || corrected || facts?.related.has(id) ||
             summary?.isRunning || (facts && !facts.ended)) {
           plan.drop(id, key);
         } else if (facts?.ended && facts.last > reminder.ts) {
@@ -455,12 +502,16 @@ function collectPlan(db, opts) {
   for (const g of groups.values()) attributeWorkspace(db, g, { ...opts, snapshots, summaries, corrections }, plan);
   // 派工原件转到正确会话后，旧会话可能已经完全不在本轮参与者中。撤回仅依赖错误归属
   // 的使用和守住证据。同键已改由另一笔有效送达证明时，沿用正常的原位更新。
-  const owner = db.prepare("SELECT conversation_id FROM memory_events WHERE id=? AND channel='dispatch_brief'");
+  const owner = db.prepare('SELECT conversation_id, detail_json FROM memory_events WHERE id=? AND channel=?');
   for (const [key, e] of plan.previous) {
-    if (e.channel !== 'dispatch_brief' || !e.detail.deliveryId || plan.pending.has(key) ||
+    const ref = e.detail.deliveryId || e.detail.receiptId;
+    if (!['dispatch_brief', 'memory_get'].includes(e.channel) || !ref || plan.pending.has(key) ||
         !['used', 'held'].includes(e.event_type)) continue;
-    const actual = owner.get(e.detail.deliveryId);
-    if (actual && actual.conversation_id !== e.conversation_id) plan.remove.add(e.id);
+    const actual = owner.get(ref, e.channel);
+    if (!actual) continue;
+    const detail = parse(actual.detail_json);
+    if (actual.conversation_id !== e.conversation_id || detail.receiptConflict ||
+        detail.pendingWorkers?.includes?.(dispatchCandidateKey(e.conversation_id))) plan.remove.add(e.id);
   }
   observeFacts(db, snapshots, workspaceRoots, nowMs, plan);
   return plan;

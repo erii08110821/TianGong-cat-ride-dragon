@@ -5532,6 +5532,8 @@ test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 d
             file: m.sourceType === 'external' ? null : { exists: true, path: m.filePath || '', body: m.guidance, why: m.why, howToApply: m.howToApply },
             revisions: [{ id: 93, ts: now - 5000, action: 'update', actor: 'panel', reason: '面板编辑', rolledBackMs: null, before: { body: '旧' }, after: { body: m.guidance } }],
             events: [
+              { id: 4, ts: now - 1000, eventType: 'related', channel: 'dispatch_brief', detail: {
+                correction: { state: 'review', original: 'missed', dependent: true } } },
               { id: 3, ts: now - 2000, eventType: 'delivered', channel: 'memory_get', evolveExcluded: true, detail: {} },
               { id: 2, ts: now - 3000, eventType: 'health_adjusted', channel: 'memory_health', detail: { conditions: ['under_delivered'] } },
               { id: 1, ts: now - 4000, eventType: 'delivered', channel: 'session_start', conversationId: 'conv-deliv-2', isSubsession: false, detail: {} }
@@ -5646,6 +5648,7 @@ test('演进与记忆改版：记忆台分组与详情操作、收件箱修订 d
       assert.match(det.textContent, /从漏送记录补充 · 线索 #211、#212/);
       assert.match(det.textContent, /健康状态调整 · 送达策略 · 漏送/);
       assert.match(det.textContent, /提炼会话，不计入健康统计/);
+      assert.match(det.textContent, /原漏送待复核，不参与计分，请核对相关调整或提案/);
       det.querySelector('[data-conversation-id="conv-deliv-2"]').click();
       assert.deepEqual(navigated, ['conv-evi-9', 'conv-deliv-2']);
       const tierSel = sr.getElementById('evo-mc-tier-701');

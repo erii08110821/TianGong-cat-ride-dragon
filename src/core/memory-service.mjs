@@ -7,7 +7,7 @@
  * - 全链路 Fail-Open：任何异常返回结构化错误，不抛到宿主
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { rollbackTierChange } from './memory-tier-change.mjs';
 import { sharedEditVersion } from './repo-memory-key.mjs';
 import { approveReviewInTx, undoReviewInTx } from './memory-review-actions.mjs';
@@ -1337,10 +1337,13 @@ export function getMemories(input = {}, ctx = {}) {
       });
     }
     if (items.length > 0) {
+      // 一次返回一个批号。并发读取可能在同一毫秒写账，不能跨调用拼出一组编号。
+      const readBatch = randomBytes(12).toString('hex');
       recordMemoryEvents(items.map((it) => ({
         memoryId: it.id,
         eventType: 'delivered',
         channel: 'memory_get',
+        detail: { readBatch, readCount: items.length },
         conversationId: String(ctx.conversationId || ''),
         workspaceHash: byId.get(it.id)?.workspaceHash || ''
       })), { dataDir: ctx.dataDir, now: nowOf(ctx.now) });

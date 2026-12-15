@@ -56,6 +56,7 @@ import {
   parseWorkspaceUri,
   resolveToolSourceLabel
 } from './insights-contract.mjs';
+import { classifyToolResult, commandExitCode, pendingToolBatch, resultHeader, toolCallKey } from './tool-result.mjs';
 import * as modelsMod from './models.mjs';
 import * as prefixFingerprintMod from './prefix-fingerprint.mjs';
 import { getPluginDataDir, getSettingsPath, loadSettings } from './settings.mjs';
@@ -297,45 +298,24 @@ function extractToolCallId(obj) {
   return '';
 }
 
-/**
- * 将同轮 tool_calls 与后续 GENERIC 步骤配对：优先按 tool_call_id / call_id / id 精确匹配，缺失时按顺序回退
- */
-function pairToolCallsWithGenerics(tCalls, genericQueue, getGenericId = (g) => g?.tr?.toolCallId || '') {
-  const paired = new Array(tCalls.length).fill(null);
-  const usedGenIdx = new Set();
-  const genIdxById = new Map();
+// 概览和单步展开按同一批次配对；未编号回执不能占用有编号的调用。
+function sessionToolBatch(calls) {
+  return pendingToolBatch(calls.map((tc, index) => ({ index, callKey: toolCallKey(extractToolCallId(tc)) })));
+}
 
-  for (let gi = 0; gi < genericQueue.length; gi++) {
-    const gid = getGenericId(genericQueue[gi]);
-    if (gid && !genIdxById.has(gid)) {
-      genIdxById.set(gid, gi);
-    }
-  }
-
-  for (let k = 0; k < tCalls.length; k++) {
-    const tcId = String(tCalls[k]?.id || '').trim();
-    if (!tcId) continue;
-    const gi = genIdxById.get(tcId);
-    if (gi !== undefined && !usedGenIdx.has(gi)) {
-      paired[k] = genericQueue[gi];
-      usedGenIdx.add(gi);
-    }
-  }
-
-  let cursor = 0;
-  for (let k = 0; k < tCalls.length; k++) {
-    if (paired[k] !== null) continue;
-    while (cursor < genericQueue.length && usedGenIdx.has(cursor)) {
-      cursor += 1;
-    }
-    if (cursor < genericQueue.length) {
-      paired[k] = genericQueue[cursor];
-      usedGenIdx.add(cursor);
-      cursor += 1;
-    }
-  }
-
-  return paired;
+function foldedToolResult(step) {
+  const { tr, dbStep } = step;
+  const dbStatus = normalizeDbStatus(dbStep?.status);
+  const status = dbStatus === 'CANCELLED' ? dbStatus : normalizeDbStatus(step.status);
+  const entry = {
+    toolCallId: tr?.toolCallId,
+    status: status === 'UNKNOWN' ? '' : status,
+    content: tr?.outputPreview || '',
+    is_error: Boolean(tr?.hasError || dbStep?.hasError || dbStatus === 'ERROR')
+  };
+  // 折叠器还认识旧版运行提示；正文引用的退出码不能代替宿主回执。
+  if (tr?.isRunningCmd && classifyToolResult(entry, { command: true }) === 'unknown') entry.status = 'RUNNING';
+  return entry;
 }
 
 function isRemoteWorkspaceUri(rawUri) {
@@ -1013,7 +993,6 @@ function hydrateFoldedTranscriptEntries(rawEntries, { localWorkspacePath, appRoo
       isServerRestart: raw.isServerRestart,
       isSettingsChange: raw.isSettingsChange,
       isForkNotice: Boolean(raw.isForkNotice),
-      exitCode: raw.exitCode,
       isRunningCmd: raw.isRunningCmd,
       isBackgroundHint: Boolean(raw.isBackgroundHint),
       genericDurationMs: raw.genericDurationMs,
@@ -2197,7 +2176,7 @@ function buildSessionDetailFromTranscript({
   const commandExecutions = [];
   const stepEvents = [];
 
-  const recordToolSummary = (tc, matchedGeneric) => {
+  const recordToolSummary = (tc, matchedGeneric, outcome) => {
     const toolName = String(tc?.name || '').trim();
     if (!toolName) return;
     let entry = toolSummaryMap.get(toolName);
@@ -2214,13 +2193,7 @@ function buildSessionDetailFromTranscript({
     }
     entry.count += 1;
     const genTr = matchedGeneric?.tr || null;
-    const isErr = Boolean(
-      matchedGeneric?.dbStep?.hasError ||
-      genTr?.hasError ||
-      matchedGeneric?.status === 'ERROR' ||
-      (typeof genTr?.exitCode === 'number' && genTr.exitCode !== 0)
-    );
-    if (isErr) entry.errorCount += 1;
+    if (outcome === 'failed') entry.errorCount += 1;
     entry.estimatedTokens += toSafeNonNegInt(tc.callEstTokens) + toSafeNonNegInt(genTr?.contentEstTokens);
     for (const key of tc.argKeys || []) {
       if (entry.argKeysSet.size >= 10) break;
@@ -2348,27 +2321,29 @@ function buildSessionDetailFromTranscript({
     if (st.stepType === 'PLANNER_RESPONSE') {
       activePlannerGenIdx = st.generationIdx;
       const tCalls = st.tr?.toolCalls || [];
-      const genericQueue = [];
-      for (let j = i + 1; j < mergedSteps.length && genericQueue.length < tCalls.length; j++) {
+      const batch = sessionToolBatch(tCalls);
+      const paired = [];
+      for (let j = i + 1; j < mergedSteps.length && batch.remaining.size; j++) {
         const nxt = mergedSteps[j];
         if (nxt.stepType === 'PLANNER_RESPONSE' || nxt.stepType === 'USER_INPUT') break;
-        if (nxt.stepType === 'GENERIC') {
-          if (nxt.generationIdx === null && activePlannerGenIdx !== null) {
-            nxt.generationIdx = activePlannerGenIdx;
-          }
-          genericQueue.push(nxt);
+        if (nxt.stepType !== 'GENERIC') continue;
+        if (nxt.generationIdx === null && activePlannerGenIdx !== null) {
+          nxt.generationIdx = activePlannerGenIdx;
         }
+        const entry = foldedToolResult(nxt);
+        const call = batch.take(entry);
+        if (!call) continue;
+        genericLinkedTool.set(nxt.stepIndex, tCalls[call.index].name);
+        // 有编号的启动回执保留槽位，终态覆盖启动，但保留曾在后台运行的事实。
+        const background = Boolean(nxt.tr?.isBackgroundHint || paired[call.index]?.background);
+        paired[call.index] = { step: nxt, entry, background };
       }
 
-      const pairedGenerics = pairToolCallsWithGenerics(tCalls, genericQueue);
       for (let k = 0; k < tCalls.length; k++) {
         const tc = tCalls[k];
-        const matchedGeneric = pairedGenerics[k];
-        if (matchedGeneric) {
-          genericLinkedTool.set(matchedGeneric.stepIndex, tc.name);
-        }
-
-        recordToolSummary(tc, matchedGeneric);
+        const matchedGeneric = paired[k]?.step;
+        const outcome = classifyToolResult(paired[k]?.entry, { command: tc.commandOps.length > 0 });
+        recordToolSummary(tc, matchedGeneric, outcome);
 
         for (const fop of tc.fileOps) {
           recordFileActivity(fop, st.stepIndex, st.tsMs);
@@ -2376,27 +2351,17 @@ function buildSessionDetailFromTranscript({
 
         if (tc.commandOps.length > 0) {
           const genTr = matchedGeneric?.tr || null;
-          const exitCode = genTr ? genTr.exitCode : null;
-          let cmdStatus = 'unknown';
-          if (exitCode === 0) {
-            cmdStatus = 'ok';
-          } else if ((typeof exitCode === 'number' && exitCode !== 0) || matchedGeneric?.dbStep?.hasError || genTr?.hasError || matchedGeneric?.status === 'ERROR') {
-            cmdStatus = 'error';
-          } else if (matchedGeneric?.status === 'RUNNING' || genTr?.isRunningCmd) {
-            cmdStatus = 'running';
-          } else if (matchedGeneric?.status === 'DONE') {
-            cmdStatus = 'ok';
-          }
-
+          const rawOutputPreview = genTr?.outputPreview || '';
+          const exitCode = commandExitCode(resultHeader(rawOutputPreview).body);
+          const cmdStatus = { completed: 'ok', failed: 'error', started: 'running' }[outcome] || 'unknown';
           const cmdDuration = typeof matchedGeneric?.durationMs === 'number'
             ? matchedGeneric.durationMs
             : null;
           const isSlow = typeof cmdDuration === 'number' && cmdDuration >= SLOW_COMMAND_MIN_MS;
-          const rawOutputPreview = genTr?.outputPreview || '';
           const hasOutput = Boolean(genTr?.hasOutput || rawOutputPreview.trim().length > 0);
 
           for (const cop of tc.commandOps) {
-            const isBackground = Boolean(cop.isBackgroundArg || genTr?.isBackgroundHint);
+            const isBackground = Boolean(cop.isBackgroundArg || paired[k]?.background);
             const execItem = {
               stepIndex: matchedGeneric ? matchedGeneric.stepIndex : st.stepIndex,
               tsMs: matchedGeneric?.tsMs ?? st.tsMs ?? null,
@@ -2406,6 +2371,8 @@ function buildSessionDetailFromTranscript({
               durationMs: cmdDuration,
               exitCode,
               status: cmdStatus,
+              // 旧消费端仅支持四态；取消不记作执行错误，也不能算成功。
+              ...(outcome === 'cancelled' ? { statusReason: outcome } : {}),
               outputPreview: rawOutputPreview,
               hasOutput,
               isSlow,
@@ -4221,10 +4188,10 @@ function buildEmptyStepDetailResponse(conversationId, stepIndex) {
 /**
  * 扫描单个 JSONL 文件中指定 step_index 集合（找到后立即停止，绝不整读大文件）
  */
-function scanTargetStepsInJsonl(filePath, targetStepIndex, { maxRelatedGenerics = 0 } = {}) {
+function scanTargetStepsInJsonl(filePath, targetStepIndex) {
   let targetEntry = null;
   const relatedGenerics = [];
-  let collectingRelated = false;
+  let batch = null;
   let seqFallback = 0;
 
   scanJsonlLines(filePath, (entry) => {
@@ -4233,26 +4200,18 @@ function scanTargetStepsInJsonl(filePath, targetStepIndex, { maxRelatedGenerics 
 
     if (idx === targetStepIndex) {
       targetEntry = entry;
-      const typeUpper = String(entry.type || '').toUpperCase();
-      const tcCount = Array.isArray(entry.tool_calls) ? entry.tool_calls.length : 0;
-      if (typeUpper === 'PLANNER_RESPONSE' && (tcCount > 0 || maxRelatedGenerics > 0)) {
-        collectingRelated = true;
-        return true;
-      }
-      return false;
+      if (String(entry.type || '').toUpperCase() !== 'PLANNER_RESPONSE' || !Array.isArray(entry.tool_calls)) return false;
+      batch = sessionToolBatch(entry.tool_calls);
+      return batch.remaining.size > 0;
     }
 
-    if (collectingRelated && idx > targetStepIndex) {
+    if (batch && idx > targetStepIndex) {
       const typeUpper = String(entry.type || '').toUpperCase();
-      if (typeUpper === 'PLANNER_RESPONSE' || typeUpper === 'USER_INPUT') {
-        return false;
-      }
+      if (typeUpper === 'PLANNER_RESPONSE' || typeUpper === 'USER_INPUT') return false;
       if (typeUpper === 'GENERIC') {
-        relatedGenerics.push(entry);
-        const limit = maxRelatedGenerics || (Array.isArray(targetEntry?.tool_calls) ? targetEntry.tool_calls.length : 0);
-        if (relatedGenerics.length >= limit) {
-          return false;
-        }
+        const call = batch.take({ ...entry, tool_call_id: extractToolCallId(entry) });
+        if (call) relatedGenerics[call.index] = entry;
+        return batch.remaining.size > 0;
       }
     }
     return true;
@@ -4316,10 +4275,7 @@ export function readSessionStepDetail(
     );
 
     if (needsFullRestore) {
-      const tcLen = Array.isArray(targetEntry?.tool_calls) ? targetEntry.tool_calls.length : 0;
-      const fullScanned = scanTargetStepsInJsonl(fullTranscriptPath, stepIndex, {
-        maxRelatedGenerics: tcLen
-      });
+      const fullScanned = scanTargetStepsInJsonl(fullTranscriptPath, stepIndex);
       if (fullScanned.targetEntry) {
         targetEntry = fullScanned.targetEntry;
         relatedGenerics = fullScanned.relatedGenerics;
@@ -4374,27 +4330,17 @@ export function readSessionStepDetail(
 
     const toolCalls = [];
     const rawToolCalls = Array.isArray(targetEntry?.tool_calls) ? targetEntry.tool_calls : [];
-    const wrappedCalls = rawToolCalls
-      .filter((tc) => tc && typeof tc === 'object')
-      .map((tc) => ({ tc, id: extractToolCallId(tc) }));
-    const pairedGenerics = pairToolCallsWithGenerics(
-      wrappedCalls,
-      relatedGenerics,
-      (g) => extractToolCallId(g)
-    );
     const outputSnippets = [];
-    for (let i = 0; i < wrappedCalls.length; i++) {
-      const { tc, id: tcId } = wrappedCalls[i];
-      const matchedGeneric = pairedGenerics[i];
+    for (const [i, tc] of rawToolCalls.entries()) {
+      if (!tc || typeof tc !== 'object') continue;
+      const tcId = extractToolCallId(tc);
+      const matchedGeneric = relatedGenerics[i];
       const tcRawArgs = tc.args ?? tc.arguments ?? tc.input;
       const argsText = takeBudget(serializeToolArgs(tcRawArgs));
       const rawRes = matchedGeneric ? String(matchedGeneric.content || '') : '';
       const resultText = matchedGeneric ? takeBudget(rawRes) : undefined;
       if (resultText) outputSnippets.push(resultText);
-      const isErr = Boolean(
-        matchedGeneric?.error ||
-        String(matchedGeneric?.status || '').toUpperCase() === 'ERROR'
-      );
+      const isErr = classifyToolResult(matchedGeneric) === 'failed';
       const tcTruncated = (matchedGeneric && hasTruncatedMarker(matchedGeneric)) ||
         (typeof tcRawArgs === 'string' && tcRawArgs.includes('<truncated'));
 

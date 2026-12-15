@@ -13,6 +13,8 @@ import { readCacheStats } from './cache-monitor.mjs';
 import { readQuotaSamples } from './antigravity-db.mjs';
 import { buildPluginContextTaxReport } from './prefix-fingerprint.mjs';
 import { createDefaultDailyReviewStats, readDailyReviewStats } from './daily-review-stats.mjs';
+import { getContextLedgerPath } from './context-ledger.mjs';
+import { CONTEXT_LEDGER_VERSION, formatLocalDateKey } from './insights-contract.mjs';
 import { getScultaInjectStats } from './evolution-store.mjs';
 import { formatCapabilitiesInjectPreview, getSculta3dMode, getUiCraftMode } from '../modules/quota-guard/helpers.mjs';
 
@@ -40,6 +42,51 @@ const ROLE_META = Object.freeze([
   { key: 'fixer', label: '修复员（Fixer）' },
   { key: 'monitor', label: '看门狗（monitor）' }
 ]);
+
+// 仅针对对账成功的批次点取已有账本日切片，不触发首屏会话扫描，也不向面板传出身份。
+// 账本较大，缓存只保存上次请求的分组数字；文件换代、时间窗或提炼证据变化立即失效。
+let lastReviewGroups;
+function groupReviewBatches(dataDir, verified, events) {
+  const groups = { main: 0, child: 0, relay: 0, evolution: 0, missing: 0 };
+  const batches = new Map();
+  const launches = events.filter(e => e.event === 'Sidecar' && e.rule === 'evolution_semantic_evolve_launch' &&
+    e.action === 'launch' && e.conversationId && e.ts > 0);
+  const path = getContextLedgerPath(dataDir);
+  try {
+    const st = statSync(path);
+    if (!st.isFile() || st.size > 32 * 1024 * 1024) throw new Error('账本超出快照预算');
+    const stamp = JSON.stringify([path, st.ino, st.mtimeMs, st.size, verified.map(v => v.row.id), launches.map(e => e.id)]);
+    if (lastReviewGroups?.stamp === stamp) return { ...lastReviewGroups.groups };
+    const ledger = JSON.parse(readFileSync(path, 'utf8'));
+    if (ledger?.version !== CONTEXT_LEDGER_VERSION || !ledger.conversations) throw new Error('账本缺失');
+    for (const { row, conversationId } of verified) {
+      const conv = ledger.conversations[conversationId];
+      const slice = conv?.dailySlices?.[formatLocalDateKey(row.ts)];
+      let group = 'missing';
+      if (conv?.conversationId === conversationId && conv.lastTranscriptOffset > 0 &&
+          (slice?.stepsCount > 0 || slice?.turnsCount > 0 || slice?.calls > 0)) {
+        if (row.evolution || launches.some(e => e.conversationId === conversationId && e.ts <= row.ts)) group = 'evolution';
+        else if (row.relay) group = 'relay';
+        else if (conv.isChild || conv.parentConversationId) group = 'child';
+        else if (conv.isChild === false) group = 'main';
+      }
+      const previous = batches.get(row.batchId);
+      batches.set(row.batchId, previous && previous !== group ? 'missing' : group);
+    }
+    for (const group of batches.values()) groups[group]++;
+    lastReviewGroups = { stamp, groups: { ...groups } };
+  } catch {
+    groups.missing = new Set(verified.map(v => v.row.batchId)).size;
+  }
+  return groups;
+}
+
+/** 按事件时间指定左闭右开的版本或观察窗口；累计值不受窗口筛选影响。 */
+export function readDailyReviewObservation({ dataDir, startMs, endMs } = {}) {
+  if (!dataDir?.trim()) return { ...createDefaultDailyReviewStats(), unavailable: true, totalIntercepted: 0, totalPassed: 0, totalEvaluated: 0 };
+  return readDailyReviewStats({ dataDir, startMs, endMs, reconcileEvents: true,
+    groupContext: (verified, events) => groupReviewBatches(dataDir, verified, events) });
+}
 
 function createDefaultScultaInjectStats() {
   return {
@@ -605,11 +652,9 @@ export function buildCapabilitiesSnapshot({
   const hasDataDir = typeof dataDir === 'string' && dataDir.trim().length > 0;
   let dailyReviewStats;
   try {
-    dailyReviewStats = hasDataDir
-      ? readDailyReviewStats({ dataDir })
-      : { ...createDefaultDailyReviewStats(), totalIntercepted: 0, totalPassed: 0, totalEvaluated: 0 };
+    dailyReviewStats = readDailyReviewObservation({ dataDir });
   } catch {
-    dailyReviewStats = { ...createDefaultDailyReviewStats(), totalIntercepted: 0, totalPassed: 0, totalEvaluated: 0 };
+    dailyReviewStats = readDailyReviewObservation();
   }
 
   // 6b. Sculta 3D 通道注入命中与编辑采纳统计（仅传 dataDir 时读取，避免单测污染或误读本机真实目录）

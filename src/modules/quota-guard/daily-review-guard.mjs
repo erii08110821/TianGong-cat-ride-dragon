@@ -14,7 +14,7 @@
 
 import { redactCredentialText } from '../../core/privacy-redact.mjs';
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -25,10 +25,10 @@ import {
   resolveBlueprintPath,
   resolveWorkspaceHintFromPayload
 } from '../../core/blueprint.mjs';
-import { appendEvent } from '../../core/events.mjs';
-import { recordDailyReviewOutcome } from '../../core/daily-review-stats.mjs';
+import { recordDailyReviewIntercept, recordDailyReviewOutcome } from '../../core/daily-review-stats.mjs';
+import { readInstalledVersion } from '../../core/updater.mjs';
 import { REPO_REL, resolveReviewChecklistPath } from '../../core/repo-tiangong.mjs';
-import { getStateKey, updateStateKey } from '../../core/state.mjs';
+import { getStateKey, loadState, updateStateKey } from '../../core/state.mjs';
 import { readManagedRecord, resolveTiangongHomeForData } from '../../core/tiangong-home.mjs';
 import { EVOLVE_RUNS_DIRNAME } from '../../core/evolution-contract.mjs';
 import { parseWorkspaceUri } from '../../core/insights-contract.mjs';
@@ -564,6 +564,10 @@ export function analyzeCurrentTurnDailyReview(entries, {
     if (!entry || typeof entry !== 'object') continue;
     const typeUpper = String(entry.type || '').toUpperCase();
     const stepIndex = Number.isFinite(Number(entry.step_index)) ? Number(entry.step_index) : i;
+    // 相对尾部序号可供当前门禁判断次序，不足以跨调用认定同一批改动。
+    const anchored = /^\d+$/.test(String(entry.step_index)) && Number.isSafeInteger(stepIndex);
+    // 单步内的写入序号不随尾窗滑动；全局 seq 只用于本次分析中的审查先后判断。
+    let writeIndex = 0;
 
     if (
       pendingTruncatedBatchEdits > 0 &&
@@ -580,6 +584,8 @@ export function analyzeCurrentTurnDailyReview(entries, {
           writes.push({
             seq,
             stepIndex,
+            writeIndex: ++writeIndex,
+            anchored,
             fileKey: normalizeFileKey(p),
             rawPath: normalizeRawFilePath(p),
             displayPath: toDisplayFileLabel(p),
@@ -605,6 +611,8 @@ export function analyzeCurrentTurnDailyReview(entries, {
             writes.push({
               seq,
               stepIndex,
+              writeIndex: ++writeIndex,
+              anchored,
               fileKey: normalizeFileKey(act.path),
               rawPath: normalizeRawFilePath(act.path),
               displayPath: toDisplayFileLabel(act.path),
@@ -654,7 +662,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
   const frontendFiles = [...fileRawMap.values()].filter((p) => isFrontendUiPath(p));
   const firstWriteSeq = writes[0].seq;
   const lastWrite = writes[writes.length - 1];
-  const writeAnchor = `${lastWrite.stepIndex}_${lastWrite.seq}`;
+  const writeAnchor = `${lastWrite.stepIndex}_${lastWrite.writeIndex}`;
 
   const meetsThreshold = substantiveFileCount >= minSubstantiveFiles || totalChangedLines >= minChangedLines;
   if (!meetsThreshold) {
@@ -683,6 +691,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
       meetsThreshold: true,
       needsReview: true,
       reasonCode: 'no_review_after_write',
+      anchored: lastWrite.anchored,
       substantiveFileCount,
       substantiveFiles,
       frontendFiles,
@@ -754,6 +763,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
     meetsThreshold: true,
     needsReview: true,
     reasonCode: 'modified_after_review',
+    anchored: lastWrite.anchored,
     substantiveFileCount,
     substantiveFiles,
     frontendFiles,
@@ -1013,15 +1023,11 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
   const recordOutcomeOnce = (outcome) => {
     const anchor = analysis.writeAnchor || 'none';
     const statKey = `${conversationId}::dailyReviewStat::${outcome}::${anchor}`;
-    let claimed = false;
-    const written = updateStateKey(statKey, (existing) => {
-      if (existing) return null;
-      claimed = true;
+    // 先确认累计落盘再写去重键。状态文件写失败时，累计文件内有限的幂等键兜底。
+    updateStateKey(statKey, (existing) => {
+      if (existing || !recordDailyReviewOutcome(outcome, { dataDir, now, onceKey: statKey })) return null;
       return { outcome, exitKind };
     }, { dataDir, now });
-    if (written && claimed) {
-      recordDailyReviewOutcome(outcome, { dataDir, now });
-    }
   };
 
   if (skippedByTag) {
@@ -1041,17 +1047,33 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
   }
 
   const stateKey = `${conversationId}::dailyReviewIntercept::${analysis.writeAnchor}`;
+  // 仅稳定的宿主调用号可证明重送。同一批次的另一次真实调用（即使同毫秒）另记一次。
+  const call = payload?.toolCall;
+  const request = payload?.hookEventId ?? (exitKind === 'commit'
+    ? call?.id ?? call?.toolCallId ?? call?.tool_call_id ?? payload?.toolCallId : null);
+  const identified = (typeof request === 'string' && request.trim().length > 0) || Number.isSafeInteger(request);
+  const attemptId = identified
+    ? createHash('sha256').update(JSON.stringify([exitKind, request])).digest('hex').slice(0, 32) : randomUUID();
   let capped = false;
   let nextCount = 0;
-  updateStateKey(stateKey, (prev) => {
+  let replay = null;
+  const stored = updateStateKey(stateKey, (prev) => {
+    const attempts = Array.isArray(prev?.attempts) ? prev.attempts : [];
+    replay = attempts.find(a => a.id === attemptId);
+    if (replay) {
+      nextCount = replay.count;
+      return null;
+    }
     const prevCount = Number(prev?.count || 0);
     if (prevCount >= maxIntercepts) {
       capped = true;
       return null;
     }
     nextCount = prevCount + 1;
+    if (identified) attempts.push({ id: attemptId, count: nextCount, ts: now });
     return {
       count: nextCount,
+      attempts,
       lastExit: exitKind,
       writeAnchor: analysis.writeAnchor,
       files: analysis.substantiveFiles,
@@ -1137,18 +1159,24 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
   });
 
   const isCommit = exitKind === 'commit';
-  recordDailyReviewOutcome(isCommit ? 'interceptedCommit' : 'interceptedStop', { dataDir, now });
-  appendEvent({
-    ts: now,
-    event: isCommit ? 'PreToolUse' : 'Stop',
-    rule: isCommit ? 'daily_review_before_commit' : 'stop_require_daily_review',
-    action: isCommit ? 'deny' : 'continue',
-    conversationId,
-    target: `${analysis.substantiveFileCount} 文件 / 约 ${analysis.changedLines} 行`,
-    reason: isCommit
-      ? `非 Swarm 中大型实质改动未经独立审查即尝试 git commit（第 ${nextCount}/${maxIntercepts} 次拦截）`
-      : `非 Swarm 中大型实质改动未经独立审查即尝试收尾（第 ${nextCount}/${maxIntercepts} 次兜底）`
-  }, { dataDir });
+  try {
+    const { keys } = loadState({ dataDir, key: conversationId, now });
+    const binding = keys[`${conversationId}::relayBinding`];
+    recordDailyReviewIntercept(isCommit ? 'interceptedCommit' : 'interceptedStop', {
+      dataDir, now: replay?.ts ?? now, conversationId, attemptId, retry: !stored,
+      batchKey: [normalizeRawFilePath(resolveWorkspaceHintFromPayload(payload)), analysis.writeAnchor],
+      anchored: analysis.anchored,
+      version: typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : readInstalledVersion(resolvePluginRootDir(), ''),
+      relay: binding?.statePath && !binding.cleared,
+      evolution: keys[`${conversationId}::evolveSubmitted`]?.conversationId === conversationId,
+      target: `${analysis.substantiveFileCount} 文件 / 约 ${analysis.changedLines} 行`,
+      reason: isCommit
+        ? `非 Swarm 中大型实质改动未经独立审查即尝试 git commit（第 ${nextCount}/${maxIntercepts} 次拦截）`
+        : `非 Swarm 中大型实质改动未经独立审查即尝试收尾（第 ${nextCount}/${maxIntercepts} 次兜底）`
+    });
+  } catch {
+    // 观测不可用不改变门禁决策。
+  }
 
   return {
     decision: isCommit ? 'deny' : 'continue',

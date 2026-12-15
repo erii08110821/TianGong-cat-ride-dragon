@@ -11,6 +11,7 @@ import { normalizeGuardPatterns, narrowCommandGuard } from './command-guard.mjs'
 import {
   guardPermitBatch, guardPermitHash, guardPermitIssuedMs, hasGuardPermit, normalizeApprovedGuard, publishGuardPermit, revokeGuardPermit
 } from './command-guard-permit.mjs';
+import { checkProposalEvidenceInTx } from './evolution-reports.mjs';
 import { GLOBAL_MEMORY_INDEX_KEY } from './evolution-contract.mjs';
 import {
   insertMemoryEventInTx, insertMemoryRevisionInTx, markRevisionRolledBackInTx, openEvolutionDb,
@@ -319,6 +320,8 @@ export function approveTierChange({ dataDir, proposalId, approvalHash, now = Dat
     if (!check.ok) return check;
     const { memory: m, draft, preview, proof } = check;
     if (approvalHash !== preview.approvalHash) return conflict();
+    const grant = checkProposalEvidenceInTx(db, proposalId, ctx);
+    if (!grant.ok) return grant;
     if (draft.guard && proof?.source === 'evolve_report' && proof.sourceKind === 'review') {
       const gate = checkReviewPromotionInTx?.(db, m.id, ctx);
       if (!gate?.eligible) return failed('promotion_not_ready', gate?.reason || '改写后的失守证据不足');

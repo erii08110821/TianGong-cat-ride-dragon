@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { INBOX_TARGET_KINDS, NEW_TRIGGER_GUIDE, REVIEW_TRIGGER_GUIDE } from './evolution-contract.mjs';
 import { validateProposalInput } from './evolution-engine.mjs';
 import { deriveSignalCluster } from './evolution-scan.mjs';
-import { canRetireInTx } from './memory-review.mjs';
+import { canRetireInTx, reviewEvidenceDigestInTx } from './memory-review.mjs';
 import {
   reminderPatchIssue, createInboxProposalInTx, findMemoryUniqueKeyOwnerInTx, openEvolutionDb,
   readMemorySnapshotInTx, withEvolutionWriteTransaction, withExclusiveLock
@@ -123,6 +123,11 @@ function liveEvidence(db, topic, kind) {
     "FROM project_memories WHERE status='active' AND id IN (SELECT value FROM json_each(?)) ORDER BY id")
     .all(JSON.stringify(memoryIds));
   evidence(signals.length === signalIds.length && events.length === eventIds.length && memories.length === memoryIds.length);
+  const basis = [signals, events, memories];
+  if (kind === 'review' && topic.snapshot.evidenceDigest !== undefined) {
+    evidence(reviewEvidenceDigestInTx(db, topic) === topic.snapshot.evidenceDigest);
+    basis.push(topic.snapshot.evidenceDigest);
+  }
   if (kind === 'review' && topic.snapshot.revisionIds !== undefined) {
     const revisions = new Map(memories.map(m => [m.id, m.revision]));
     evidence(isDeepStrictEqual(topic.snapshot.revisionIds, memoryIds.map(id => revisions.get(id))));
@@ -135,10 +140,13 @@ function liveEvidence(db, topic, kind) {
     scope(m.scope === 'global' || workspaceHash && m.workspace_hash === workspaceHash &&
       ['project_private', 'project_shared'].includes(m.scope));
   }
-  for (const event of events) evidence(memoryIds.includes(event.memory_id));
+  for (const event of events) {
+    evidence(memoryIds.includes(event.memory_id));
+    if (event.event_type === 'related') evidence(JSON.parse(event.detail_json)?.correction?.state !== 'review');
+  }
   const sessions = [...new Set([...signals, ...events].map(row => row.conversation_id)
     .filter(s => s && redactCredentialText(s) === s))];
-  return { digest: hash([signals, events, memories]), memories, events, sessions };
+  return { digest: hash(basis), memories, events, sessions };
 }
 
 // 一份导出目录只能交给一个回合。库里仅保存相对名称和目录身份，不保存绝对个人路径。
@@ -425,31 +433,82 @@ function validateProposal(db, run, raw, refs, ctx, index) {
   return { ...proposal, workspaceHash: ws, evidence };
 }
 
-/** 在审批的写事务内重新核实提案原件、判断及授权。相同标题或相同毫秒时间均不足以认定未发生变化。 */
-export function checkReviewGrantInTx(db, proposalId, { dataDir, now = Date.now() } = {}) {
+/** 收件箱去重会合并多轮依据，proposal_id 只存首项。即使来源字段丢失，也不能把次提案当成手工申请。 */
+export function checkProposalEvidenceInTx(db, proposalId, {
+  dataDir, now = Date.now(), status = 'pending', requireReview = false
+} = {}) {
   try {
-    scope(db?.isTransaction && validId(proposalId));
-    const item = db.prepare("SELECT * FROM evolution_inbox WHERE id=? AND target_kind='memory_update' AND status='pending'").get(proposalId);
-    scope(item);
+    evidence(db?.isTransaction && validId(proposalId) && ['pending', 'approved'].includes(status));
+    const item = db.prepare('SELECT * FROM evolution_inbox WHERE id=? AND status=?').get(proposalId, status);
+    evidence(item);
     const proof = JSON.parse(item.evidence_json);
+    const rows = db.prepare(`SELECT run_id,topic_key,proposal_id,verdict,overturned_ms,evidence_json
+      FROM evolve_decisions WHERE proposal_id=? OR EXISTS (
+        SELECT 1 FROM json_each(CASE WHEN json_valid(evidence_json) THEN evidence_json END,'$.proposalIds')
+        WHERE value=?) ORDER BY id`).all(proposalId, proposalId);
+    if (!rows.length && !requireReview && proof.source !== 'evolve_report') return { ok: true };
+    const kind = proof.sourceKind;
     const draftPayload = JSON.parse(item.draft_payload_json);
-    scope(proof.source === 'evolve_report' && proof.sourceKind === 'review' && draftPayload.operation);
-    const run = loadRun(db, proof.runId);
-    scope(run.status === 'completed' && run.model === MODEL && run.summary.sourceKind === 'review');
-    const records = db.prepare("SELECT evidence_json FROM evolve_decisions WHERE run_id=? AND verdict IN ('accepted','merged') AND overturned_ms IS NULL")
-      .all(run.id).map(d => JSON.parse(d.evidence_json)).filter(d => d.proposalIds?.includes(proposalId));
-    scope(records.length > 0);
-    for (const { topic, digest } of records) {
-      scope(topic.workspaceHash === item.workspace_hash);
-      const live = liveEvidence(db, topic, 'review');
-      evidence(live.digest === digest);
-      checkTarget(db, 'review', { targetKind: 'memory_update', draftPayload }, { topic, live }, { dataDir, now });
-      if (draftPayload.operation === 'expand_scope') {
-        scope(isDeepStrictEqual(topic.snapshot.expansion.eventIds, proof.expansionEventIds));
+    const targetKind = item.target_kind;
+    evidence(rows.length && proof.source === 'evolve_report' && ['semantic', 'global', 'review'].includes(kind) &&
+      (!requireReview || kind === 'review') && rows.at(-1).run_id === proof.runId);
+    if (kind === 'review') {
+      evidence(['memory_update', 'tier_change', 'rule_patch'].includes(targetKind) && validId(draftPayload.memoryId) &&
+        (targetKind !== 'memory_update' || draftPayload.operation));
+    }
+    const runs = new Map();
+    for (const row of rows) {
+      const { topic, digest, proposalIds } = JSON.parse(row.evidence_json);
+      evidence(['accepted', 'merged'].includes(row.verdict) && row.overturned_ms === null &&
+        row.topic_key === topic.topicKey && topic.workspaceHash === item.workspace_hash &&
+        ids(proposalIds).includes(proposalId) && proposalIds[0] === row.proposal_id);
+      if (!runs.has(row.run_id)) {
+        const run = loadRun(db, row.run_id);
+        evidence(run.status === 'completed' && run.model === MODEL && run.summary.sourceKind === kind);
+        runs.set(run.id, { run, refs: [] });
       }
+      const live = liveEvidence(db, topic, kind);
+      evidence(live.digest === digest);
+      // 后来出现的失守可供下轮复审，不能补签本轮原本不具备升档条件的建议。
+      if (kind === 'review' && (targetKind === 'tier_change' && draftPayload.guard || targetKind === 'rule_patch')) {
+        const original = topic.snapshot.promotion;
+        evidence(original?.eligible === true && validId(original.revisionId) && original.failedSessions >= 2 &&
+          original.eventIds?.length >= 2 && original.eventIds.every(validId) &&
+          (topic.snapshot.evidenceDigest || original.eventIds.every(id => topic.eventIds.includes(id))));
+      }
+      try {
+        checkTarget(db, kind, { targetKind, draftPayload }, { topic, live }, { dataDir, now });
+      } catch (err) {
+        if (err instanceof ReportError) return { ...failure(err), error: err.message + '请重新核验原提案。' };
+        throw err;
+      }
+      if (draftPayload.operation === 'expand_scope') {
+        evidence(isDeepStrictEqual(topic.snapshot.expansion.eventIds, proof.expansionEventIds));
+      }
+      runs.get(row.run_id).refs.push({ topic, live });
+    }
+    // 按原入箱顺序重组索引。即使另一个主题或回合仍然有效，也不能忽略丢失的判断。
+    const links = [...runs.values()].map(({ run, refs }) => linkEvidence(run, refs));
+    evidence(proof.count === links.reduce((sum, link) => sum + link.count, 0));
+    for (const key of ['topicKeys', 'memoryIds', 'signalIds', 'eventIds']) {
+      let values = links[0][key];
+      for (const link of links.slice(1)) {
+        values = [...new Set([...values, ...link[key]])].slice(key === 'topicKeys' ? -50 : -4096);
+      }
+      evidence(isDeepStrictEqual(values, proof[key]));
     }
     return { ok: true };
-  } catch (err) { return failure(err); }
+  } catch {
+    return { ok: false, reason: 'insufficient_evidence', error: '原提案的事件、改写修订或证据摘要已变化或缺失，请重新核验后再提案。' };
+  }
+}
+
+export function checkReviewGrantInTx(db, proposalId, opts = {}) {
+  return checkProposalEvidenceInTx(db, proposalId, { ...opts, requireReview: true });
+}
+
+export function checkProposalEvidence(opts) {
+  return read(opts, db => checkProposalEvidenceInTx(db, opts.proposalId, opts));
 }
 
 function persistDecisions(db, run, rows, proposals, now) {

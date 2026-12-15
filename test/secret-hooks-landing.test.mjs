@@ -332,7 +332,8 @@ test('SA-08 日审和实机门禁核对实际改动后保护文件名与跨 42 �
     {
       type: 'PLANNER_RESPONSE', step_index: 5,
       tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test -- ' + 'a'.repeat(14) + ' ' + other + ' ' + 'x'.repeat(55) } }]
-    }
+    },
+    { type: 'GENERIC', step_index: 6, content: 'Command exited with code 0' }
   ];
   writeFileSync(transcriptPath, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
   const payload = { ...ctx.payload, transcriptPath, terminationReason: 'NO_TOOL_CALL', fullyIdle: true, executionNum: 0 };

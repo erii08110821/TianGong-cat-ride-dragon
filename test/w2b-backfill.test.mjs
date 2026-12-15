@@ -115,6 +115,38 @@ test('采集切在全文调用与送达之间，跨轮成功回执补记一次�
   assert.deepEqual(await f.decisions(id), [['late', 'failed'], ['late', 'used']]);
 });
 
+test('A3 取消替代成功不再记使用和守住，未丢失实送原件或误报漏送', async t => {
+  const f = setup(t), id = f.memory('T1');
+  f.summary('replaced');
+  const request = response(1, '', [read([id], 'read')]);
+  const first = result(4, title(id), { tool_call_id: 'read', status: 'DONE' });
+  f.transcript('replaced', [request, first, ...failure(7), done]);
+  f.deliver(3, [id]);
+  assert.equal(f.collect().memoryGet, 1);
+  assert.deepEqual(await f.decisions(id), [['replaced', 'failed'], ['replaced', 'used']]);
+  f.transcript('replaced', [request, { ...first, status: 'CANCELLED' }, ...failure(7), done], 25);
+  assert.equal(f.collect().memoryGet, 0);
+  assert.deepEqual(f.owners(id), ['replaced']);
+  assert.deepEqual(await f.decisions(id), [['replaced', 'related']]);
+  assert.deepEqual(await f.decisions(id), [['replaced', 'related']]);
+});
+
+test('A3 成功回执待判期间被撤回，迟到送达也不能重新认领', async t => {
+  const f = setup(t), id = f.memory();
+  f.summary('pending');
+  const request = response(1, '', [read([id])]);
+  f.transcript('pending', [request, result(4, title(id))]);
+  assert.equal(f.collect().memoryGet, 0);
+  f.transcript('pending', [request, result(4, title(id), { status: 'CANCELLED' })], 25);
+  f.deliver(3, [id]);
+  assert.equal(f.collect().memoryGet, 0);
+  assert.equal(f.collect().memoryGet, 0);
+  assert.deepEqual(f.owners(id), ['']);
+  const receipt = listMemoryEvents(id, f.ctx).find(e => e.eventType === 'related');
+  assert.equal(receipt.detail.receiptConflict, 'cancelled');
+  assert.deepEqual(await f.decisions(id), []);
+});
+
 test('同父同名的首批 worker 已结束，后续补注和失守属于新 worker', async t => {
   const f = setup(t), id = f.memory();
   f.summary('parent');
@@ -192,6 +224,26 @@ test('并发全文读取只有一条可用送达，时间和编号无法辨别�
   assert.equal(f.collect().memoryGet, 0);
   assert.equal(f.collect().memoryGet, 0);
   assert.deepEqual(f.owners(id), ['']);
+});
+
+test('A4 跨轮间接竞争：两笔实送不能被三份回执重复确证', async t => {
+  const f = setup(t), id = f.memory();
+  for (const [cid, start, end] of [['wide', 100, 150], ['right', 130, 155], ['left', 100, 120]]) {
+    f.summary(cid, '', 200);
+    if (cid === 'left') {
+      f.deliver(110, [id]);
+      f.deliver(140, [id]);
+      f.collect();
+      assert.equal(listMemoryEvents(id, f.ctx).filter(e => e.detail.confirmed).length, 2);
+    }
+    f.transcript(cid, [response(start, '', [read([id])]), result(end, title(id))]);
+  }
+  f.collect();
+  const proof = listMemoryEvents(id, f.ctx).filter(e => e.eventType === 'related');
+  assert.equal(proof.filter(e => e.detail.confirmed).length, 2);
+  assert.equal(proof.find(e => e.conversationId === 'left').detail.confirmed, false);
+  assert.deepEqual(f.owners(id), ['', '']);
+  assert.equal(f.collect().memoryGet, 0);
 });
 
 test('同窗读取部分重叠，按实际返回的一组编号核对同一笔送达', t => {
@@ -370,6 +422,24 @@ test('升级后旧摘要认领与有实际时间的新同名任务冲突，证�
   assert.deepEqual(await f.decisions(id), [['new1', 'failed'], ['new2', 'failed']]);
   assert.deepEqual(f.health(id), ['not_holding', 'T1']);
   assert.equal(f.collect().dispatchBrief, 0);
+});
+
+test('派工原主不变但开头证据截断，撤回仅凭旧摘要认定的使用和守住', async t => {
+  const f = setup(t), id = f.memory('T1');
+  f.summary('parent');
+  f.summary('old', 'parent', 30, 'dev-a');
+  f.transcript('old', [{ type: 'SYSTEM_MESSAGE', step_index: 0, ts: at(11) },
+    { type: 'SYSTEM_MESSAGE', step_index: 1, ts: at(11), truncated_fields: ['content'] },
+    failure(12)[0], result(13, 'Command exited with code 0'), response(25, '完成')]);
+  assert.equal(recordMemoryEvents([{
+    eventType: 'delivered', channel: 'dispatch_brief', memoryId: id, ts: at(10),
+    parentConversationId: 'parent', conversationId: 'old', workspaceHash: workspaceHash(f.ctx.workspaceRoot),
+    isSubsession: true, detail: { workerName: 'dev-a' }
+  }], f.ctx).inserted, 1);
+  assert.deepEqual(await f.decisions(id), [['old', 'held'], ['old', 'used']]);
+  assert.equal(f.collect().dispatchBrief, 0);
+  assert.deepEqual(f.owners(id), ['old']);
+  assert.deepEqual(await f.decisions(id), []);
 });
 
 test('旧版已按摘要认领，迟到的转录证伪该批归属后，撤销旧标记并重新归因', async t => {

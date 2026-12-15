@@ -70,7 +70,7 @@ import { extractCommandProgram, isSafeConversationId } from './insights-contract
 import { buildEvolveRoundPrompt, ensureEvolveProject, getEvolveRulesPath } from './evolve-workspace.mjs';
 import { prepareEvolveAgentApi } from './evolve-agent-api.mjs';
 import {
-  attachEvolutionRun, checkReviewGrantInTx, failEvolutionRun, getEvolutionDecision, startEvolutionRun,
+  attachEvolutionRun, checkProposalEvidence, checkReviewGrantInTx, failEvolutionRun, getEvolutionDecision, startEvolutionRun,
   validEvolutionConversationId
 } from './evolution-reports.mjs';
 import {
@@ -2811,9 +2811,18 @@ export function applyInboxProposalDecision({
     ? { ...rawDraft, stackTag: cleanStackTagOverride }
     : rawDraft;
 
+  // 具名复审在各自的审批写事务内核对。其余入口也要防止丢失来源后退回普通手工路径。
+  const reviewInTx = effectiveKind === 'tier_change' || effectiveKind === 'rule_patch' ||
+    (fromReport && proposal.evidence.sourceKind === 'review' && effectiveKind === 'memory_update' && draft.operation);
+  if (!reviewInTx && (fromReport || effectiveKind === 'memory_update')) {
+    const grant = checkProposalEvidence({ dataDir: resolvedDataDir, proposalId: proposal.id, now: nowMs });
+    if (!grant.ok) return grant;
+  }
+
   if (effectiveKind === 'tier_change' || effectiveKind === 'rule_patch') {
     const context = {
-      dataDir: resolvedDataDir, proposalId: proposal.id, approvalHash, now: nowMs, skipIfLocked, checkReviewPromotionInTx
+      dataDir: resolvedDataDir, proposalId: proposal.id, approvalHash, now: nowMs, skipIfLocked,
+      checkReviewPromotionInTx
     };
     const result = effectiveKind === 'tier_change'
       ? approveTierChange(context, isMemoryHealthFileCurrent)
@@ -3088,7 +3097,7 @@ export function applyInboxProposalDecision({
     const res = applyMemoryHealthProposal(rawDraft, {
       dataDir: resolvedDataDir, now: nowMs, skipIfLocked, proposalId: proposal.id
     });
-    if (!res.ok) return { ...res, error: '记忆状态或使用记录已变化，暂未执行，请刷新后核实。' };
+    if (!res.ok) return { ...res, error: '记忆状态或闲置依据已变化或缺失，暂未执行，请重新核验。' };
     return {
       ok: true, skipped: false, decision: 'approved', proposalId: proposal.id,
       targetKind: effectiveKind, memoryId: res.memoryId, revisionId: res.revisionId

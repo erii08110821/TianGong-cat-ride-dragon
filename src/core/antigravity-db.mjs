@@ -1337,9 +1337,9 @@ export function readConversationGenerations(conversationId, { appDataDir, afterI
 }
 
 /**
- * 只读读取指定会话的全部 steps 记录（按 idx 升序，含 stepType/status/timings，按需包含 stepPayload）
+ * 按 idx 升序只读会话步骤。可限定索引范围；请求载荷时，超过单条字节上限的载荷返回 null。
  */
-export function readConversationSteps(conversationId, { appDataDir, includePayload = false, afterIdx = null } = {}) {
+export function readConversationSteps(conversationId, { appDataDir, includePayload = false, afterIdx = null, throughIdx = null, maxPayloadBytes = null, includeMetadata = false } = {}) {
   if (!isSafeConversationId(conversationId)) return [];
   const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
   let db = null;
@@ -1361,13 +1361,16 @@ export function readConversationSteps(conversationId, { appDataDir, includePaylo
       colExpr('step_format', "''")
     ];
     if (includePayload) {
-      selectCols.push(colExpr('step_payload', 'NULL'));
+      selectCols.push(cols.has('step_payload') && Number.isSafeInteger(maxPayloadBytes) && maxPayloadBytes >= 0
+        ? `CASE WHEN length(step_payload) <= ${maxPayloadBytes} THEN step_payload END AS step_payload`
+        : colExpr('step_payload', 'NULL'));
     }
 
-    const selectSql = selectCols.join(', ');
-    const rows = Number.isInteger(afterIdx)
-      ? db.prepare(`SELECT ${selectSql} FROM steps WHERE idx > ? ORDER BY idx ASC`).all(afterIdx)
-      : db.prepare(`SELECT ${selectSql} FROM steps ORDER BY idx ASC`).all();
+    const filters = [], args = [];
+    if (Number.isInteger(afterIdx)) { filters.push('idx > ?'); args.push(afterIdx); }
+    if (Number.isInteger(throughIdx)) { filters.push('idx <= ?'); args.push(throughIdx); }
+    const where = filters.length ? ` WHERE ${filters.join(' AND ')}` : '';
+    const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM steps${where} ORDER BY idx ASC`).all(...args);
 
     return rows.map((r) => {
       const timings = decodeStepTimings(r.metadata);
@@ -1385,6 +1388,7 @@ export function readConversationSteps(conversationId, { appDataDir, includePaylo
         timings,
         timestampMs: timings.completedMs || timings.finishedMs || timings.createdMs || null
       };
+      if (includeMetadata) item.metadata = r.metadata ?? null;
       if (includePayload) {
         item.stepPayload = r.step_payload ?? null;
       }

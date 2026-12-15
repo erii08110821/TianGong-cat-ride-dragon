@@ -34,6 +34,7 @@ import {
   canonicalEditFileKey,
   extractCommandOutcome,
   extractToolCallsFromEntry,
+  pendingToolBatch,
   isAgentScratchPath,
   parseTranscriptLine,
   readConversationWorkspaceScopes,
@@ -1249,7 +1250,7 @@ function describeEntry(entry, maxChars = EVIDENCE_STEP_CHARS, { full = false } =
   }
   if (type === 'GENERIC') {
     const content = redactCredentialText(entry?.content);
-    const outcome = extractCommandOutcome(content);
+    const outcome = extractCommandOutcome(content, entry);
     if (outcome.kind === 'fail' || outcome.kind === 'success') {
       const label = outcome.kind === 'fail' ? '失败输出' : '成功输出';
       return `${label}: ${clip(stripCommandWrapper(content), maxChars)}`;
@@ -1275,7 +1276,7 @@ function findCommandAnchor(entries, signalTs, payload) {
     // W1 记录没有转录摘要。同刻批量输出优先核对完整报错，无法消歧时不借用其他步骤。
     if (entryTsMs(entry) !== signalTs) continue;
     const content = redactCredentialText(entry.content);
-    const outcome = extractCommandOutcome(content);
+    const outcome = extractCommandOutcome(content, entry);
     if (summary && clip(stripCommandWrapper(content), Infinity) === summary) {
       if (exact !== -1) return -1;
       exact = i;
@@ -1304,25 +1305,28 @@ function buildEditTimeline(entries, filePath) {
   const targetKey = canonicalEditFileKey(filePath);
   const timeline = [];
   if (!targetKey) return timeline;
-  let pendingCommand = null;
+  let batch = pendingToolBatch([]);
   for (const entry of entries) {
     const type = String(entry?.type || '').toUpperCase();
+    if (type === 'USER_INPUT' || type === 'TRANSCRIPT_GAP') batch = pendingToolBatch([]);
     if (type === 'PLANNER_RESPONSE') {
       const checked = redactCredentialsDeep(entry);
-      if (checked.failed) continue;
-      for (const call of extractToolCallsFromEntry(checked.value)) {
-        if (call.editPaths.some((p) => canonicalEditFileKey(p) === targetKey)) {
-          timeline.push(`${toIso(entryTsMs(entry))} 编辑 ${call.toolName}`);
+      if (checked.failed) { batch = pendingToolBatch([]); continue; }
+      const calls = extractToolCallsFromEntry(checked.value);
+      if (calls.length) batch = pendingToolBatch(calls);
+      for (const call of calls) {
+        if (call.editPaths.some(p => canonicalEditFileKey(p) === targetKey)) {
+          timeline.push(`${toIso(entryTsMs(entry))} 编辑 ${redactCredentialText(call.toolName)}`);
         }
-        if (call.kind === 'command' && call.command) pendingCommand = call.command;
       }
-    } else if (type === 'GENERIC' && pendingCommand) {
-      const outcome = extractCommandOutcome(redactCredentialText(entry?.content));
+    } else if (type === 'GENERIC') {
+      const call = batch.take(entry);
+      if (call?.kind !== 'command' || !call.command) continue;
+      const outcome = extractCommandOutcome(redactCredentialText(entry.content), entry);
       if (outcome.kind === 'fail' || outcome.kind === 'success') {
         const tail = outcome.kind === 'fail' ? ` -> 失败: ${clip(stripCommandWrapper(outcome.cleanText), 160)}` : ' -> 成功';
-        timeline.push(`${toIso(entryTsMs(entry))} 命令 ${clip(pendingCommand, 120)}${tail}`);
+        timeline.push(`${toIso(entryTsMs(entry))} 命令 ${clip(redactCredentialText(call.command), 120)}${tail}`);
       }
-      pendingCommand = null;
     }
   }
   if (timeline.length > EVIDENCE_TIMELINE_MAX) {

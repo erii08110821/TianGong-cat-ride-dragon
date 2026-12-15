@@ -1,7 +1,7 @@
 import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,6 +14,8 @@ import {
 import { auditFrontendFiles, formatUiAuditFindings } from '../src/core/ui-static-audit.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { readEvents } from '../src/core/events.mjs';
+import { getDailyReviewStatsPath, readDailyReviewStats } from '../src/core/daily-review-stats.mjs';
+import { clearSilentMode, enableSilentMode } from '../src/modules/quota-guard/helpers.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
 import { initBlueprint } from '../src/core/blueprint.mjs';
 
@@ -226,6 +228,78 @@ test('analyzeCurrentTurnDailyReview: 双阈值、防探索子代理凑数、审�
   assert.equal(newFileAfterReview.needsReview, true);
   assert.equal(newFileAfterReview.reasonCode, 'modified_after_review');
   assert.deepEqual(newFileAfterReview.postReviewNewFiles, ['src/d.mjs']);
+});
+
+test('审查统计：尾窗滑过首笔写入后，同一调用重送不拆批、不重计、不重置上限', t => {
+  const env = createDailyReviewEnv();
+  t.after(env.cleanup);
+  const { dataDir } = env;
+  const now = 1_766_000_000_000;
+  const conversationId = 'c-review-tail';
+  env.addConv(conversationId);
+  env.setQuota({ now });
+  const last = makeEditEntry(4, '/demo-project/src/b.mjs', 70);
+  const single = analyzeCurrentTurnDailyReview([last]).writeAnchor;
+  last.tool_calls.push(...makeEditEntry(4, '/demo-project/src/c.mjs', 70).tool_calls);
+  assert.notEqual(analyzeCurrentTurnDailyReview([last]).writeAnchor, single);
+  const transcript = env.writeTranscript(conversationId, [
+    { type: 'USER_INPUT', step_index: 1 }, makeEditEntry(2, '/demo-project/src/a.mjs'),
+    { type: 'GENERIC', step_index: 3, content: 'x'.repeat(1024 * 1024) }, last
+  ]);
+  const commit = (id, offset) => dispatchHookEvent('PreToolUse', {
+    conversationId, workspacePaths: [env.workspaceRoot], lastUserInput: '提交',
+    toolCall: { id, name: 'run_command', args: { CommandLine: 'git commit -m check' } }
+  }, { ...env, now: now + offset });
+  assert.equal(commit('a', 0).decision, 'deny');
+  appendFileSync(transcript, JSON.stringify({ type: 'GENERIC', step_index: 5, content: 'y'.repeat(1024 * 1024) }) + '\n');
+  assert.equal(commit('a', 1).decision, 'deny');
+  assert.equal(readDailyReviewStats({ dataDir }).totalIntercepted, 1);
+  assert.equal(commit('b', 2).decision, 'deny');
+  assert.equal(commit('c', 3).decision, 'allow');
+  const stats = readDailyReviewStats({ dataDir, reconcileEvents: true });
+  assert.equal(stats.totalIntercepted, 2);
+  assert.equal(stats.failOpenCapped, 1);
+  assert.equal(stats.reconciliation.batches, 1);
+  assert.equal(stats.reconciliation.matched, 2);
+  assert.equal(readEvents({ dataDir, rule: 'daily_review_before_commit', action: 'deny' }).length, 2);
+});
+
+test('审查统计：静默探测不消耗首拦，重送不占上限，双出口同批只合并批次数', () => {
+  const env = createDailyReviewEnv();
+  const now = 1_766_000_000_000;
+  const { dataDir } = env;
+  const conversationId = 'c-review-probe';
+  const payload = { conversationId, workspacePaths: [env.workspaceRoot], lastUserInput: '提交' };
+  const commit = (ts, id = 'call-a') => dispatchHookEvent('PreToolUse', {
+    ...payload, toolCall: { id, name: 'run_command', args: { CommandLine: 'git commit -m check' } }
+  }, { ...env, now: ts });
+  try {
+    env.addConv(conversationId);
+    env.setQuota({ now });
+    env.writeTranscript(conversationId, [{ type: 'USER_INPUT', step_index: 1 }, makeEditEntry(2, '/demo-project/src/a.mjs', 70)]);
+    enableSilentMode({ dataDir, now });
+    assert.equal(commit(now).decision, 'allow');
+    assert.equal(readDailyReviewStats({ dataDir }).totalIntercepted, 0);
+    clearSilentMode({ dataDir });
+    // 初次累计被锁占用，仅审计有记录。宿主重送只补计一次，仍留一次真实兜底机会。
+    const lock = `${getDailyReviewStatsPath(dataDir)}.lock`;
+    mkdirSync(lock);
+    assert.equal(commit(now + 1).decision, 'deny');
+    rmSync(lock, { recursive: true });
+    assert.equal(commit(now + 2).decision, 'deny');
+    assert.equal(commit(now + 3).decision, 'deny');
+    assert.equal(dispatchHookEvent('Stop', { ...payload, terminationReason: 'NO_TOOL_CALL', fullyIdle: true, executionNum: 0 },
+      { ...env, now: now + 4 }).decision, 'continue');
+    assert.equal(commit(now + 5, 'call-b').decision, 'allow');
+    const stats = readDailyReviewStats({ dataDir, reconcileEvents: true });
+    assert.equal(stats.totalIntercepted, 2);
+    assert.equal(stats.failOpenCapped, 1);
+    assert.equal(stats.reconciliation.silent, 1);
+    assert.equal(stats.reconciliation.status, 'matched');
+    assert.equal(stats.reconciliation.batches, 1);
+    assert.equal(stats.reconciliation.matched, 2);
+    assert.equal(readEvents({ dataDir, rule: 'daily_review_before_commit', action: 'deny' }).length, 1);
+  } finally { env.cleanup(); }
 });
 
 test('日常双出口确定性守卫全链路：PreToolUse(git commit) 拦截 + Stop 兜底 + 2 次上限防锁死 + 全豁免边界与通道 C 覆写', () => {

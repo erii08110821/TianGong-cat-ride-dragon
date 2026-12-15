@@ -374,6 +374,17 @@ interface CapabilitiesSnapshot {
     weeklyHardPct: number;
   };
   dailyReviewStats?: {
+    startedAt?: number;
+    unavailable?: boolean;
+    reconciliation?: {
+      status: 'matched' | 'different' | 'missing' | 'unavailable' | 'busy';
+      startedAt: number; startMs: number; truncated: boolean; limit: number; versions: string[];
+      attempts: number; batches: number; matched: number; statsOnly: number; eventsOnly: number;
+      legacy: number; beforeStart: number; silent: number; unverified: number;
+      unsignedCommit: number; unsignedStop: number; missingAnchor: number; beforeTracking: number;
+      mismatched: number; duplicate: number; writeFailures: number;
+      groups: { main: number; child: number; relay: number; evolution: number; missing: number };
+    };
     interceptedCommit: number;
     interceptedStop: number;
     passedReviewed: number;
@@ -470,7 +481,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.25.5';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.26.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -4684,12 +4695,42 @@ function renderCapabilities(cap: CapabilitiesSnapshot, opts: { preserveDirty?: b
   if (drSummaryEl) {
     const minFiles = cap.guardSummary?.dailyReviewMinFiles ?? 3;
     const minLines = cap.guardSummary?.dailyReviewMinLines ?? 60;
-    if (!drStats || drStats.totalEvaluated === 0) {
-      drSummaryEl.textContent = `当前阈值 >= ${minFiles} 文件或 >= ${minLines} 行 · 暂无累计判定样本`;
+    const r = drStats?.reconciliation;
+    const start = drStats?.startedAt || r?.startedAt;
+    const text = [`阈值 >= ${minFiles} 文件或 >= ${minLines} 行`];
+    if (!drStats || drStats.unavailable) {
+      text.push('暂无可读累计，不能从滚动明细推算');
     } else {
-      const passRate = Math.round((drStats.totalPassed / drStats.totalEvaluated) * 100);
-      drSummaryEl.textContent = `阈值 >= ${minFiles} 文件 / ${minLines} 行 · 累计 ${drStats.totalEvaluated} 次判定（合规放行占比 ${passRate}%）`;
+      text.push(start ? `统计起点 ${new Date(start).toLocaleString('zh-CN', { hour12: false })}` : '统计起点未知');
+      if (drStats.totalEvaluated) {
+        const passRate = Math.round((drStats.totalPassed / drStats.totalEvaluated) * 100);
+        text.push(`累计 ${drStats.totalEvaluated} 次判定（合规放行占比 ${passRate}%），实际拦截 ${drStats.totalIntercepted} 次`);
+      } else text.push('暂无累计判定样本');
     }
+    if (!r) text.push('无同窗凭据，改动批次未知');
+    else if (r.status === 'busy') text.push('正在记账，暂不对比');
+    else {
+      if (r.attempts > r.missingAnchor) {
+        const from = r.startMs ? `${formatShortDateTime(r.startMs)} 起` : '保留窗内';
+        const versions = r.versions?.length ? `（${r.versions.map(v => `v${v}`).join('、')}）` : '';
+        text.push(`${from}${versions}有批次凭据的拦截 ${r.attempts - r.missingAnchor} 次，涉及 ${r.batches} 批改动`);
+      } else text.push('无同窗批次凭据');
+      if (r.status === 'matched') text.push(`同窗逐笔一致 ${r.matched} 次`);
+      else if (r.status !== 'unavailable' || r.eventsOnly) {
+        text.push(`同窗核实 ${r.matched} 次，仅累计 ${r.statsOnly}、仅明细 ${r.eventsOnly}、不符 ${r.mismatched}、重复 ${r.duplicate}`);
+      }
+      if (r.writeFailures) text.push(`审计写入未确认 ${r.writeFailures} 次`);
+      if (r.truncated) text.push(`明细最多 ${r.limit} 条，跨窗不比`);
+      if (r.legacy) text.push(`累计中 ${r.legacy} 次缺逐笔凭据`);
+      if (r.unverified) text.push(`缺证 ${r.unverified} 条`);
+      if (r.beforeStart) text.push(`起算前 ${r.beforeStart} 条不计`);
+      if (r.beforeTracking) text.push(`凭据起点前另有 ${r.beforeTracking} 条明细，无法对账`);
+      if (r.unsignedCommit || r.unsignedStop) text.push(`无批次标识的明细：提交 ${r.unsignedCommit}、收尾 ${r.unsignedStop}`);
+      if (r.silent) text.push(`静默探测 ${r.silent} 次不计`);
+      const g = r.groups;
+      if (r.matched && g) text.push(`核实批次：主会话 ${g.main}、子会话 ${g.child}、接力 ${g.relay}、提炼 ${g.evolution}、轨迹不足 ${g.missing}`);
+    }
+    drSummaryEl.textContent = text.join(' · ');
   }
   if (drGridEl) {
     drGridEl.textContent = '';
@@ -4710,7 +4751,7 @@ function renderCapabilities(cap: CapabilitiesSnapshot, opts: { preserveDirty?: b
       lbl.textContent = m.label;
       const val = document.createElement('span');
       val.className = `cap-metric-value${m.tone === 'ok' ? ' is-ok' : (m.tone === 'warn' ? ' is-warn' : '')}`;
-      val.textContent = formatExactInt(m.value);
+      val.textContent = !drStats || drStats.unavailable ? '—' : formatExactInt(m.value);
       tile.append(lbl, val);
       drGridEl.appendChild(tile);
     }

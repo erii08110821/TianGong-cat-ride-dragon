@@ -8,13 +8,23 @@
 import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { dispatchBatches, readGroups } from './helpers/memory-delivery-fixture.mjs';
+import { buildStepMetadataBlob, pbBytes } from './helpers/protobuf-fixture.mjs';
+import { DISPATCH_BRIEF_HEADER } from '../src/core/memory-delivery-format.mjs';
+import { prepareDeliveryRecovery } from '../src/core/delivery-recovery.mjs';
+import { computeSignalUid } from '../src/core/friction-log.mjs';
+import { getSwarmChildren } from '../src/core/antigravity-db.mjs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { applyInboxProposalDecision } from '../src/core/evolution-engine.mjs';
 import { GLOBAL_MEMORY_INDEX_KEY, MEMORY_REVIEW_DAYS } from '../src/core/evolution-contract.mjs';
 import {
+  dispatchCandidateKey,
   backfillDispatchBriefConversations,
   consumeMemoryFeedbackSignals,
   createInboxProposal,
@@ -23,6 +33,8 @@ import {
   listMemoryEvents,
   listProjectMemories,
   mergeTriggerUpdate,
+  openEvolutionDb,
+  recordMemoryEvents,
   readMemoryIndex,
   rebuildAllMemoryIndexes,
   upsertProjectMemory
@@ -47,12 +59,589 @@ function makeEnv(prefix = 'tg-ledger-') {
   return { base, dataDir, appDataDir, ws, wsHash: workspaceHash(ws) };
 }
 
-function writeTranscript(appDataDir, convId, entries) {
-  const filePath = join(appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+function writeTranscript(appDataDir, convId, entries, { full = false, mtime } = {}) {
+  const filePath = join(appDataDir, 'brain', convId, '.system_generated', 'logs', full ? 'transcript_full.jsonl' : 'transcript.jsonl');
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, entries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  if (mtime) utimesSync(filePath, new Date(mtime), new Date(mtime));
   return filePath;
 }
+
+// A1 的旧判独立冻结。原始步骤有微秒，AG 普通与完整转录仍各自截到秒。
+const epoch = Date.parse('2026-06-01T00:00:00Z');
+const iso = ms => new Date(ms).toISOString().replace('.000Z', 'Z');
+const session = n => `a1000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+
+function replayEnv() {
+  const env = makeEnv('tg-delivery-replay-');
+  const ctx = { dataDir: env.dataDir, appDataDir: env.appDataDir, workspaceByConversation: {},
+    now: epoch + 25 * 3600_000, windowMs: 26 * 3600_000, maxSessions: 100 };
+  const memories = new Map();
+  function memory(number, hash = env.wsHash) {
+    if (!memories.has(number)) {
+      const m = upsertProjectMemory({ scope: 'project_private', workspaceHash: hash, memoryType: 'lesson',
+        title: '回放条目' + number, guidance: '回放内容' + number, tier: 'T2' }, { dataDir: ctx.dataDir, now: epoch - 1 });
+      assert.ok(m.id > 0);
+      memories.set(number, m.id);
+    }
+    return memories.get(number);
+  }
+  const events = () => [...memories.values()].flatMap(id => listMemoryEvents(id, ctx))
+    .filter(e => e.channel === 'dispatch_brief' || e.channel === 'memory_get').sort((a, b) => a.id - b.id);
+  function collect() {
+    const result = collectFrictionSignalsOnce(ctx);
+    assert.equal(result.skipped, false);
+    assert.ok(result.deliveryBackfill);
+    return result.deliveryBackfill;
+  }
+  function repeat(previous) {
+    assert.deepEqual(collect(), { memoryGet: 0, dispatchBrief: 0 });
+    assert.deepEqual(events(), previous, '重复采集不得改变原件、归属或回执');
+  }
+  return { ...env, ctx, memory, events, collect, repeat };
+}
+
+function seedOpening(f, b, child) {
+  const base = epoch + b.second * 1000;
+  const start = base + (b.startMs ?? b.transcriptSec * 1000);
+  const ids = (b.openingIds ?? b.ids).map(id => f.memory(id));
+  const task = `核对任务 #${f.memory(b.ids[0])}\n\n${DISPATCH_BRIEF_HEADER}\n` +
+    ids.map(id => `- #${id} [lesson] 回放条目`).join('\n');
+  for (const full of [false, true]) {
+    const truncated = b.truncated || (!full && !b.plainVisible);
+    const text = b.bodyOnly ? `正文引用 #${ids[0]}` : task;
+    const rows = [b.sender ? `sender=${b.sender}` : '系统消息', truncated ? '截断' : text + '\n</SYSTEM_MESSAGE>']
+      .map((content, step_index) => ({ type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', step_index,
+        created_at: b.explicitMs ? new Date(start).toISOString() : iso(start), content }));
+    if (truncated) rows[1].truncated_fields = ['content'];
+    if (b.bodyOnly) rows.push({ ...rows[1], step_index: 2, content: task + '\n</SYSTEM_MESSAGE>' });
+    writeTranscript(f.appDataDir, child, rows, { full, mtime: f.ctx.now });
+  }
+  if (!b.raw) return;
+  const dir = join(f.appDataDir, 'conversations');
+  mkdirSync(dir, { recursive: true });
+  const db = new DatabaseSync(join(dir, child + '.db'));
+  try {
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB)');
+    const insert = db.prepare('INSERT INTO steps VALUES (?,101,3,?,?)');
+    const copy = b.rawConflict ? task.replace(/- #\d+ /, '- #99999 ') : task;
+    const payload = pbBytes(114, Buffer.concat([
+      pbBytes(1, task), pbBytes(2, pbBytes(10, pbBytes(1, task))), pbBytes(4, pbBytes(4, copy))
+    ]));
+    insert.run(0, buildStepMetadataBlob({ createdMs: base + b.firstUs / 1000, completedMs: base + 2000 }), null);
+    insert.run(1, buildStepMetadataBlob(base + b.openingUs / 1000), payload);
+  } finally { db.close(); }
+}
+
+function seedDispatch(f, batches) {
+  const db = new DatabaseSync(join(f.appDataDir, 'conversation_summaries.db'));
+  const signals = [];
+  try {
+    db.exec(`CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT,
+      agent_name TEXT, last_modified_time TEXT, workspace_uris TEXT, project_id TEXT)`);
+    const insert = db.prepare('INSERT OR IGNORE INTO conversation_summaries VALUES (?,?,?,?,?,?)');
+    for (const b of batches) {
+      const base = epoch + b.second * 1000, ts = base + b.dispatchMs;
+      const parent = session(10000 + b.parent), name = 'worker-' + b.name;
+      const ids = b.ids.map(id => f.memory(id));
+      const hash = b.hasWorkspace ? f.wsHash : '', uri = hash ? pathToFileURL(f.ws).href : '';
+      const project = hash ? 'project' : 'outside-of-project';
+      insert.run(parent, '', '', iso(f.ctx.now), uri, project);
+      for (const child of b.children) {
+        insert.run(child, parent, name, iso(ts + 5000), b.cross ? pathToFileURL(f.base).href : uri, project);
+        seedOpening(f, b, child);
+      }
+      signals.push({ uid: 'dispatch-' + b.batch, ts, conversationId: '', workspaceHash: hash,
+        signalType: 'memory_delivery', target: 'dispatch_brief', fingerprint: 'batch-' + b.batch,
+        payload: { channel: 'dispatch_brief', ids, isSubsession: true, parentConversationId: parent, workerName: name } });
+    }
+  } finally { db.close(); }
+  for (const b of batches) {
+    const workers = getSwarmChildren(session(10000 + b.parent), f.ctx).allWorkers.filter(w => w.agentName === 'worker-' + b.name);
+    const children = batches.filter(x => x.parent === b.parent && x.name === b.name).flatMap(x => x.children);
+    assert.deepEqual(workers.map(w => w.conversationId).sort(), children.sort(), `派工 ${b.batch} 候选`);
+  }
+  assert.equal(insertFrictionSignals(signals, f.ctx).inserted, signals.length);
+  const result = consumeMemoryFeedbackSignals(f.ctx);
+  assert.equal(result.processedDeliveries, batches.length);
+  assert.equal(result.deliveryEvents, batches.reduce((sum, b) => sum + b.ids.length, 0));
+  assert.ok(f.events().every(e => e.eventType === 'delivered' && !e.conversationId));
+}
+
+function checkBatch(f, rows, b, owner) {
+  const label = `派工 ${b.batch}：${b.reason}`;
+  const batch = rows.filter(e => e.ts === epoch + b.second * 1000 + b.dispatchMs && e.parentConversationId === session(10000 + b.parent));
+  assert.deepEqual(batch.map(e => e.memoryId), b.ids.map(id => f.memory(id)), label);
+  for (const e of batch) {
+    assert.equal(e.conversationId, owner, label);
+    assert.equal(e.detail.workerName, 'worker-' + b.name, label);
+    const pending = (b.waiting ?? (b.expected === '待判' ? b.children : [])).map(dispatchCandidateKey).sort();
+    assert.deepEqual(e.detail.pendingWorkers || [], pending, label);
+    if (pending.length) assert.ok(e.detail.dispatchPending, label);
+    const start = b.raw ? b.firstUs / 1000 : b.startMs ?? b.transcriptSec * 1000;
+    assert.equal(e.detail.workerStartedMs ?? null, owner ? epoch + b.second * 1000 + start : null, label);
+    if (owner) {
+      assert.equal(e.detail.workerStartPrecision, b.raw || b.explicitMs || start % 1000 ? 'exact' : 'second');
+      assert.equal(e.detail.workerStartSource, b.raw ? 'steps.created' : 'transcript');
+    }
+  }
+}
+
+test('A2 派工差异：31 批逐条核验，恢复 141 条漏认，不改变 63 条正确归属', () => {
+  const f = replayEnv();
+  const batches = dispatchBatches.map(b => ({ ...b, raw: true, children: [session(b.batch)] }));
+  seedDispatch(f, batches);
+  assert.equal(f.collect().dispatchBrief, 204);
+  const rows = f.events();
+  assert.equal(rows.length, 204);
+  const gaps = [], disproved = [];
+  for (const b of batches) {
+    assert.ok(b.firstUs > b.dispatchMs * 1000 && b.openingUs >= b.firstUs, b.reason);
+    assert.equal(Math.floor(b.firstUs / 1e6), b.transcriptSec);
+    assert.equal(b.expected, '唯一确认');
+    checkBatch(f, rows, b, b.children[0]);
+    if (!b.oldAssigned && b.expected === '唯一确认') gaps.push(b.batch);
+    for (const id of b.missed) if (b.ids.includes(id)) disproved.push([b.batch, id]);
+  }
+  assert.equal(batches.filter(b => gaps.includes(b.batch)).reduce((n, b) => n + b.ids.length, 0), 141);
+  assert.deepEqual(gaps, [1,2,5,7,8,9,10,11,15,16,17,19,20,21,22,23,24,25,26,27,30,31]);
+  assert.deepEqual(disproved, [[5,5], [5,5], [11,11], [25,1]]);
+  f.repeat(rows);
+});
+
+test('A2 派工对照：同秒多解须待判，旧版在整秒边界随候选顺序认领', () => {
+  const f = replayEnv(), template = dispatchBatches.find(b => b.batch === 5);
+  const cases = [
+    { reason: '只将转录首时替换为原始创建毫秒', startMs: Math.floor(template.firstUs / 1000), old: '甲', expected: '甲' },
+    { reason: '同秒双候选无法排除任何一个', pair: true, old: '', expected: '待判' },
+    { reason: '整秒边界双候选不应选甲', pair: true, dispatchMs: 0, old: '甲', expected: '待判' },
+    { reason: '逆序不应改选乙', pair: true, dispatchMs: 0, reverse: true, old: '乙', expected: '待判' },
+    { reason: '相邻前一秒不与本批重叠', startMs: -1000, old: '', expected: '' },
+    { reason: '精确首时早 1 毫秒也不能按截秒放宽', startMs: template.dispatchMs - 1, old: '', expected: '' }
+  ].map((sample, i) => {
+    const a = session(i * 2 + 1), b = session(i * 2 + 2);
+    return { ...template, ...sample, batch: i + 1, parent: i + 1, second: 10 + i * 10,
+      children: sample.pair ? (sample.reverse ? [b, a] : [a, b]) : [a] };
+  });
+  seedDispatch(f, cases);
+  assert.equal(f.collect().dispatchBrief, 7);
+  const rows = f.events();
+  assert.equal(rows.length, 42);
+  for (const sample of cases) checkBatch(f, rows, sample, sample.expected === '甲' ? sample.children[0] : '');
+  assert.deepEqual(cases.filter(c => c.old !== c.expected).map(c => c.batch), [2, 3, 4]);
+  f.repeat(rows);
+});
+
+test('A2 派工取证：精度、作用域、父链、重复编号、错位正文和残缺证据', () => {
+  const f = replayEnv(), template = dispatchBatches[4];
+  const cases = [
+    { reason: '只有截秒转录，但完整段和候选唯一', expected: '确认' },
+    { reason: '显式 .000 不放宽', explicitMs: true, expected: '' },
+    { reason: '原始时间早 1 毫秒', raw: true, firstUs: 327000, expected: '' },
+    { reason: '原始三份编号不一致', raw: true, rawConflict: true },
+    { reason: '两份转录都截断', truncated: true },
+    { reason: '编号只在正文和后续消息出现', bodyOnly: true },
+    { reason: '只看到首条编号', openingIds: [1] },
+    { reason: '编号重复', openingIds: [1, 1] },
+    { reason: '编号相同但子工作区不同', cross: true, expected: '' },
+    { reason: '发送者与摘要父链冲突', sender: session(9999) },
+    { reason: '转录截断但原始三份完整', truncated: true, raw: true, expected: '确认' },
+    { reason: '同一集合顺序不同', openingIds: [...template.ids].reverse(), expected: '确认' }
+  ].map((c, i) => ({ ...template, expected: '待判', ...c, parent: i + 1, batch: i + 1, children: [session(i + 1)] }));
+  seedDispatch(f, cases);
+  assert.equal(f.collect().dispatchBrief, 21);
+  const rows = f.events();
+  for (const c of cases) checkBatch(f, rows, c, c.expected === '确认' ? c.children[0] : '');
+  f.repeat(rows);
+  const late = { ...cases[4], truncated: false, expected: '确认' };
+  seedOpening(f, late, late.children[0]);
+  assert.equal(f.collect().dispatchBrief, 7);
+  checkBatch(f, f.events(), late, late.children[0]);
+  f.repeat(f.events());
+});
+
+test('A2 同秒同名跨批：同一成员不占两批，编号不同可分辨，同毫秒重复派工不合并认领', () => {
+  const f = replayEnv(), b = dispatchBatches[4];
+  const batches = [
+    { parent: 1, dispatchMs: 100, ids: [1], children: [session(1)] },
+    { parent: 1, dispatchMs: 200, ids: [1], children: [] },
+    { parent: 2, dispatchMs: 100, ids: [1], children: [session(2)] },
+    { parent: 2, dispatchMs: 200, ids: [2], children: [session(3)] },
+    { parent: 3, dispatchMs: 100, ids: [1], children: [session(4)] },
+    { parent: 3, dispatchMs: 100, ids: [1], children: [] }
+  ].map((c, i) => ({ ...b, ...c, batch: i + 1 }));
+  seedDispatch(f, batches);
+  assert.equal(f.collect().dispatchBrief, 2);
+  const rows = f.events();
+  for (const row of rows) {
+    if (row.parentConversationId === session(10002)) {
+      assert.equal(row.conversationId, row.memoryId === f.memory(1) ? session(2) : session(3));
+    } else {
+      assert.equal(row.conversationId, '');
+      assert.deepEqual(row.detail.pendingWorkers, [dispatchCandidateKey(session(row.parentConversationId === session(10001) ? 1 : 4))]);
+    }
+  }
+  f.repeat(rows);
+});
+
+test('A2 待判候选暂时消失不等于被排除，精确证据补齐后只认领一次', () => {
+  const f = replayEnv(), [a, b] = [session(1), session(2)];
+  const batch = { ...dispatchBatches[4], children: [a, b], expected: '待判' };
+  seedDispatch(f, [batch]);
+  assert.equal(f.collect().dispatchBrief, 0);
+  const rows = f.events();
+  checkBatch(f, rows, batch, '');
+  const db = new DatabaseSync(join(f.appDataDir, 'conversation_summaries.db'));
+  try {
+    db.prepare("UPDATE conversation_summaries SET agent_name='' WHERE conversation_id=?").run(a);
+    assert.equal(f.collect().dispatchBrief, 0);
+    checkBatch(f, f.events(), batch, '');
+    db.prepare('UPDATE conversation_summaries SET agent_name=? WHERE conversation_id=?').run('worker-' + batch.name, a);
+  } finally { db.close(); }
+  seedOpening(f, { ...batch, startMs: batch.dispatchMs - 1 }, a);
+  assert.equal(f.collect().dispatchBrief, batch.ids.length);
+  checkBatch(f, f.events(), { ...batch, expected: '确认' }, b);
+  f.repeat(f.events());
+});
+
+test('A2 迟到条目无实送证明，不继承已核实的同批归属，也不撤销原件', () => {
+  const f = replayEnv(), child = session(1);
+  const b = { ...dispatchBatches[4], ids: [1], children: [child], raw: true };
+  seedDispatch(f, [b]);
+  assert.equal(f.collect().dispatchBrief, 1);
+  const [original] = f.events();
+  assert.equal(insertFrictionSignals([{
+    uid: 'late-entry', ts: original.ts, conversationId: '', workspaceHash: f.wsHash,
+    signalType: 'memory_delivery', target: 'dispatch_brief', fingerprint: 'late',
+    payload: { channel: 'dispatch_brief', ids: [f.memory(2)], isSubsession: true,
+      parentConversationId: original.parentConversationId, workerName: original.detail.workerName }
+  }], f.ctx).inserted, 1);
+  assert.equal(consumeMemoryFeedbackSignals(f.ctx).deliveryEvents, 1);
+  assert.equal(f.collect().dispatchBrief, 0);
+  const [first, late] = f.events();
+  assert.deepEqual(first, original);
+  assert.equal(late.conversationId, '');
+  assert.deepEqual(late.detail.pendingWorkers, [dispatchCandidateKey(child)]);
+  f.repeat(f.events());
+});
+
+test('A2 派工写回中断整批回滚，无新增转录时可重试且只记一次', () => {
+  const f = replayEnv(), child = session(1);
+  const b = { ...dispatchBatches[4], raw: true, children: [child] };
+  seedDispatch(f, [b]);
+  const before = f.events();
+  const db = openEvolutionDb(f.ctx);
+  try {
+    db.exec(`CREATE TRIGGER interrupt_dispatch BEFORE UPDATE OF conversation_id ON memory_events
+      WHEN OLD.id = ${before[1].id} BEGIN SELECT RAISE(ABORT, '隔离测试中断'); END`);
+    assert.equal(f.collect().dispatchBrief, 0);
+    assert.deepEqual(f.events(), before);
+    db.exec('DROP TRIGGER interrupt_dispatch');
+  } finally { db.close(); }
+  assert.equal(f.collect().dispatchBrief, b.ids.length);
+  checkBatch(f, f.events(), b, child);
+  f.repeat(f.events());
+});
+
+function readEntries(ids, requestMs, receiptMs, content, fields = {}) {
+  return [
+    { type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(requestMs),
+      tool_calls: [{ name: 'mcp_tiangong_tiangong_memory_get', args: { ids } }] },
+    { type: 'GENERIC', status: 'DONE', created_at: iso(receiptMs), content, ...fields }
+  ];
+}
+
+const receiptBody = ids => ids.map(id => `#${id} [lesson] 回放条目\n回放内容`).join('\n\n');
+
+function deliver(f, ids, now) {
+  const result = getMemories({ ids }, { dataDir: f.dataDir, now });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.items.map(item => item.id), ids);
+}
+
+// 原始调用编号仅在两条步骤的 Protobuf 内，转录只提供槽位、参数和整秒时钟。
+function seedReadSteps(f, groups, options = {}) {
+  const logs = new Map();
+  const dir = join(f.appDataDir, 'conversations');
+  mkdirSync(dir, { recursive: true });
+  const batches = groups.map(g => {
+    const cid = session(g.conversation), base = epoch + g.second * 1000;
+    const root = join(f.base, 'repo-' + g.scope);
+    mkdirSync(root, { recursive: true });
+    const hash = workspaceHash(root);
+    f.ctx.workspaceByConversation[cid] = hash;
+    const ids = g.ids.map(id => f.memory(id, hash));
+    const requestMs = base + Math.floor(g.request / 1000) * 1000;
+    const headerMs = base + Math.floor(g.completed / 1000) * 1000;
+    const headerTime = ms => iso(ms).replace('Z', '+00:00');
+    const header = `Created At: ${headerTime(base)}
+Completed At: ${headerTime(headerMs)}
+`;
+    const entries = logs.get(cid) || [], idx = entries.length;
+    const [request, receipt] = readEntries(ids, requestMs, base, header + receiptBody(ids));
+    const calls = Array.from({ length: g.callCount }, (_, slot) => slot === g.slot ? request.tool_calls[0] : { name: 'other', args: {} });
+    const rawCall = (slot, bad = false) => Buffer.concat([
+      pbBytes(1, `private-call-${g.group}-${bad ? 'wrong' : slot}`), pbBytes(2, calls[slot].name),
+      pbBytes(3, JSON.stringify(calls[slot].args))
+    ]);
+    entries.push({ ...request, tool_calls: calls, step_index: idx });
+    const db = new DatabaseSync(join(dir, cid + '.db'));
+    try {
+      db.exec('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB)');
+      const insert = db.prepare('INSERT INTO steps VALUES (?,?,?,?,?)');
+      insert.run(idx, 15, 3, buildStepMetadataBlob(base + g.request),
+        pbBytes(20, Buffer.concat(calls.map((_, slot) => pbBytes(7, rawCall(slot))))));
+      const order = calls.map((_, slot) => slot);
+      if (options.reverse) order.reverse();
+      for (const slot of order) {
+        const reading = slot === g.slot, step_index = entries.length;
+        const body = reading ? receiptBody(ids) : '其他工具完成';
+        entries.push({ ...receipt, step_index, source: 'MODEL', content: header + body,
+          ...(reading && g.truncated ? { truncated_fields: ['content'] } : {}) });
+        const metadata = Buffer.concat([buildStepMetadataBlob({ createdMs: base + g.toolStart,
+          finishedMs: base + g.finished, completedMs: options.noEnd ? null : base + g.completed }),
+          pbBytes(4, rawCall(slot, options.mismatch && reading))]);
+        const text = body + (reading && g.truncated ? '（完整）' : '') + (options.conflict ? '冲突' : '');
+        insert.run(step_index, 132, options.failed ? 4 : 3, metadata, pbBytes(140, pbBytes(2, pbBytes(1, text))));
+      }
+    } finally { db.close(); }
+    logs.set(cid, entries);
+    deliver(f, ids, base + g.mcp);
+    return { ...g, base, requestMs, cid, ids, hash };
+  });
+  for (const [cid, entries] of logs) {
+    const full = entries.map(({ truncated_fields, ...entry }) => truncated_fields ? { ...entry, content: entry.content + '（完整）' } : entry);
+    writeTranscript(f.appDataDir, cid, entries, { mtime: f.ctx.now });
+    writeTranscript(f.appDataDir, cid, full, { mtime: f.ctx.now, full: true });
+  }
+  if (options.legacy) {
+    // v0.25.5 的 MCP 账本尚无读取批号，不能借助新字段完成冻结验收。
+    const db = openEvolutionDb(f.ctx);
+    try { db.exec("UPDATE memory_events SET detail_json='{}' WHERE channel='memory_get' AND event_type='delivered'"); }
+    finally { db.close(); }
+  }
+  return batches;
+}
+
+test('A4 升级前旧回执：备份后中断可恢复，无新增转录也能按原始调用认领，旧审计保留', () => {
+  const f = replayEnv();
+  const groups = seedReadSteps(f, readGroups, { legacy: true });
+  const originals = f.events();
+  const records = groups.flatMap(g => {
+    const receiptUid = computeSignalUid({ ts: g.requestMs, conversationId: g.cid,
+      signalType: 'memory_get_call', target: [g.base, g.slot, ...g.ids].join(',') });
+    return g.ids.map(id => ({ memoryId: id, eventType: 'related', conversationId: g.cid,
+      ts: g.base, channel: 'memory_get', workspaceHash: g.hash, detail: {
+        source: 'memory_get_receipt', requestedMs: g.requestMs, receiptMs: g.base, receiptUid,
+        confirmed: false, candidates: [] } }));
+  });
+  assert.equal(recordMemoryEvents(records, f.ctx).inserted, 17);
+  const page = prepareDeliveryRecovery(f.ctx);
+  assert.equal(page.ok, true, page.reason);
+  assert.equal(page.calls.length, 17);
+  const before = f.events();
+  const db = openEvolutionDb(f.ctx);
+  try {
+    db.exec(`CREATE TRIGGER interrupt_read BEFORE UPDATE OF conversation_id ON memory_events
+      WHEN OLD.id=${originals[1].id} BEGIN SELECT RAISE(ABORT, '中断读取回填'); END`);
+    const interrupted = collectFrictionSignalsOnce(f.ctx);
+    assert.equal(interrupted.reason, 'receipt_retry');
+    assert.deepEqual(f.events(), before);
+    db.exec('DROP TRIGGER interrupt_read');
+  } finally { db.close(); }
+  assert.equal(prepareDeliveryRecovery(f.ctx).raw, page.raw);
+  assert.equal(f.collect().memoryGet, 17);
+  const after = f.events();
+  assert.deepEqual(after.map(r => r.id), before.map(r => r.id));
+  assert.equal(after.filter(r => r.detail.recoveredRead && r.conversationId).length, 17);
+  assert.equal(after.filter(r => r.detail.source === 'receipt_history' && r.detail.recoveredDelivery).length, 17);
+  assert.equal(prepareDeliveryRecovery(f.ctx).done, true);
+  f.repeat(after);
+});
+
+test('A4 历史有实返但原件多解，重读不能丢掉历史标志或新增守住', () => {
+  const f = replayEnv(), [g] = seedReadSteps(f, [readGroups[0]], { legacy: true });
+  deliver(f, g.ids, g.base + g.mcp - 1);
+  const receiptUid = computeSignalUid({ ts: g.requestMs, conversationId: g.cid,
+    signalType: 'memory_get_call', target: [g.base, g.slot, ...g.ids].join(',') });
+  assert.equal(recordMemoryEvents([{ memoryId: g.ids[0], eventType: 'related', conversationId: g.cid,
+    ts: g.base, channel: 'memory_get', workspaceHash: g.hash, detail: {
+      source: 'memory_get_receipt', requestedMs: g.requestMs, receiptMs: g.base, receiptUid,
+      confirmed: false, candidates: [] } }], f.ctx).inserted, 1);
+  assert.equal(f.collect().memoryGet, 0);
+  const after = f.events();
+  assert.equal(after.at(-1).detail.recoveredRead, true);
+  assert.equal(after.at(-1).detail.confirmed, true);
+  rmSync(join(f.dataDir, 'friction-collector-state.json'));
+  f.repeat(after);
+});
+
+test('A3 全文差异：11 组 17 条由未确认到唯一认领，原始时钟和编号逐条相符', () => {
+  const f = replayEnv(), groups = seedReadSteps(f, readGroups, { legacy: true });
+  const originals = f.events();
+  assert.equal(originals.length, 17);
+  assert.equal(f.collect().memoryGet, 17);
+  const rows = f.events();
+  assert.deepEqual(rows.map(e => e.id), originals.map(e => e.id));
+  assert.equal(new Set(rows.map(r => r.detail.receiptUid)).size, 11);
+  for (const g of groups) {
+    const label = `读取 ${g.group}：${g.reason}`;
+    assert.ok(g.request <= g.toolStart && g.toolStart <= g.finished && g.finished < g.mcp && g.mcp <= g.completed, label);
+    const candidates = originals.filter(e => e.workspaceHash === g.hash && !e.conversationId &&
+      e.ts >= g.base + g.toolStart && e.ts <= g.base + g.completed && g.ids.includes(e.memoryId));
+    assert.deepEqual(candidates.map(e => [e.memoryId, e.ts]), g.ids.map(id => [id, g.base + g.mcp]), label);
+    const proofs = rows.filter(e => e.ts === g.base + g.mcp && e.conversationId === g.cid);
+    assert.deepEqual(proofs.map(e => e.memoryId), g.ids, label);
+    assert.equal(new Set(proofs.map(e => e.detail.receiptUid)).size, 1, label);
+    for (const e of proofs) {
+      assert.equal(e.workspaceHash, g.hash, label);
+      assert.equal(e.detail.requestedMs, g.base + g.request, label);
+      assert.equal(e.detail.toolStartedMs, g.base + g.toolStart, label);
+      assert.equal(e.detail.receiptMs, g.base + g.completed, label);
+      assert.equal(e.detail.receiptSource, 'steps.completed', label);
+      assert.equal(g.oldConfirmed, false);
+      assert.equal(g.expected, '唯一确认', label);
+      assert.doesNotMatch(JSON.stringify(e), /private-call-|回放内容/);
+    }
+  }
+  f.repeat(rows);
+});
+
+test('A3 原始读取：乱序按调用号配对，不使用错误编号、错误结果或字段 7 代替完成时刻', () => {
+  for (const opts of [{ reverse: true }, { mismatch: true }, { failed: true }, { noEnd: true }, { conflict: true }]) {
+    const f = replayEnv();
+    const [batch] = seedReadSteps(f, [readGroups[6]], opts);
+    assert.equal(f.collect().memoryGet, opts.reverse ? 2 : 0, JSON.stringify(opts));
+    const rows = f.events();
+    assert.ok(rows.every(e => e.conversationId === (opts.reverse ? batch.cid : '') && e.eventType === 'delivered'));
+    f.repeat(rows);
+  }
+});
+
+test('A3 只认工具执行期内整组实送，不放宽一毫秒；无请求和回执的两条原件仍无主', () => {
+  const f = replayEnv(), template = readGroups[1];
+  const [g] = seedReadSteps(f, [template]);
+  deliver(f, g.ids, g.base + g.toolStart - 1);
+  deliver(f, g.ids, g.base + g.completed + 1);
+  const other = [f.memory(81), f.memory(82)];
+  deliver(f, other, g.base + g.mcp);
+  assert.equal(f.collect().memoryGet, 2);
+  const rows = f.events();
+  assert.equal(rows.length, 8);
+  for (const e of rows) assert.equal(e.conversationId, e.ts === g.base + g.mcp && g.ids.includes(e.memoryId) ? g.cid : '');
+  f.repeat(rows);
+});
+
+test('A3 同毫秒不同调用不拼批，也不从一次完整返回拆出子集', () => {
+  for (const split of [true, false]) {
+    const f = replayEnv(), ids = [f.memory(1), f.memory(2)], cid = session(1);
+    f.ctx.workspaceByConversation[cid] = f.wsHash;
+    if (split) for (const id of ids) deliver(f, [id], epoch + 1000);
+    else deliver(f, ids, epoch + 1000);
+    const returned = split ? ids : ids.slice(0, 1);
+    writeTranscript(f.appDataDir, cid, readEntries(returned, epoch, epoch + 2000, receiptBody(returned)), { mtime: f.ctx.now });
+    assert.equal(f.collect().memoryGet, 0);
+    const rows = f.events();
+    assert.ok(rows.every(e => e.eventType === 'related' ? !e.detail.confirmed : !e.conversationId));
+    f.repeat(rows);
+  }
+});
+
+test('A3 无原始步骤时验证完成头、执行区间、完整转录和实返编号', () => {
+  const f = replayEnv(), id = f.memory(1), cid = session(1);
+  f.ctx.workspaceByConversation[cid] = f.wsHash;
+  const stamp = ms => new Date(epoch + ms).toISOString().replace('Z', '+00:00');
+  const header = `Created At: ${stamp(500)}\nCompleted At: ${stamp(1250)}\n`;
+  const entries = readEntries([id], epoch, epoch + 500, header + receiptBody([id]));
+  entries.forEach((entry, i) => { entry.step_index = i; });
+  writeTranscript(f.appDataDir, cid, [entries[0], { ...entries[1], content: header, truncated_fields: ['content'] }], { mtime: f.ctx.now });
+  writeTranscript(f.appDataDir, cid, entries, { full: true, mtime: f.ctx.now });
+  for (const ms of [499, 1250, 1251]) deliver(f, [id], epoch + ms);
+  assert.equal(f.collect().memoryGet, 1);
+  const rows = f.events();
+  assert.deepEqual(rows.map(e => e.conversationId), ['', cid, '']);
+  assert.equal(rows[1].detail.receiptMs, epoch + 1250);
+  assert.equal(rows[1].detail.receiptSource, 'transcript.completed');
+  f.repeat(rows);
+});
+
+test('A3 读取反例：跨区无候选，取消与错误优先于正文编号', () => {
+  const f = replayEnv();
+  const samples = [
+    { scope: workspaceHash(f.base), fields: {}, old: '待判', expected: '待判', reason: '跨工作区不能认领' },
+    { fields: { status: 'CANCELLED', is_error: true }, old: '拒绝', expected: '拒绝', reason: '取消回执带显式错误' },
+    { fields: { status: 'CANCELLED' }, old: '已关联', expected: '拒绝', reason: '取消状态优先于正文编号，旧版只检查错误字段' }
+  ];
+  for (const [i, sample] of samples.entries()) {
+    const cid = session(i + 1), id = f.memory(i + 1);
+    f.ctx.workspaceByConversation[cid] = sample.scope || f.wsHash;
+    deliver(f, [id], epoch + 1000);
+    writeTranscript(f.appDataDir, cid, readEntries([id], epoch, epoch + 2000, receiptBody([id]), sample.fields), { mtime: f.ctx.now });
+  }
+  const result = collectFrictionSignalsOnce(f.ctx);
+  assert.equal(result.scannedSessions, samples.length);
+  assert.equal(result.deliveryBackfill.memoryGet, 0);
+  const rows = f.events();
+  const differences = [];
+  for (const [i, sample] of samples.entries()) {
+    const [original, proof, extra] = rows.filter(r => r.memoryId === f.memory(i + 1));
+    assert.equal(original.eventType, 'delivered', sample.reason);
+    assert.equal(original.conversationId, sample.expected === '已关联' ? session(i + 1) : '', sample.reason);
+    assert.equal(extra, undefined);
+    if (sample.expected === '待判') {
+      assert.deepEqual([proof.eventType, proof.conversationId, proof.detail.confirmed, proof.detail.candidates],
+        ['related', session(i + 1), false, []], sample.reason);
+    } else assert.equal(proof, undefined, sample.reason);
+    if (sample.old !== sample.expected) differences.push(i + 1);
+  }
+  assert.deepEqual(differences, [3]);
+  f.repeat(rows);
+});
+
+test('A3 撤回：成功被取消替代，保留实送原件并标记冲突，不作新成功', () => {
+  const f = replayEnv(), id = f.memory(1), cid = session(1);
+  f.ctx.workspaceByConversation[cid] = f.wsHash;
+  const entries = readEntries([id], epoch, epoch + 2000, receiptBody([id]));
+  writeTranscript(f.appDataDir, cid, entries, { mtime: f.ctx.now - 5000 });
+  deliver(f, [id], epoch + 1000);
+  assert.equal(f.collect().memoryGet, 1);
+  const previous = f.events();
+  assert.deepEqual(previous.map(e => e.conversationId), [cid]);
+  // 构造矛盾证据，独立预期是保留实送原件并复核，不把取消当作再次成功。
+  writeTranscript(f.appDataDir, cid, [entries[0], { ...entries[1], status: 'CANCELLED', is_error: true, content: '取消' }], { mtime: f.ctx.now });
+  const result = collectFrictionSignalsOnce(f.ctx);
+  assert.equal(result.scannedSessions, 1);
+  assert.equal(result.deliveryBackfill.memoryGet, 0);
+  const [original] = previous;
+  assert.deepEqual(f.events(), [{ ...original, detail: { ...original.detail, receiptConflict: 'cancelled' } }]);
+  f.repeat(f.events());
+});
+
+test('A1 重启：无新转录，仅凭持久化的待判回执认领迟到送达一次', () => {
+  const f = replayEnv(), id = f.memory(1), cid = session(1);
+  f.ctx.workspaceByConversation[cid] = f.wsHash;
+  const rows = readEntries([id], epoch, epoch + 2000, receiptBody([id]));
+  const path = writeTranscript(f.appDataDir, cid, rows, { mtime: f.ctx.now });
+  assert.equal(f.collect().memoryGet, 0);
+  const [held] = f.events();
+  assert.equal(held.eventType, 'related');
+  assert.equal(held.detail.confirmed, false);
+  // 移走唯一的临时转录，确保新进程不能靠从头扫描重新生成回执。
+  rmSync(path);
+  deliver(f, [id], epoch + 1000);
+  const moduleUrl = new URL('../src/core/friction-collector.mjs', import.meta.url);
+  const child = spawnSync(process.execPath, ['--import', new URL('./helpers/isolate-tiangong-home.mjs', import.meta.url).href,
+    '--input-type=module', '-e', `const { collectFrictionSignalsOnce } = await import(process.argv[1]);
+      const result = collectFrictionSignalsOnce(JSON.parse(process.argv[2]));
+      process.stdout.write(JSON.stringify(result.deliveryBackfill));`, moduleUrl.href, JSON.stringify(f.ctx)], {
+    encoding: 'utf8', timeout: 15000, env: { ...process.env, PLUGIN_DATA: f.dataDir, HOME: f.base, USERPROFILE: f.base }
+  });
+  assert.equal(child.status, 0, child.error?.message || child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { memoryGet: 1, dispatchBrief: 0 });
+  const after = f.events();
+  assert.deepEqual(after.map(e => [e.eventType, e.conversationId, e.detail.receiptUid]), [['delivered', cid, held.detail.receiptUid]]);
+  f.repeat(after);
+});
 
 test.after(() => {
   for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });

@@ -17,6 +17,18 @@ function parseObject(value) {
   try { return JSON.parse(value) || {}; } catch { return {}; }
 }
 
+function memoryTopics(e) {
+  e ||= {};
+  const topics = new Set([e.topicKey, e.clusterKey, e.cluster, e.clusters, e.topicKeys].flat()
+    .filter(v => typeof v === 'string' && v));
+  for (const rule of [e.rule, e.rules].flat()) {
+    if (typeof rule === 'string' && rule) topics.add('gate_intercept:' + rule);
+  }
+  if (e.source === 'correction_fallback' && e.category) topics.add('user_feedback:' + e.category);
+  if (e.source === 'degrade_event' && e.category) topics.add('degrade_event:' + e.category);
+  return topics;
+}
+
 // 仅读取本项目有效记忆与可跨项目使用的记忆。技术栈以已发布到本项目的索引为准。
 // 快照沿用送达层的凭据检查，停用的外部记忆连标题也不展示。
 export function readScanMemories(db, { dataDir, wsHash, nowMs, snapshots }) {
@@ -51,13 +63,7 @@ export function readScanMemories(db, { dataDir, wsHash, nowMs, snapshots }) {
     const decision = proposalId ? approved.get(proposalId) : null;
     const adoptedMs = Math.max(m.createdMs, Number(decision?.decided_ms) || 0);
     if (adoptedMs > nowMs) continue;
-    const topics = new Set([e.topicKey, e.clusterKey, e.cluster, e.clusters, e.topicKeys].flat()
-      .filter(v => typeof v === 'string' && v));
-    for (const rule of [e.rule, e.rules].flat()) {
-      if (typeof rule === 'string' && rule) topics.add('gate_intercept:' + rule);
-    }
-    if (e.source === 'correction_fallback' && e.category) topics.add('user_feedback:' + e.category);
-    if (e.source === 'degrade_event' && e.category) topics.add('degrade_event:' + e.category);
+    const topics = memoryTopics(m.sourceEvidence);
     memories.set(m.id, {
       memoryId: m.id, title: redactCredentialText(m.title), scope: m.scope, adoptedMs, topics,
       memoryType: m.memoryType, category: m.category, topicTimes: new Map(),
@@ -67,6 +73,18 @@ export function readScanMemories(db, { dataDir, wsHash, nowMs, snapshots }) {
       legacyAt: upgrade.memories > 0 ? upgrade.at : null,
       triggers: m.triggers, ...triggerFields(m.triggers)
     });
+  }
+  // 批量取版本边界。只保留判定所需字段，不把历史正文带进扫描输出。
+  const versions = db.prepare(`SELECT memory_id,id,ts,after_json FROM memory_revisions
+    WHERE memory_id IN (SELECT value FROM json_each(?)) AND ts<=? ORDER BY ts,id`);
+  for (const r of versions.iterate(JSON.stringify([...memories.keys()]), nowMs)) {
+    const entry = memories.get(r.memory_id);
+    const snap = parseObject(r.after_json);
+    const valid = snap.id === r.memory_id && Array.isArray(snap.triggers) && snap.status === 'active' &&
+      (snap.scope === 'global' || (snap.scope === 'stack' ? entry.scope === 'stack' : snap.workspaceHash === wsHash));
+    (entry.versions ??= []).push({ ts: r.ts, id: r.id, valid, scope: snap.scope, category: snap.category,
+      memoryType: snap.memoryType, topics: memoryTopics(snap.sourceEvidence), filePath: snap.filePath,
+      triggers: valid ? snap.triggers : [] });
   }
   // 明确的已采纳、已合并主题才建立关联。剔除、被改判的记录不产生关联。
   for (const d of db.prepare(`
@@ -93,13 +111,28 @@ function triggerFields(triggers) {
 }
 
 // 迁移时可由旧版指纹、原文直接还原类别。后来学到的模式不能反投给较早的操作或线索。
+export function revisionAt(memory, ts) {
+  return memory.versions?.findLast(r => r.ts <= ts);
+}
+
 export function triggersAt(memory, ts) {
   if (!memory.triggers) return memory;
+  const versions = memory.versions;
+  const version = revisionAt(memory, ts);
+  // 首次迁移前的旧条目保留原有还原规则。其余时点以当时修订的内容与触发器为准。
+  const historical = versions && version !== versions.at(-1);
+  if (historical && (version || !memory.legacyAt || ts >= memory.legacyAt)) {
+    if (!version?.valid) return { ...memory, unavailable: true, triggers: [], topics: new Set(),
+      topicTimes: new Map(), filePath: '', ...triggerFields([]) };
+    memory = { ...memory, triggers: version.triggers, topics: version.topics, category: version.category,
+      memoryType: version.memoryType, filePath: version.filePath || '', ...triggerFields(version.triggers) };
+  }
   const available = t => !t.createdMs || t.createdMs <= ts ||
     ['fingerprint_signal', 'legacy_keywords', 'legacy_path_globs'].includes(t.evidence?.from) ||
     (t.createdMs === memory.legacyAt && ['error_signature', 'error_signature_text'].includes(t.evidence?.from));
   if (memory.triggers.every(available)) return memory;
-  return { ...memory, ...triggerFields(memory.triggers.filter(available)) };
+  const triggers = memory.triggers.filter(available);
+  return { ...memory, triggers, ...triggerFields(triggers) };
 }
 
 // Shell 传参时丢失引号或转义，同一根因可能由外壳、内联解释器或接收参数的正则引擎报错。
@@ -136,6 +169,7 @@ export function signalActionTime({ row, payload }) {
 
 /** 供归因回路与 scan 共用。入参是逐条完成脱敏和类别判定的线索。 */
 export function signalMemoryRelation(memory, topic, { row, payload, relativePath }) {
+  if (memory.unavailable) return '';
   if (memory.topics.has(topic.key) || memory.topicTimes?.get(topic.key) <= signalActionTime({ row, payload })) return 'topic';
   if (topic.type === 'user_feedback' && correctedMemoryIds(payload.quote).includes(memory.memoryId)) return 'explicit';
   if (topic.type === 'user_correction' && Array.isArray(payload.ids) && payload.ids.includes(memory.memoryId)) return 'explicit';
@@ -160,7 +194,7 @@ export function signalMemoryRelation(memory, topic, { row, payload, relativePath
 // 同会话取采纳后最早一次实际送达，未回填的派工、无会话的全文读取不推断给父会话。
 export function readSignalHistory(db, memories, conversationIds, { untilId, nowMs, wsHash, includeEvidence = true }) {
   const deliveries = new Map();
-  const evidence = new Map();
+  const evidence = new Map(), reviews = new Set();
   const children = new Set();
   const timeline = [];
   const pending = new Map();
@@ -199,6 +233,7 @@ export function readSignalHistory(db, memories, conversationIds, { untilId, nowM
         if (!Number.isSafeInteger(signalId) || signalId < 1 || !memories.has(e.memory_id)) continue;
         if (!evidence.has(signalId)) evidence.set(signalId, new Map());
         evidence.get(signalId).set(e.memory_id, cid);
+        if (detail.correction?.state === 'review') reviews.add(`${signalId}/${e.memory_id}`);
         if (e.is_subsession) children.add(cid);
         continue;
       }
@@ -213,9 +248,10 @@ export function readSignalHistory(db, memories, conversationIds, { untilId, nowM
       if (e.channel === 'memory_get' && detail.requestedMs > 0 && detail.requestedMs <= ts) {
         notePending(cid, e.memory_id, detail.requestedMs);
       }
-      if (ts > nowMs || (receipt && detail.confirmed !== true)) continue;
+      if (ts > nowMs || detail.receiptConflict || (receipt && detail.confirmed !== true)) continue;
       remember(cid, e.memory_id, ts, e.channel, {
-        ...(receipt ? { receiptId: e.id } : { deliveryId: e.id }), parent: e.parent_conversation_id, trigger: detail.trigger
+        ...(receipt ? { receiptId: e.id } : { deliveryId: e.id }),
+        ...(detail.recoveredRead ? { recoveredRead: true } : {}), parent: e.parent_conversation_id, trigger: detail.trigger
       });
     }
     // v0.22 的命中只有原线索，没有 delivered 事件。新版尚未归并的送达也有明确的会话编号。
@@ -247,7 +283,7 @@ export function readSignalHistory(db, memories, conversationIds, { untilId, nowM
       if (byKey.has(hash)) notePending(byKey.get(hash), row.memory_id, row.ts);
     }
   }
-  return { deliveries, children, evidence, timeline, pending };
+  return { deliveries, children, evidence, timeline, pending, reviews };
 }
 
 function addChildSessions(children, ids, appDataDir) {
@@ -274,7 +310,7 @@ export function annotateRecurrences(db, topics, memories, opts) {
     for (const { row } of topic.rows) if (row.conversation_id) conversations.add(row.conversation_id);
   }
   if (!memories.size) return;
-  const { deliveries, children, evidence, pending } = readSignalHistory(db, memories, [...conversations], opts);
+  const { deliveries, children, evidence, pending, reviews } = readSignalHistory(db, memories, [...conversations], opts);
   for (const topic of topics) {
     for (const { row, payload } of topic.rows) {
       if (payload.isChild === true || (payload.parentConversationId && payload.parentConversationId !== row.conversation_id)) {
@@ -302,6 +338,7 @@ export function annotateRecurrences(db, topics, memories, opts) {
         const delivery = deliveries.get(conv)?.get(memoryId);
         const delivered = delivery && delivery.ts < actionMs ? true : pending.get(conv)?.get(memoryId) <= actionMs ? null : false;
         recurrences.push({
+          ...(reviews.has(`${row.id}/${memoryId}`) ? { applicability: 'review' } : {}),
           signalId: row.id, ts: row.ts, conv, via, isChild: Boolean(conv && children.has(conv)), delivered,
           ...(delivered ? { deliveredMs: delivery.ts, channel: delivery.channel } : {})
         });

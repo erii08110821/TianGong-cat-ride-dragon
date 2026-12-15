@@ -1296,6 +1296,68 @@ test('session-detail 终审回归: Critical-1 拦截 "."/尾部点空格/保留�
   }
 });
 
+test('session-detail: 命令只认本次调用的退出回执，启动、取消、普通完成文本不算成功', () => {
+  const env = createSessionTestEnv();
+  try {
+    const convId = 'session-command-results';
+    const ids = ['later', 'running', 'cancel', 'plain', 'quoted', 'failed', 'error', 'missing', 'db-cancel', 'flag-error', 'flag-cancel', ''];
+    const calls = ids.map((id) => ({ id, name: 'run_command', args: { CommandLine: `node ${id || 'anonymous'}` } }));
+    const reply = (tool_call_id, content, status = 'DONE') => ({ type: 'GENERIC', tool_call_id, status, content });
+    const lines = [
+      { type: 'PLANNER_RESPONSE', tool_calls: calls },
+      reply('foreign', 'Command exited with code 0.'),
+      reply('later', 'Command running in background'),
+      reply('', 'Command exited with code 0.\nanonymous'),
+      reply('plain', 'Completed successfully.'),
+      reply('cancel', 'Cancelled by user'),
+      reply('failed', 'Command exited with code 2.'),
+      reply('running', 'Command running in background'),
+      reply('quoted', 'Example:\nCommand exited with code 0.'),
+      reply('error', 'Command exited with code 0.', 'ERROR'),
+      reply('db-cancel', 'Command exited with code 0.'),
+      { type: 'GENERIC', toolCallId: 'later', content: 'Command exited with code 0.\nfinished' },
+      { ...reply('flag-cancel', 'Command exited with code 0.'), cancelled: true },
+      { ...reply('flag-error', 'Command exited with code 0.'), is_error: true },
+      { type: 'USER_INPUT', content: '下一轮' },
+      reply('missing', 'Command exited with code 0.')
+    ];
+    env.upsertSummary({ conversationId: convId, stepCount: lines.length });
+    env.writeConvDb(convId, { steps: [{ idx: 10, status: 5 }] });
+    env.writeTranscript(convId, lines.map((entry, step_index) => ({ ...entry, step_index })));
+    const detail = readSessionDetail(convId, { dataDir: env.dataDir, appDataDir: env.appDataDir });
+    const commands = new Map(detail.commandActivity.executions.map((c) => [c.command, c]));
+    const get = (id) => commands.get(`node ${id}`);
+    assert.equal(commands.size, ids.length);
+    assert.equal(get('later').status, 'ok');
+    assert.equal(get('later').stepIndex, 11);
+    assert.equal(get('anonymous').status, 'ok');
+    assert.equal(get('anonymous').stepIndex, 3);
+    assert.equal(get('running').status, 'running');
+    assert.equal(get('running').isBackground, true);
+    for (const id of ['cancel', 'db-cancel', 'flag-cancel']) {
+      assert.equal(get(id).status, 'unknown');
+      assert.equal(get(id).statusReason, 'cancelled');
+    }
+    for (const id of ['plain', 'quoted', 'missing']) {
+      assert.equal(get(id).status, 'unknown');
+      assert.equal(get(id).exitCode, null);
+    }
+    assert.equal(get('failed').status, 'error');
+    assert.equal(get('failed').exitCode, 2);
+    assert.equal(get('error').status, 'error');
+    assert.equal(get('flag-error').status, 'error');
+    assert.equal(detail.commandActivity.errorCount, 3);
+    assert.equal(detail.stats.toolSummary.find((t) => t.name === 'run_command').errorCount, 3);
+    const step = readSessionStepDetail(convId, 0, { appDataDir: env.appDataDir });
+    const byId = new Map(step.toolCalls.map((tc) => [tc.id, tc]));
+    assert.match(byId.get('later').resultText, /finished/);
+    assert.equal(byId.get('failed').isError, true);
+    assert.equal(byId.get('missing').resultText, undefined);
+  } finally {
+    env.cleanup();
+  }
+});
+
 function buildPngHeaderBuffer(width, height) {
   const buf = Buffer.alloc(32);
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);

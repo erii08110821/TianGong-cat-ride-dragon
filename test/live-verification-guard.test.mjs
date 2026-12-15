@@ -95,6 +95,10 @@ function encodedArgs(obj) {
   return out;
 }
 
+function commandSuccess(step_index) {
+  return { step_index, type: 'GENERIC', content: 'Command exited with code 0' };
+}
+
 test('isSubstantiveCodePath: 精准区分业务源码/工程配置与文档/测试/临时产物', () => {
   // 应计入实质性改动
   assert.equal(isSubstantiveCodePath('d:\\proj\\src\\core\\engine.mjs'), true);
@@ -208,15 +212,16 @@ test('analyzeCurrentTurnVerification: 兼容真实双层 JSON 参数、多轮边
         { name: 'run_command', args: encodedArgs({ CommandLine: 'node dist/server.mjs --probe' }) }
       ]
     },
+    commandSuccess(13),
     {
-      step_index: 13,
+      step_index: 14,
       type: 'PLANNER_RESPONSE',
       tool_calls: [
         { name: 'edit_file', args: encodedArgs({ Path: 'd:\\proj\\src\\router.mjs' }) }
       ]
     },
     {
-      step_index: 14,
+      step_index: 15,
       type: 'PLANNER_RESPONSE',
       tool_calls: [
         {
@@ -226,7 +231,8 @@ test('analyzeCurrentTurnVerification: 兼容真实双层 JSON 参数、多轮边
           })
         }
       ]
-    }
+    },
+    commandSuccess(16)
   ]);
   assert.equal(staleLive.hasSubstantiveWrite, true);
   assert.equal(staleLive.hasBuildOrUnitAfterWrite, true);
@@ -253,7 +259,7 @@ test('analyzeCurrentTurnVerification: 兼容真实双层 JSON 参数、多轮边
   ]);
   assert.equal(dryRunOnly.hasSubstantiveWrite, false);
 
-  // 4. 改完后调用 dev_server_start 或派 browser 子代理 -> 视为已做实机验证
+  // 4. 即使服务启动、浏览器派工成功，也没有实际观测结果
   const viaDevServer = analyzeCurrentTurnVerification([
     { step_index: 30, type: 'USER_INPUT', content: '改接口并验证' },
     {
@@ -274,10 +280,11 @@ test('analyzeCurrentTurnVerification: 兼容真实双层 JSON 参数、多轮边
           })
         }
       ]
-    }
+    },
+    { step_index: 33, type: 'GENERIC', status: 'COMPLETED', content: 'Server ready at http://localhost:8888' }
   ]);
   assert.equal(viaDevServer.hasSubstantiveWrite, true);
-  assert.equal(viaDevServer.hasLiveAfterWrite, true);
+  assert.equal(viaDevServer.hasLiveAfterWrite, false);
 
   const viaBrowser = analyzeCurrentTurnVerification([
     { step_index: 40, type: 'USER_INPUT', content: '改页面样式' },
@@ -295,10 +302,11 @@ test('analyzeCurrentTurnVerification: 兼容真实双层 JSON 参数、多轮边
           args: encodedArgs({ TypeName: 'browser', Role: 'UI Verifier', Prompt: '检查页面' })
         }
       ]
-    }
+    },
+    { step_index: 43, type: 'GENERIC', status: 'COMPLETED', content: 'Browser subagent created' }
   ]);
   assert.equal(viaBrowser.hasSubstantiveWrite, true);
-  assert.equal(viaBrowser.hasLiveAfterWrite, true);
+  assert.equal(viaBrowser.hasLiveAfterWrite, false);
 
   // 5. 回归：compact 版 transcript.jsonl 截断超长 edits 与 CommandLine 时仍能通过 GENERIC 摘要与前缀解包精准识别
   const truncatedCompact = analyzeCurrentTurnVerification([
@@ -334,7 +342,8 @@ test('analyzeCurrentTurnVerification: 兼容真实双层 JSON 参数、多轮边
           }
         }
       ]
-    }
+    },
+    commandSuccess(54)
   ]);
   assert.equal(truncatedCompact.hasSubstantiveWrite, true);
   assert.deepEqual(truncatedCompact.substantiveFiles, ['engine.mjs']);
@@ -361,11 +370,89 @@ test('analyzeCurrentTurnVerification: 兼容真实双层 JSON 参数、多轮边
     {
       step_index: 62,
       type: 'GENERIC',
-      content: 'Applied edits to 1 file(s):\n- src/core/engine.mjs: updated (1 match), lines +3'
+      content: 'Command exited with code 0\nApplied edits to 1 file(s):\n- src/core/engine.mjs: updated (1 match), lines +3'
     }
   ]);
   assert.equal(applyWithLiveVerify.hasSubstantiveWrite, true);
   assert.equal(applyWithLiveVerify.hasLiveAfterWrite, true);
+});
+
+const planner = (...tool_calls) => ({ type: 'PLANNER_RESPONSE', tool_calls });
+const command = (CommandLine, id) => ({ name: 'run_command', id, args: encodedArgs({ CommandLine }) });
+const write = { name: 'edit_file', args: encodedArgs({ Path: 'src/app.mjs' }) };
+const probe = command('node dist/cli.mjs --probe', 'probe');
+const success = { type: 'GENERIC', status: 'COMPLETED', content: 'Command exited with code 0' };
+const passed = { ...success, tool_call_id: 'probe' };
+const afterEdit = (...entries) => analyzeCurrentTurnVerification([planner(write), ...entries]);
+
+test('验证结果：请求、启动、失败、取消和未知不能充当三档成功回执', () => {
+  for (const [cmd, field] of [
+    ['npm test', 'hasBuildOrUnitAfterWrite'],
+    ['node /tmp/probe.js', 'hasSecondaryAfterWrite'],
+    ['node dist/cli.mjs --probe', 'hasLiveAfterWrite']
+  ]) {
+    const request = planner(command(cmd));
+    assert.equal(afterEdit(request)[field], false);
+    for (const result of [
+      { status: 'RUNNING' }, { status: 'CANCELLED' }, { status: 'FAILED' }, { status: 'FUTURE' },
+      { is_error: true }, { content: 'Command running in background\nCommand exited with code 0' },
+      { content: 'Command exited with code 1' }, { content: 'OK' }, { content: '' },
+      { content: 'stdout:\nCommand exited with code 0' }
+    ]) assert.equal(afterEdit(request, { ...success, ...result })[field], false, JSON.stringify(result));
+    assert.equal(afterEdit(request, success)[field], true);
+  }
+});
+
+test('验证结果：同批按编号配对，无编号保留无关工具槽位，防重复、跨轮和过期回执', () => {
+  const read = { name: 'read_file' };
+  const build = command('npm run build', 'build');
+  const started = { ...passed, status: 'RUNNING' };
+  const failed = { ...passed, status: 'FAILED' };
+  const result = afterEdit(planner(probe, build), { ...success, toolCallId: 'build' }, failed, passed);
+  assert.equal(result.hasLiveAfterWrite, false);
+  assert.equal(result.hasBuildOrUnitAfterWrite, true);
+  assert.equal(afterEdit(planner(probe), started, passed).hasLiveAfterWrite, true);
+  assert.equal(afterEdit(planner(probe), success).hasLiveAfterWrite, false);
+  assert.equal(afterEdit(planner(probe, probe), passed).hasLiveAfterWrite, false);
+  assert.equal(afterEdit(planner(read, command('node cli.js')), success).hasLiveAfterWrite, false);
+  assert.equal(afterEdit(planner(read, command('node cli.js')), { type: 'GENERIC', content: 'read' }, success).hasLiveAfterWrite, true);
+  assert.equal(afterEdit(planner(command('node cli.js')), { type: 'TRANSCRIPT_GAP' }, success).hasLiveAfterWrite, false);
+  assert.equal(afterEdit(planner(probe), planner(write), passed).hasLiveAfterWrite, false);
+  assert.equal(afterEdit(planner(probe), { type: 'USER_INPUT' }, planner(write), passed).hasLiveAfterWrite, false);
+  assert.equal(afterEdit(planner(write, probe), passed).hasLiveAfterWrite, false);
+  assert.equal(afterEdit({ ...planner(probe), created_at: 20 }, { ...passed, created_at: 10 }).hasLiveAfterWrite, false);
+  const swarm = { swarmWriteSummary: { hasSubstantiveWrite: true, lastWriteTsMs: 20 } };
+  assert.equal(analyzeCurrentTurnVerification([
+    { ...planner(probe), created_at: 10 }, { ...passed, created_at: 30 }
+  ], swarm).hasLiveAfterWrite, false);
+});
+
+test('验证结果：启动服务、仅编辑成功、批量跨档单回执都不等于实测', () => {
+  for (const cmd of ['npm run dev', 'npm start', 'docker compose up -d', 'Start-Process app.exe', 'node server.js', 'npx vite']) {
+    assert.equal(afterEdit(planner(command(cmd)), success).hasLiveAfterWrite, false, cmd);
+  }
+  const http = planner(command('curl -i http://localhost:8000/health'));
+  assert.equal(afterEdit(http, { ...success, content: 'Command exited with code 0\nHTTP/1.1 500 Internal Server Error' }).hasLiveAfterWrite, false);
+  assert.equal(afterEdit(http, { ...success, content: 'Command exited with code 0\nHTTP/1.1 200 OK' }).hasLiveAfterWrite, true);
+  const edit = { name: 'fast_apply_edits', args: { edits: [{ path: 'src/a.js' }], verify: 'node cli.js --probe' } };
+  assert.equal(afterEdit(planner(edit), { type: 'GENERIC', content: 'Applied edits to 1 file(s)' }).hasLiveAfterWrite, false);
+  const checks = { name: 'fast_run_checks', args: { commands: ['npm test', 'node cli.js --probe'] } };
+  assert.equal(afterEdit(planner(checks), success).hasLiveAfterWrite, false);
+});
+
+test('验证结果：真实页面操作须有观测内容，不能只看服务名或成功标记', () => {
+  const snapshot = { type: 'GENERIC', status: 'COMPLETED', content: '### Page\n- Page URL: http://localhost:5173\n### Snapshot\n- button "登录" [ref=e1]' };
+  const mcp = ToolName => ({ name: 'call_mcp_tool', args: encodedArgs({ ServerName: 'playwright', ToolName }) });
+  for (const tool of [mcp('browser_snapshot'), { name: 'mcp__playwright__browser_snapshot' }, { name: 'webview_browser' }]) {
+    assert.equal(afterEdit(planner(tool), snapshot).hasLiveAfterWrite, true);
+    assert.equal(afterEdit(planner(tool), { ...snapshot, content: 'OK' }).hasLiveAfterWrite, false);
+    assert.equal(afterEdit(planner(tool), { ...snapshot, status: 'FAILED' }).hasLiveAfterWrite, false);
+    assert.equal(afterEdit(planner(tool), { ...snapshot, status: 'CANCELLED' }).hasLiveAfterWrite, false);
+  }
+  for (const tool of [mcp('browser_install'), mcp('read_file'), { name: 'browser_subagent' },
+    { name: 'dev_server_start' }, { name: 'dev_server_logs' }, { name: 'send_message' }]) {
+    assert.equal(afterEdit(planner(tool), snapshot).hasLiveAfterWrite, false);
+  }
 });
 
 test('Stop 实机验证门禁回归：自动联动同目录 transcript_full.jsonl 补全截断的 tool_calls', () => {
@@ -394,7 +481,8 @@ test('Stop 实机验证门禁回归：自动联动同目录 transcript_full.json
         step_index: 2,
         type: 'PLANNER_RESPONSE',
         tool_calls: [{ name: 'run_command', args: encodedArgs({ CommandLine: 'npm test' }) }]
-      }
+      },
+      commandSuccess(3)
     ]);
     // 同目录写入原生结构化 transcript_full.jsonl（args.edits 直接为对象数组）
     const fullPath = join(compactPath, '..', 'transcript_full.jsonl');
@@ -432,7 +520,7 @@ test('Stop 实机验证门禁回归：自动联动同目录 transcript_full.json
 
     assert.equal(res.decision, 'continue');
     assert.match(res.reason, /dispatcher\.mjs/);
-    assert.match(res.reason, /仅执行了构建\/静态检查\/单元测试/);
+    assert.match(res.reason, /仅见构建\/静态检查\/单元测试成功回执/);
   } finally {
     env.cleanup();
   }
@@ -513,7 +601,8 @@ test('PreInvocation 非默认覆写与 Stop 实机验证门禁集成：默认静
         step_index: 2,
         type: 'PLANNER_RESPONSE',
         tool_calls: [{ name: 'run_command', args: encodedArgs({ CommandLine: 'npm run build && npm test' }) }]
-      }
+      },
+      commandSuccess(3)
     ]);
 
     const firstStop = dispatchHookEvent('Stop', {
@@ -529,7 +618,7 @@ test('PreInvocation 非默认覆写与 Stop 实机验证门禁集成：默认静
     assert.equal(firstStop.decision, 'continue');
     assert.match(firstStop.reason, /天工实机验证门禁/);
     assert.match(firstStop.reason, /splitter\.mjs/);
-    assert.match(firstStop.reason, /仅执行了构建\/静态检查\/单元测试/);
+    assert.match(firstStop.reason, /仅见构建\/静态检查\/单元测试成功回执/);
 
     const events = readEvents({ dataDir: env.dataDir });
     assert.ok(events.some((e) => e.rule === 'stop_require_live_verification' && e.action === 'continue'));
@@ -566,21 +655,22 @@ test('PreInvocation 非默认覆写与 Stop 实机验证门禁集成：默认静
       lastUserInput: '再修一下边界条件'
     }, { ...env, now });
     assert.equal(secondWaveStop.decision, 'continue');
-    assert.match(secondWaveStop.reason, /尚未运行任何构建测试或实机流程验证/);
+    assert.match(secondWaveStop.reason, /尚未见构建测试或实机流程验证的成功回执/);
 
-    // 5. 补跑真实入口命令后 -> 干净放行
+    // 5. 补跑真实入口命令后 -> 干净放行（新写入锚点，不能由之前的去重记录放行）
     env.writeTranscript(convId, [
       { step_index: 5, type: 'USER_INPUT', content: '再修一下边界条件' },
       {
-        step_index: 6,
+        step_index: 7,
         type: 'PLANNER_RESPONSE',
         tool_calls: [{ name: 'edit_file', args: encodedArgs({ Path: 'd:\\proj\\src\\splitter.mjs' }) }]
       },
       {
-        step_index: 7,
+        step_index: 8,
         type: 'PLANNER_RESPONSE',
         tool_calls: [{ name: 'run_command', args: encodedArgs({ CommandLine: 'node dist/cli.mjs split --input sample.json' }) }]
-      }
+      },
+      commandSuccess(9)
     ]);
     const afterLiveStop = dispatchHookEvent('Stop', {
       conversationId: convId,
@@ -892,7 +982,7 @@ test('isScratchOrTempPath 与 classifyShellCommand 四档分类：封堵 PowerSh
   );
   assert.equal(
     classifyShellCommand('Start-Process -FilePath ".\\RCS.exe"'),
-    'live'
+    'ignored'
   );
 });
 
@@ -929,6 +1019,7 @@ test('Stop 实机验证门禁回归：仅跑临时目录替身程序与查产物
           }
         ]
       },
+      commandSuccess(130),
       {
         step_index: 131,
         type: 'PLANNER_RESPONSE',
@@ -941,6 +1032,7 @@ test('Stop 实机验证门禁回归：仅跑临时目录替身程序与查产物
           }
         ]
       },
+      commandSuccess(132),
       {
         step_index: 136,
         type: 'PLANNER_RESPONSE',
@@ -956,6 +1048,7 @@ test('Stop 实机验证门禁回归：仅跑临时目录替身程序与查产物
           }
         ]
       },
+      commandSuccess(137),
       {
         step_index: 141,
         type: 'PLANNER_RESPONSE',
@@ -967,7 +1060,8 @@ test('Stop 实机验证门禁回归：仅跑临时目录替身程序与查产物
             })
           }
         ]
-      }
+      },
+      commandSuccess(142)
     ]);
 
     const stopRound1 = dispatchHookEvent('Stop', {
@@ -1026,6 +1120,7 @@ test('Stop 实机验证门禁回归：仅跑临时目录替身程序与查产物
           }
         ]
       },
+      { step_index: 208, type: 'GENERIC', content: 'Command running in background' },
       {
         step_index: 209,
         type: 'PLANNER_RESPONSE',
@@ -1038,6 +1133,9 @@ test('Stop 实机验证门禁回归：仅跑临时目录替身程序与查产物
           }
         ]
       },
+      commandSuccess(210),
+      { step_index: 211, ...planner(command('curl -fsS http://localhost:7001/api/health')) },
+      { ...commandSuccess(212), content: 'Command exited with code 0\n{"healthy":true}' },
       {
         step_index: 222,
         type: 'PLANNER_RESPONSE',
@@ -1073,7 +1171,7 @@ test('classifyShellCommand 回归：npm --prefix、PowerShell 赋值/here-string
   assert.equal(classifyShellCommand('pnpm --dir apps/web --filter web test'), 'build_or_unit');
   assert.equal(classifyShellCommand('yarn --cwd frontend build'), 'build_or_unit');
   assert.equal(classifyShellCommand('npm -C frontend ci'), 'ignored');
-  assert.equal(classifyShellCommand('npm --prefix frontend run dev'), 'live');
+  assert.equal(classifyShellCommand('npm --prefix frontend run dev'), 'ignored');
   assert.equal(classifyShellCommand('npm --prefix frontend run test:e2e'), 'live');
 
   // 2. PowerShell 常见变量赋值、.NET 文件/压缩调用、for 循环、here-string 与纯 git 包装脚本 -> ignored
@@ -1107,7 +1205,7 @@ test('classifyShellCommand 回归：npm --prefix、PowerShell 赋值/here-string
   assert.equal(classifyShellCommand("powershell -ExecutionPolicy Bypass -File 'D:\\proj\\deploy\\run-stage5-verification.ps1'"), 'live');
 });
 
-test('Stop 实机验证门禁回归：Tooltip 仅构建+Temp部署拦截、send_message 复用 browser 放行与 Swarm worker 写码感知', () => {
+test('Stop 实机验证门禁回归：Tooltip 仅构建+Temp部署拦截、send_message 不等于实测与 Swarm worker 写码感知', () => {
   const env = createStopTestEnv();
   const now = 1_796_400_000_000;
   try {
@@ -1132,8 +1230,9 @@ test('Stop 实机验证门禁回归：Tooltip 仅构建+Temp部署拦截、send_
           }
         ]
       },
+      commandSuccess(12),
       {
-        step_index: 12,
+        step_index: 13,
         type: 'PLANNER_RESPONSE',
         created_at: '2026-12-05T15:11:00Z',
         tool_calls: [
@@ -1150,7 +1249,9 @@ test('Stop 实机验证门禁回归：Tooltip 仅构建+Temp部署拦截、send_
             })
           }
         ]
-      }
+      },
+      commandSuccess(14),
+      commandSuccess(15)
     ]);
     const stopTooltip = dispatchHookEvent('Stop', {
       conversationId: convTooltip,
@@ -1164,7 +1265,7 @@ test('Stop 实机验证门禁回归：Tooltip 仅构建+Temp部署拦截、send_
     assert.equal(stopTooltip.decision, 'continue', '仅跑 npm --prefix build + Temp 脚本 + git 重试必须触发实机验证拦截');
     assert.match(stopTooltip.reason, /charts\.ts/);
 
-    // 2. send_message 复用已登记的 browser 子代理 -> 放行；发给非 browser 子代理 -> 不放行
+    // 2. 给普通子代理和已登记的 browser 子代理发消息都不能放行
     const convBrowserReuse = 'c-live-browser-reuse';
     const subDir = join(env.appDataDir, 'brain', convBrowserReuse, '.system_generated', 'subagents');
     mkdirSync(subDir, { recursive: true });
@@ -1218,7 +1319,8 @@ test('Stop 实机验证门禁回归：Tooltip 仅构建+Temp部署拦截、send_
         type: 'PLANNER_RESPONSE',
         created_at: '2026-12-05T15:32:00Z',
         tool_calls: [{ name: 'send_message', args: encodedArgs({ Recipient: 'sub-browser-1', Message: '复测线上页面' }) }]
-      }
+      },
+      { step_index: 33, type: 'GENERIC', status: 'COMPLETED', content: 'Message delivered' }
     ]);
     const stopReuseBrowser = dispatchHookEvent('Stop', {
       conversationId: convBrowserReuse,
@@ -1229,7 +1331,7 @@ test('Stop 实机验证门禁回归：Tooltip 仅构建+Temp部署拦截、send_
       executionNum: 0,
       lastUserInput: '再次加固并复测'
     }, { ...env, now });
-    assert.deepEqual(stopReuseBrowser, {}, 'send_message 复用已登记的 browser 子代理后必须直接放行');
+    assert.equal(stopReuseBrowser.decision, 'continue', 'send_message 复用已登记的 browser 子代理也只能证明投递成功');
 
     // 3. Swarm 模式感知：关闭审改门禁以直测实机门禁，主协调者仅写 plan.json，业务 worker 写源码但未实机验证 -> 必须拦截；
     //    实机验证晚于 worker 最后写入时间戳（即使 worker 稍后才 kill）-> 直接放行；纯调研 Swarm -> 放行
@@ -1274,7 +1376,8 @@ test('Stop 实机验证门禁回归：Tooltip 仅构建+Temp部署拦截、send_
         type: 'PLANNER_RESPONSE',
         created_at: '2026-12-06T07:20:10Z',
         tool_calls: [{ name: 'run_command', args: encodedArgs({ CommandLine: 'dotnet test D:\\proj\\App.sln' }) }]
-      }
+      },
+      commandSuccess(8)
     ]);
     const stopSwarmLeak = dispatchHookEvent('Stop', {
       conversationId: convSwarmLeak,
@@ -1321,8 +1424,11 @@ test('Stop 实机验证门禁回归：Tooltip 仅构建+Temp部署拦截、send_
         created_at: '2026-12-06T07:20:42Z',
         tool_calls: [{ name: 'send_message', args: encodedArgs({ Recipient: 'sub-browser-v', Message: '复拍桌面端页面' }) }]
       },
+      { step_index: 9, type: 'GENERIC', content: 'Message delivered' },
+      { step_index: 10, created_at: '2026-12-06T07:21:00Z', ...planner({ name: 'browser_snapshot' }) },
+      { step_index: 11, type: 'GENERIC', content: '### Snapshot\n- button "保存" [ref=e1]' },
       {
-        step_index: 9,
+        step_index: 12,
         type: 'PLANNER_RESPONSE',
         created_at: '2026-12-06T07:25:57Z',
         tool_calls: [{ name: 'swarm', args: encodedArgs({ action: 'kill', name: 'visual-fixer' }) }]

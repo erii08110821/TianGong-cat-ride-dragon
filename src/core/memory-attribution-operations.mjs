@@ -2,11 +2,12 @@
  * 送达后的操作证据。只对有送达、且会话库确认仍属于本项目的会话读取转录。
  * 不持久化成功命令、模型正文或工具输出，保留时间和可核对的条目摘要。
  */
+import { classifyToolResult, pendingToolBatch, resultHeader } from './tool-result.mjs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { assertManagedFile } from './tiangong-home.mjs';
 import {
-  extractToolCallsFromEntry, pendingToolBatch, extractCommandOutcome, transcriptEntryHash
+  extractToolCallsFromEntry, transcriptEntryHash
 } from './friction-collector.mjs';
 import { displayPathForWorkspace, entryTsMs, readTranscriptEntries } from './evolution-scan.mjs';
 import { cleanUserInputText } from './memory-intent.mjs';
@@ -30,13 +31,10 @@ function relevantAction(call, memory, root, behavior) {
 }
 
 function successful(call, entry) {
-  if (entry.is_error || entry.isError || entry.error) return false;
-  if (call.kind === 'command') {
-    const outcome = extractCommandOutcome(entry.content);
-    // extractCommandOutcome 对没有退出码的普通文本兼容旧配对。此处只认有正面依据的成功。
-    return outcome.kind === 'success' && /^Command exited with code 0\b/i.test(outcome.cleanText);
-  }
-  const text = String(entry.content || '').replace(/^(?:Created At|Completed At):[^\n]*\n/gim, '').trim();
+  const command = call.kind === 'command';
+  if (classifyToolResult(entry, { command }) !== 'completed') return false;
+  if (command) return true;
+  const text = resultHeader(entry.content).body;
   if (call.kind === 'read') return Boolean(text) && !/^(?:error|failed|tool call denied|no such file)/i.test(text);
   return /^(?:applied edits to |success(?:fully)?\b|file (?:written|edited|updated|created)\b|已(?:成功|应用|写入|编辑))/i.test(text);
 }
@@ -73,7 +71,7 @@ function inspect(entries, participants, scope, nowMs, proof) {
     const type = String(entry.type || '').toUpperCase();
     if (type === 'GENERIC') {
       const call = batch.take(entry);
-      if (!call?.actions.length) continue;
+      if (!call?.actions.length || batch.remaining.has(call)) continue;
       const ok = ts >= call.ts && successful(call, entry);
       for (const item of call.actions) {
         if (ok && item.relation !== 'unanswered') remember(item.id, ts, item.relation, entry);
@@ -89,7 +87,7 @@ function inspect(entries, participants, scope, nowMs, proof) {
       const text = cleanUserInputText(entry.content);
       question = isQuestionMessage(text);
       for (const { id, first, memory } of participants) {
-        if (memory.adoptedMs >= ts || !memory.keywords.length || !scoreKeywordHit(triggersAt(memory, ts), text)) continue;
+        if (memory.adoptedMs >= ts || !scoreKeywordHit(triggersAt(memory, ts), text)) continue;
         related.add(id);
         if (first.ts < ts) remember(id, ts, 'keyword', entry);
       }
@@ -115,9 +113,11 @@ function inspect(entries, participants, scope, nowMs, proof) {
       const behavior = question && (call.editPaths.length || (call.command && isLikelyMutatingCommand(call.command)));
       for (const { id, first, memory } of participants) {
         if (memory.adoptedMs >= ts) continue;
+        const at = triggersAt(memory, ts);
+        if (at.unavailable) continue;
         let relation = call.readPath
-          ? (memory.filePath && call.readPath === memory.filePath.replace(/\\/g, '/') ? 'memory_file' : '')
-          : relevantAction(call, triggersAt(memory, ts), scope.workspaceRoot, behavior);
+          ? (at.filePath && call.readPath === at.filePath.replace(/\\/g, '/') ? 'memory_file' : '')
+          : relevantAction(call, at, scope.workspaceRoot, behavior);
         if (!relation) continue;
         related.add(id);
         if (first.ts >= ts) continue;
@@ -140,7 +140,7 @@ export function inspectDeliveredConversation({ root, cid, scope, summary, partic
     // 缓存仅存匹配结果，无命令或对话。会话续写、替换、跨项目、触发器变化、补送都需重算。
     const stamp = createHash('sha256').update(JSON.stringify([file, String(st.ino), String(st.mtimeNs),
       String(st.ctimeNs), String(st.size), scope.workspaceHash,
-      participants.map(p => [p.id, p.first.ts, p.memory.adoptedMs, p.memory.legacyAt, p.memory.triggers, p.memory.filePath])])).digest('hex');
+      participants.map(p => [p.id, p.first.ts, p.memory.adoptedMs, p.memory.legacyAt, p.memory.triggers, p.memory.filePath, p.memory.versions?.map(v => v.id)])])).digest('hex');
     let facts = cache.get(stamp);
     if (!facts || facts.last > nowMs) {
       const proof = {};
