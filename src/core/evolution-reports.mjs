@@ -3,6 +3,7 @@
  * 进行中许可存在 summary_json，提交后移入各自的 evidence_json，历史报告不依赖导出目录的保留期。
  */
 import { createHash } from 'node:crypto';
+import { readConversationGenerations } from './antigravity-db.mjs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { INBOX_TARGET_KINDS, NEW_TRIGGER_GUIDE, REVIEW_TRIGGER_GUIDE } from './evolution-contract.mjs';
@@ -23,7 +24,7 @@ import { readManagedRecord, resolveTiangongHomeForData, unsafeMemoryPath } from 
 
 const MODEL = 'gemini-4-neon-xhigh';
 const KINDS = ['semantic', 'global', 'review', 'reconsider'];
-const VERDICTS = ['accepted', 'merged', 'discarded'];
+const VERDICTS = ['accepted', 'merged', 'discarded', 'pending'];
 const MAX_BYTES = 8 * 1024 * 1024;
 const validId = id => Number.isSafeInteger(id) && id > 0;
 const validWorkspace = value => typeof value === 'string' && (!value || /^[a-f0-9]{16}$/.test(value));
@@ -151,7 +152,8 @@ function liveEvidence(db, topic, kind, verification) {
   }
   const sessions = [...new Set([...signals, ...events].map(row => row.conversation_id)
     .filter(s => s && redactCredentialText(s) === s))];
-  return { digest: hash(basis), memories, events, sessions };
+  return { digest: hash(basis), memories, events, sessions,
+    projects: new Set(signals.map(s => s.workspace_hash).filter(Boolean)) };
 }
 
 // 一份导出目录只能交给一个回合。库里仅保存相对名称和目录身份，不保存绝对个人路径。
@@ -300,7 +302,7 @@ function bindDecisions(db, run, input) {
     scope(memoryId === null || topic.memoryIds.includes(memoryId));
     decision(Array.isArray(proposalIndexes) && new Set(proposalIndexes).size === proposalIndexes.length &&
       proposalIndexes.every(i => Number.isSafeInteger(i) && i >= 0 && i < owners.length));
-    if (verdict === 'discarded') decision(!memoryId && !proposalIndexes.length);
+    if (verdict === 'discarded' || verdict === 'pending') decision(!memoryId && !proposalIndexes.length);
     if (verdict === 'accepted') decision(proposalIndexes.length);
     if (verdict === 'merged') decision(memoryId || proposalIndexes.length);
     const live = liveEvidence(db, topic, sourceKind, verification);
@@ -324,6 +326,10 @@ function checkTarget(db, kind, { targetKind, draftPayload: draft }, row, ctx) {
   const { topic, live } = row;
   const ws = topic.workspaceHash;
   scope(topic.allowedTargets.includes(targetKind) && !['memory_stack', 'stale_cleanup'].includes(targetKind));
+  // 项目内的纠正只授权本项目。无项目来源的全局要求不属于从项目扩域。
+  if (kind !== 'review' && (targetKind === 'memory_global' || targetKind === 'rule_patch' && draft.target === 'global')) {
+    scope(kind === 'global' && live.projects.size !== 1);
+  }
   if (kind === 'global') {
     scope(targetKind === 'memory_global' || targetKind === 'rule_patch' && draft.target === 'global');
   }
@@ -471,7 +477,7 @@ export function checkProposalEvidenceInTx(db, proposalId, {
     }
     const runs = new Map();
     for (const row of rows) {
-      const { topic, digest, proposalIds } = JSON.parse(row.evidence_json);
+      const { topic, digest, proposalIds, approvals } = JSON.parse(row.evidence_json);
       evidence(['accepted', 'merged'].includes(row.verdict) && row.overturned_ms === null &&
         row.topic_key === topic.topicKey && topic.workspaceHash === item.workspace_hash &&
         ids(proposalIds).includes(proposalId) && proposalIds[0] === row.proposal_id);
@@ -480,6 +486,11 @@ export function checkProposalEvidenceInTx(db, proposalId, {
         evidence(run.status === 'completed' && run.model === MODEL && run.summary.sourceKind === kind &&
           !verification.excludes(run.workspace_hash, run.conversation_id));
         runs.set(run.id, { run, refs: [] });
+      }
+      const run = runs.get(row.run_id).run;
+      if (run.summary.approvalVersion) {
+        evidence(approvals?.[proposalIds.indexOf(proposalId)] === proposalStamp(item));
+        if (run.summary.projectId) evidence(run.summary.confirmedModel === MODEL && run.summary.generations > 0);
       }
       const live = liveEvidence(db, topic, kind, verification);
       evidence(live.digest === digest);
@@ -525,21 +536,35 @@ export function checkProposalEvidence(opts) {
   return read(opts, db => checkProposalEvidenceInTx(db, opts.proposalId, opts));
 }
 
+// 文件导入后不再依赖可编辑的结果文件。每个判断独立绑定本次批准的内容、范围与理由。
+function proposalStamp(item) {
+  return hash([item.workspace_hash, item.target_kind, item.title, item.rationale, JSON.parse(item.draft_payload_json)]);
+}
+
 function persistDecisions(db, run, rows, proposals, now) {
   const insert = db.prepare('INSERT INTO evolve_decisions ' +
     '(run_id,topic_key,verdict,reason,model,proposal_id,memory_id,evidence_json,created_ms) VALUES(?,?,?,?,?,?,?,?,?)');
   const { grants, ...summary } = run.summary;
-  Object.assign(summary, { accepted: 0, merged: 0, discarded: 0, proposalCount: proposals.length });
+  Object.assign(summary, { approvalVersion: 1, accepted: 0, merged: 0, discarded: 0, pending: 0,
+    proposalCount: proposals.filter(Boolean).length });
+  const item = db.prepare('SELECT * FROM evolution_inbox WHERE id=?');
   for (const row of rows) {
-    const { topic, digest, verdict, memoryId, reason, proposalIndexes } = row;
-    const proposalIds = proposalIndexes.map(i => proposals[i].id);
-    const record = { topic, digest, proposalIds, sessions: row.live.sessions };
+    const { topic, digest, proposalIndexes } = row;
+    let { verdict, memoryId, reason } = row;
+    const proposalIds = proposalIndexes.map(i => proposals[i]?.id).filter(validId);
+    if (proposalIndexes.length && !proposalIds.length) {
+      verdict = 'pending';
+      memoryId = null;
+      reason = '用户已驳回相同依据的提案，等待新增证据。';
+    }
+    const approvals = proposalIds.map(id => proposalStamp(item.get(id)));
+    const record = { topic, digest, proposalIds, approvals, sessions: row.live.sessions };
     insert.run(run.id, topic.topicKey, verdict, reason, run.model, proposalIds[0] ?? null,
       memoryId, JSON.stringify(record), now);
     summary[verdict]++;
   }
   // 发起、未完成及维持原判都不计入改判。只有本次结论确实改变才更新原记录。
-  if (run.kind === 'reconsider' && !summary.discarded) {
+  if (run.kind === 'reconsider' && !summary.discarded && !summary.pending) {
     const changed = db.prepare("UPDATE evolve_decisions SET overturned_ms=? WHERE id=? AND topic_key=? " +
       "AND verdict='discarded' AND overturned_ms IS NULL").run(now, summary.decisionId, rows[0].topic.topicKey);
     scope(changed.changes === 1);
@@ -547,7 +572,26 @@ function persistDecisions(db, run, rows, proposals, now) {
   return summary;
 }
 
-function submit(db, opts, run, record) {
+// 换标题、理由或回合不产生新的证据；同时保留同一主题下不同操作的独立审批。
+function alreadyRejected(db, proposal, refs) {
+  const prior = db.prepare(`SELECT draft_payload_json, evidence_json FROM evolution_inbox
+    WHERE target_kind=? AND workspace_hash=? AND status='rejected' AND json_valid(evidence_json)
+      AND json_extract(evidence_json,'$.source')='evolve_report'`);
+  const draft = proposal.draftPayload;
+  const proof = proposal.evidence;
+  const ids = refs.flatMap(r => r.live.events.filter(e => !['delivered','used'].includes(e.event_type)).map(e => e.id));
+  for (const row of prior.iterate(proposal.targetKind, proposal.workspaceHash)) {
+    const old = JSON.parse(row.draft_payload_json), evidence = JSON.parse(row.evidence_json);
+    if (old.memoryId !== draft.memoryId || old.operation !== draft.operation || old.target !== draft.target ||
+        old.toTier !== draft.toTier || evidence.sourceKind !== proof.sourceKind) continue;
+    if (proof.topicKeys.every(k => evidence.topicKeys.includes(k)) && proof.signalIds.every(id => evidence.signalIds.includes(id)) &&
+        ids.every(id => evidence.eventIds.includes(id)) &&
+        (proof.expansionEventIds || []).every(id => evidence.expansionEventIds?.includes(id))) return true;
+  }
+  return false;
+}
+
+function submit(db, opts, run, record, generation) {
   const input = record.value;
   const resultHash = hash(input);
   scope(opts.workspaceHash === undefined || opts.workspaceHash === run.workspace_hash);
@@ -557,6 +601,12 @@ function submit(db, opts, run, record) {
   }
   running(run);
   check(run.conversation_id, 'not_attached', '强模型会话尚未绑定，不能提交。');
+  if (run.summary.projectId) {
+    check(generation?.conversationId === run.conversation_id && generation.count > 0,
+      'model_unverified', '实际生成模型暂不可核实或本轮存在换模，保留待判，不导入提案。');
+    run.summary.confirmedModel = MODEL;
+    run.summary.generations = generation.count;
+  }
   const { rows, owners } = bindDecisions(db, run, input);
   const now = nowMs(opts);
   const proposals = input.proposals.map((raw, i) => validateProposal(db, run, raw, owners[i], { dataDir: opts.dataDir, now }, i));
@@ -568,31 +618,43 @@ function submit(db, opts, run, record) {
       }));
     }
   }
-  const inserted = proposals.map(proposal => {
+  const inserted = proposals.map((proposal, index) => {
+    if (alreadyRejected(db, proposal, owners[index])) return null;
     const result = createInboxProposalInTx(db, proposal, { inboxSoftCap: opts.inboxSoftCap, now });
     check(!result.rejected && validId(result.id), result.reason || 'insert_failed', '提案无法入库，本轮判断与提案已全部回滚。');
     return result;
   });
-  decision(new Set(inserted.map(r => r.id)).size === inserted.length);
+  const kept = inserted.filter(Boolean);
+  decision(new Set(kept.map(r => r.id)).size === kept.length);
   const summary = persistDecisions(db, run, rows, inserted, now);
   summary.resultHash = resultHash;
   db.prepare("UPDATE evolve_runs SET status='completed', finished_ms=?, summary_json=? WHERE id=?")
     .run(now, JSON.stringify(summary), run.id);
   record.check();
-  const deduplicated = inserted.filter(r => r.deduplicated).length;
-  return { ok: true, runId: run.id, accepted: inserted.length - deduplicated, deduplicated, rejected: [] };
+  const deduplicated = kept.filter(r => r.deduplicated).length;
+  return { ok: true, runId: run.id, accepted: kept.length - deduplicated, deduplicated, rejected: [],
+    ...(summary.pending ? { pending: summary.pending } : {}) };
 }
 
 export function importEvolutionReport(opts = {}) {
   try {
-    const dir = read(opts, db => loadRun(db, opts.runId).summary.directory);
-    if (dir?.ok === false) return dir;
+    const initial = read(opts, db => loadRun(db, opts.runId));
+    if (initial?.ok === false) return initial;
+    const dir = initial.summary.directory;
+    let generation;
+    // 宿主读取放在写锁之外。独立会话内混用了其他档位、无法读取或损坏的记录都不能凭请求模型补齐。
+    if (initial.status === 'running' && initial.summary.projectId && initial.conversation_id) {
+      const rows = readConversationGenerations(initial.conversation_id, { appDataDir: opts.appDataDir });
+      if (rows.length && rows.every((r, i) => r.normalizedModel === MODEL && (!i || r.idx === rows[i - 1].idx + 1))) {
+        generation = { conversationId: initial.conversation_id, count: rows.length };
+      }
+    }
     const record = readResultFile(opts, dir);
     let receipt;
     const result = withExclusiveLock(() => write({ ...opts, skipIfLocked: false }, db => {
       const run = loadRun(db, opts.runId);
       scope(isDeepStrictEqual(run.summary.directory, dir));
-      const submitted = submit(db, opts, run, record);
+      const submitted = submit(db, opts, run, record, generation);
       if (run.summary.projectId && !submitted.replayed) {
         receipt = { projectId: run.summary.projectId, conversationId: run.conversation_id,
           runId: run.id, dir, fingerprint: record.fingerprint() };

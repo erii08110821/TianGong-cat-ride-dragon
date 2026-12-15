@@ -3,6 +3,7 @@ import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import test from 'node:test';
+import { writeGenerationFixture } from './helpers/protobuf-fixture.mjs';
 import { runEvolutionCli } from '../src/cli/evolution-cli.mjs';
 import { buildEvolveRulesText, getEvolveRunsRoot } from '../src/core/evolve-workspace.mjs';
 import {
@@ -29,7 +30,7 @@ function fixture(t) {
   mkdirSync(workspace);
   const ws = workspaceHash(workspace);
   const other = workspaceHash(root);
-  const ctx = { dataDir, now: Date.now() };
+  const ctx = { dataDir, appDataDir: join(root, 'host'), now: Date.now() };
   const events = ['instruction', 'tests', 'instruction', 'instruction'].map((category, i) => ({
     uid: 'sample-' + i, ts: ctx.now - i, workspaceHash: [ws, ws, other, ''][i],
     signalType: 'user_feedback', conversationId: 'sample-' + i, payload: { category }
@@ -78,7 +79,17 @@ test('仅本回合已导入的受管提案可免收尾代码审查，混写和�
   run.save();
   const probe = (id = conversationId, project = projectId) => confirmedProposalPath(id, project, ctx);
   assert.equal(probe(), '');
+  const strong = 'gemini-4-neon-xhigh';
+  for (const models of [[], ['flash'], [strong, 'flash'], ['flash', strong]]) {
+    writeGenerationFixture(ctx.appDataDir, conversationId, models);
+    assert.equal(run.submit().reason, 'model_unverified');
+    assert.equal(probe(), '');
+    assert.equal(getEvolutionReport(run.call).report.status, 'running');
+    assert.equal(listInboxProposals(ctx).length, 0);
+  }
+  writeGenerationFixture(ctx.appDataDir, conversationId, [strong]);
   assert.ok(run.submit().ok);
+  assert.equal(getEvolutionReport(run.call).report.summary.confirmedModel, strong);
   assert.equal(probe(), run.file);
   assert.equal(probe('another'), '');
   assert.equal(probe(conversationId, 'wrong'), '');

@@ -27,7 +27,33 @@ const normalized = s => String(s || '').replace(/\r\n?/g, '\n').trim();
 const clean = (value, max) => redactSensitiveText(redactCredentialText(String(value || ''))).slice(0, max).replace(/[\uD800-\uDBFF]$/, '');
 const json = text => JSON.parse(text || 'null') || {};
 const counter = e => e.eventType === 'missed' || e.eventType === 'failed';
-const distinct = events => new Set(events.map(e => e.conversationId)).size;
+// 同次派工的多个成员不是独立机会。父链缺失的子会话不能为升硬凑数。
+const distinct = events => new Set(events.map(e => e.parentConversationId || (!e.child && e.conversationId)).filter(Boolean)).size;
+
+// 早期失守事件只有送达时点；有原件编号时必须回查，不能降级成只看时点。
+function deliveryMatches(db, memoryId, e) {
+  const d = e.detail;
+  if (!validId(d.deliveredMs) || d.deliveredMs >= appliedAt(e)) return false;
+  const refs = ['deliveryId', 'receiptId', 'deliverySignalId'].filter(k => d[k] !== undefined);
+  if (!refs.length) return true;
+  if (refs.length !== 1 || !validId(d[refs[0]])) return false;
+  if (d.deliverySignalId) {
+    const row = db.prepare(`SELECT payload_json FROM friction_signals WHERE id=? AND ts=? AND conversation_id=?
+      AND (workspace_hash=? OR workspace_hash='') AND signal_type IN ('memory_hit','memory_delivery')`)
+      .get(d.deliverySignalId, d.deliveredMs, e.conversationId, e.workspaceHash);
+    const payload = json(row?.payload_json);
+    const ids = payload.ids ?? payload.memoryIds;
+    return Array.isArray(ids) && ids.includes(memoryId);
+  }
+  const row = db.prepare(`SELECT ts,channel,event_type,detail_json FROM memory_events WHERE id=? AND memory_id=?
+    AND conversation_id=? AND (workspace_hash=? OR workspace_hash='')`).get(d.deliveryId || d.receiptId,
+    memoryId, e.conversationId, e.workspaceHash);
+  if (!row || e.channel && row.channel !== e.channel) return false;
+  const detail = json(row.detail_json);
+  if (detail.receiptConflict || (d.receiptId ? row.channel !== 'memory_get' || row.event_type !== 'related' ||
+      detail.source !== 'memory_get_receipt' || detail.confirmed !== true : row.event_type !== 'delivered')) return false;
+  return d.deliveredMs === (row.channel === 'memory_get' && detail.receiptMs >= row.ts ? detail.receiptMs : row.ts);
+}
 const appliedAt = e => validId(e.detail.actionMs) ? Math.min(e.ts, e.detail.actionMs) : e.ts;
 const sameScope = (a, b) => a.scope === b.scope && a.workspaceHash === b.workspaceHash;
 const applicable = (e, memory) => memory.scope === 'global' || e.workspaceHash === memory.workspaceHash;
@@ -76,13 +102,13 @@ function projections(db, now, verification, policy, scope) {
     }
     const local = events.filter(e => applicable(e, memory));
     const decision = evaluateMemoryHealth(memory, local, { now, policy, contentMs: window.contentMs });
-    const context = { ...window, events, local, decision, verification };
+    const context = { ...window, events, local, decision, verification, db };
     seen.set(memory.id, context);
     return context;
   };
 }
 
-function promotionFor(m, { revisions, undone, contentMs, local, decision, verification }) {
+function promotionFor(m, { revisions, undone, contentMs, local, decision, verification, db }) {
   const revision = revisions.findLast(r => {
     if (undone.has(r.id) || r.ts !== contentMs || !['update', 'review'].includes(r.action)) return false;
     const proof = json(r.evidence_json);
@@ -94,8 +120,7 @@ function promotionFor(m, { revisions, undone, contentMs, local, decision, verifi
   });
   // 在旧版本已送达、改写后才失败的操作，不能证明新内容已经送达且未能守住。
   const failed = revision ? local.filter(e => e.eventType === 'failed' && e.detail.source === 'attribution' &&
-    appliedAt(e) > revision.ts && (!e.detail.deliveredMs ||
-      e.detail.deliveredMs > revision.ts && e.detail.deliveredMs < appliedAt(e))) : [];
+    e.detail.deliveredMs > revision.ts && deliveryMatches(db, m.id, e)) : [];
   const failedSessions = distinct(failed);
   let reason = '';
   if (!soft(m) || [m.health, ...decision.conditions].some(x => ['conflicted', 'outdated'].includes(x))) {
@@ -131,7 +156,7 @@ export function checkReviewDuplicateInTx(db, memoryId, externalId, { dataDir, no
     const other = readMemorySnapshotInTx(db, externalId);
     const verification = readVerificationScope(db);
     return Boolean(native(m, now, verification) && soft(m) && active(other, now, verification) && sameScope(m, other) &&
-      normalized(m.body) && normalized(m.body) === normalized(other.body));
+      equivalent(m, other));
   } catch { return false; }
 }
 
@@ -142,12 +167,21 @@ function cause(m) {
     normalized(m.howToApply), [...m.hosts].sort()]);
 }
 
+// 同文不一定同用途。导入类别不是用户约束，不用它替代适用条件。
+function equivalent(m, other) {
+  return m.memoryType === other.memoryType && normalized(m.body) &&
+    ['body', 'howToApply', 'why'].every(k => normalized(m[k]) === normalized(other[k])) &&
+    JSON.stringify([...m.hosts].sort()) === JSON.stringify([...other.hosts].sort());
+}
+
 function expansionFor(m, peers, context) {
-  if (m.scope !== 'project_private' || !soft(m) || !normalized(m.body)) return [];
+  const conflicted = item => ['conflicted', 'outdated'].includes(item.health) ||
+    context(item).decision.conditions.some(c => ['conflicted', 'outdated'].includes(c));
+  if (m.scope !== 'project_private' || !soft(m) || !normalized(m.body) || conflicted(m)) return [];
   const found = [];
   for (const peer of peers) {
     if (peer.scope !== 'project_private' || cause(m) !== cause(peer) ||
-        peer.id !== m.id && sameScope(m, peer)) continue;
+        peer.id !== m.id && sameScope(m, peer) || conflicted(peer)) continue;
     for (const e of context(peer).events) {
       if (!counter(e) || e.detail.source !== 'attribution' || !project(e.workspaceHash) ||
           e.workspaceHash === m.workspaceHash || peer.id !== m.id && e.workspaceHash !== peer.workspaceHash ||
@@ -234,7 +268,7 @@ function proposals(m, examples, decision, promotion) {
       draftPayload: { memoryId: m.id, action: 'update', operation: 'rewrite', patch: { body: text }, reason }
     });
   }
-  if (distinct(examples) < 2 || !['lesson', 'feedback', 'user'].includes(m.memoryType)) return { candidates, calibration };
+  if (new Set(examples.map(e => e.conversationId)).size < 2 || !['lesson', 'feedback', 'user'].includes(m.memoryType)) return { candidates, calibration };
   const reason = why + (promotion.eligible
     ? '改写后仍有两个以上不同会话失守，请复核是否需要升档。'
     : '仅作后续升档建议。必须先改写，改写后仍有至少两个不同会话失守才可批准。');
@@ -341,12 +375,15 @@ function reviewTopic(m, peers, duplicates, context, now, guardRevision) {
   const promotion = promotionFor(m, ctx);
   const { candidates, calibration } = proposals(m, examples, decision, promotion);
   const targets = [...new Set(['memory_update', ...candidates.map(c => c.targetKind)])];
-  const related = local.filter(e => !['held', 'used'].includes(e.eventType) &&
-    (e.eventType !== 'delivered' || e.channel === 'context_reminder'));
+  // 展示正反两面的原件，取用不等于守住。各留独立窗口，防止高频提醒淹没低频反证。
+  const related = local.filter(e => e.eventType !== 'delivered' || e.channel === 'context_reminder');
   const evidence = related.slice(-4096);
+  const opposing = e => ['held', 'used', 'corrected', 'anchor_verified', 'guard_false_block'].includes(e.eventType);
+  const examplesBySide = [...evidence.filter(opposing).slice(-16), ...evidence.filter(e => !opposing(e)).slice(-32)]
+    .sort((a, b) => a.ts - b.ts || a.id - b.id);
   const snapshot = {
     memory: memorySummary(m), contentMs, operations, conditions, counts, promotion,
-    events: evidence.slice(-32).map(eventSummary), eventCount: related.length,
+    events: examplesBySide.map(eventSummary), eventCount: related.length,
     merge: merge.map(memorySummary), externalDuplicateIds: duplicates,
     expansion: expansionMeta(expansion), guardingIds: guards.map(g => g.id),
     ...(guards.length && { guardingRevisionIds: guards.map(g => g.revision) }), calibration, candidates
@@ -377,6 +414,25 @@ export function reviewEvidenceDigestInTx(db, { eventIds, snapshot, workspaceHash
       if (verification.excludes(row.workspace_hash, row.conversation_id) || verification.conversations.has(row.parent_conversation_id)) {
         throw new Error('验收记录不作为复审依据');
       }
+    }
+  }
+  // 原清单只能发现旧行被改写，无法发现出题后才补入的纠正、核实和相反结果。
+  // 仅登记本次裁决涉及的记忆，不把其他项目的原话或写权限带入主题。
+  if (snapshot.checkCounterEvidence) {
+    const sources = db.prepare('SELECT DISTINCT memory_id FROM memory_events WHERE id IN (SELECT value FROM json_each(?))')
+      .all(JSON.stringify(expansion?.eventIds || []));
+    const ids = new Set([snapshot.memory.id, ...snapshot.merge.map(m => m.id), ...sources.map(r => r.memory_id)]);
+    const excluded = readEvolveDeliveryConversationsInTx(db);
+    const rows = db.prepare(`SELECT id,workspace_hash,conversation_id,parent_conversation_id FROM memory_events
+      WHERE memory_id IN (SELECT value FROM json_each(?)) AND ts>=? AND event_type IN
+      ('corrected','held','anchor_broken','anchor_verified','guard_false_block','failed','missed','misdelivered')`);
+    for (const e of rows.iterate(JSON.stringify([...ids]), snapshot.contentMs)) {
+      if (!excluded.has(e.conversation_id) && !verification.excludes(e.workspace_hash, e.conversation_id) &&
+          !verification.conversations.has(e.parent_conversation_id)) events.add(e.id);
+    }
+    for (const { memory_id } of sources) {
+      const latest = db.prepare('SELECT MAX(id) AS id FROM memory_revisions WHERE memory_id=?').get(memory_id);
+      if (latest.id) revisions.add(latest.id);
     }
   }
   return memoryEvidenceDigestInTx(db, [...events], [...revisions]);
@@ -420,10 +476,11 @@ export function reviewMemories({
     const version = db.prepare('SELECT MAX(id) AS id FROM memory_revisions WHERE memory_id=?');
     const guardRevision = (guard, reminder) => establishedGuard(db, guard, reminder, contexts, { dataDir, now });
     for (const m of visible) {
-      const duplicates = external.filter(o => sameScope(m, o) && normalized(m.body) === normalized(o.body) &&
+      const duplicates = external.filter(o => sameScope(m, o) && equivalent(m, o) &&
         m.duplicateOf?.memoryId !== o.id).slice(0, 10).map(o => o.id);
       const topic = reviewTopic(m, groups.get(cause(m)), duplicates, contexts, now, guardRevision);
       if (topic) {
+        topic.snapshot.checkCounterEvidence = true;
         topic.snapshot.revisionIds = topic.memoryIds.map(id => version.get(id).id);
         topic.snapshot.evidenceDigest = reviewEvidenceDigestInTx(db, topic, verification);
         topics.push(topic);

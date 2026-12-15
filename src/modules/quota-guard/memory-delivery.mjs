@@ -11,6 +11,8 @@
  *   情境提醒每次调用有 8ms 预算，开局补注每个会话只算一次；全链路 Fail-Open，任何异常都不阻断宿主
  */
 
+import { evaluateCommandRetry } from './command-retry.mjs';
+import { classifyToolResult, pendingToolBatch, resultHeader, toolCallKey } from '../../core/tool-result.mjs';
 import { existsSync, realpathSync } from 'node:fs';
 import { assertManagedFile, readImportEnabledForDelivery } from '../../core/tiangong-home.mjs';
 import { externalReminderVersion, readExternalDeliveryIds } from '../../core/external-delivery-state.mjs';
@@ -389,6 +391,8 @@ function normalizeDeliveryState(raw) {
     startIds: ids(raw?.startIds),
     residentIds: ids(raw?.residentIds),
     reminded: ids(raw?.reminded),
+    retryHints: ids(raw?.retryHints).slice(-16),
+    reminderVersions: Object.fromEntries(Object.entries(raw?.reminderVersions || {}).slice(-MAX_STATE_IDS)),
     behaviorReminded: ids(raw?.behaviorReminded),
     pending: Array.isArray(raw?.pending) ? raw.pending.filter((p) => p && typeof p.text === 'string').slice(-MAX_PENDING_REMINDERS) : [],
     root: String(raw?.root || '')
@@ -512,7 +516,7 @@ export function computeSessionStartDelivery({ entries, isSubsession = false, tas
   const visible = entries.filter((e) => !res.resident.has(e.id) && !res.indexResident.has(e.id));
   const rendered = isSubsession
     ? renderSubSessionIndex(selectSubSessionEntries(visible, { taskText, canRunCommands: subagentCanRunCommands(typeName) }))
-    : renderSessionStartIndex(visible);
+    : renderSessionStartIndex(visible, { taskText });
   return { rendered, residentIds: Array.from(res.resident).map(String) };
 }
 
@@ -520,9 +524,18 @@ function evaluateSessionStart(payload, ctx, identity, scope) {
   const invNum = Number(payload?.invocationNum);
   if (!(invNum === 0)) return null;
   const entries = loadDeliverableEntries(scope, ctx);
-  // 没有任何可送达的记忆时不写状态（下次首轮调用再看），避免为每个会话落盘
-  if (entries.length === 0) return null;
   const initialSteps = Number(payload?.initialNumSteps);
+  if (!entries.length) {
+    // 冷索引只代表本次未取得条目，不证明没有约定。仅在用户明确要求沿用时说明查找边界。
+    if (!scope.hasWorkspace || identity.isSubsession || initialSteps > NEW_SESSION_MAX_INITIAL_STEPS ||
+        !/(?:按(?:照)?|沿用|遵循)(?:本|这个|该|当前)?(?:项目|工程|仓库)(?:平时|既有|现有|之前|已有|一贯)?的?(?:约定|口径|惯例|习惯|规范)/u.test(payload.lastUserInput)) return null;
+    const saved = patchDeliveryState(identity.conversationId, ctx, state => {
+      if (state.startAt) return false;
+      state.startAt = nowOf(ctx);
+      state.root = identity.rootConversationId;
+    });
+    return saved ? '【天工·约定查找】本次没有可展示的项目索引。只核对本项目说明和项目范围的 memory_search；查不到就按用户给出的缺省要求回应，未指定则说明缺口。不要猜测、枚举短词、翻查历史、插件源码或底层库。' : null;
+  }
   // 只在新会话首轮注入：已在运行的会话（插件中途启用、状态过期）不改其上下文
   if (Number.isFinite(initialSteps) && initialSteps > NEW_SESSION_MAX_INITIAL_STEPS) {
     patchDeliveryState(identity.conversationId, ctx, (s) => {
@@ -537,7 +550,7 @@ function evaluateSessionStart(payload, ctx, identity, scope) {
   const { rendered, residentIds } = computeSessionStartDelivery({
     entries,
     isSubsession: identity.isSubsession,
-    taskText: String(brief?.taskText || ''),
+    taskText: String((identity.isSubsession ? brief?.taskText : payload.lastUserInput) || ''),
     typeName: String(brief?.typeName || ''),
     residency
   });
@@ -846,9 +859,45 @@ function scoreKeywordMatches(payload, candidates, overBudget, bump) {
   return true;
 }
 
-function evaluateContextReminders(payload, ctx, scope, state, overBudget, entries = loadDeliverableEntries(scope, ctx)) {
+// 普通提醒只对同一有效内容去重。旧状态无版本时保持原有的重发放行承诺。
+function alreadyReminded(state, entry, skip) {
+  const key = String(entry.id);
+  if (!skip.has(key)) return false;
+  const prior = state.reminderVersions[key];
+  return !prior || !entry.updatedMs || entry.updatedMs <= prior || state.residentIds.includes(key);
+}
+
+function markReminded(state, entries) {
+  state.reminded = addIds(state.reminded, entries.map(e => e.id));
+  for (const e of entries) state.reminderVersions[e.id] = e.updatedMs;
+}
+
+// 只抑制非阻断的重复正文，不把请求、截断或编号引用算成已读，不跳过执行前守卫。
+function fullTextSeen(entries, entry, block) {
+  const detail = block.slice(block.indexOf('\n') + 1).trim();
+  if (!detail || detail === block || detail.includes('…')) return false;
+  let batch = pendingToolBatch([]);
+  for (const row of entries) {
+    if (row.type === 'PLANNER_RESPONSE') {
+      batch = pendingToolBatch((row.tool_calls || []).map(tc => ({
+        callKey: toolCallKey(tc?.id ?? tc?.tool_call_id ?? tc?.toolCallId),
+        read: /^(?:mcp_tiangong_tiangong_)?memory_get$/i.test(tc?.name) &&
+          Array.isArray(tc.args?.ids) && tc.args.ids.includes(entry.id)
+      })));
+    } else if (row.type === 'GENERIC') {
+      const call = batch.take(row);
+      if (!call?.read || batch.remaining.has(call) || classifyToolResult(row) !== 'completed' || row.truncated_fields?.includes?.('content')) continue;
+      const { body } = resultHeader(row.content);
+      if (body.split(/\r?\n\r?\n(?=#\d+ \[)/).some(text => text.startsWith('#' + entry.id + ' [') &&
+          ('\n' + text + '\n').includes('\n' + detail + '\n'))) return true;
+    } else if (row.type === 'TRANSCRIPT_GAP') batch = pendingToolBatch([]);
+  }
+  return false;
+}
+
+function evaluateContextReminders(payload, ctx, scope, state, overBudget, entries, turn) {
   const skip = new Set([...state.reminded, ...state.residentIds]);
-  const candidates = entries.filter((e) => e.tier === 'T2' && !skip.has(String(e.id)));
+  const candidates = entries.filter((e) => e.tier === 'T2' && !alreadyReminded(state, e, skip));
   if (candidates.length === 0 || overBudget()) return null;
 
   const invNum = Number(payload?.invocationNum);
@@ -868,7 +917,7 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
   if (Number.isFinite(invNum) && invNum >= 1) {
     const needTranscript = candidates.some((e) => e.errorCategories.length > 0 || e.errorHashes.length > 0 || e.pathGlobs.length > 0);
     if (needTranscript) {
-      const turnEntries = sliceCurrentTurnEntries(readInvocationTranscriptTail(payload, ctx?.appDataDir, MAX_TRANSCRIPT_TAIL_BYTES));
+      const turnEntries = turn();
       if (overBudget()) return null;
       if (turnEntries.length > 0) {
         // 1. 报错类别（执行后提醒，100 分；精确指纹加 20 分；只有指纹的旧记忆按指纹命中 100 分）
@@ -886,7 +935,16 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
             else if (fingerprintHit) bump(entry, 100, { kind: 'fingerprint', value: fingerprintHit });
           }
         }
-        if (candidates.some((e) => e.pathGlobs.length > 0) && !scorePathMatches(turnEntries, scope, candidates, overBudget, bump)) return null;
+        if (candidates.some(e => e.pathGlobs.length)) {
+          // 问现状、只读解释不是修改机会。仍保留面向查阅的约定，以及同轮已经动手的真实编辑。
+          const input = String(payload?.lastUserInput || '');
+          const readOnly = isQuestionMessage(input) || /只读|仅解释|不修改|只想了解/.test(input);
+          const writes = readOnly && turnEntries.some(row => row.type === 'PLANNER_RESPONSE' &&
+            row.tool_calls?.some(tc => extractMatchedPathsFromToolCall(tc.name, tc.args ?? tc.arguments ?? tc.input, () => true).hasWrite));
+          const applicable = readOnly && !writes ? candidates.filter(e =>
+            !/(?:更新|改造|编辑|修改|重构|编写)/.test(e.howToApply) || /阅读|查阅|分析|检查|查看|只读/.test(e.howToApply)) : candidates;
+          if (!scorePathMatches(turnEntries, scope, applicable, overBudget, bump)) return null;
+        }
       }
     }
   } else if (invNum === 0 && !scoreKeywordMatches(payload, candidates, overBudget, bump)) {
@@ -907,13 +965,14 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
   if (overBudget()) return null;
   return {
     text: [REMINDER_HEADER, ...blocks].join('\n\n'),
+    entries: picked.map((p) => p.entry),
     ids: picked.map((p) => p.entry.id),
     triggers: picked.map((p) => p.trigger)
   };
 }
 
 // 命令执行至提醒之间可能已关闭导入、删除来源或卸载。旧队列可能有重复编号或缺少去重标记。
-function preparePendingReminders(s, scope, ctx, overBudget, prepareStep) {
+function preparePendingReminders(s, scope, ctx, overBudget, prepareStep, turn) {
   const entries = loadDeliverableEntries(scope, ctx);
   const available = new Map(entries.filter(e => e.tier === 'T2').map(e => [String(e.id), e]));
   const { maxChars } = reminderSettings(ctx);
@@ -934,16 +993,18 @@ function preparePendingReminders(s, scope, ctx, overBudget, prepareStep) {
     if (p.trigger && (p.trigger.kind !== 'command' || !entry.commands.includes(p.trigger.value) ||
         !safeTrigger(entry, p.trigger.value))) continue;
     // 排队时只是占位。投递前按当前索引和正文重新渲染，旧队列也不能绕过暂停送达或删除。
-    texts.push(renderFullReminder(entry, p.trigger, maxChars));
+    const block = renderFullReminder(entry, p.trigger, maxChars);
     queued.add(key);
+    if (fullTextSeen(turn(), entry, block)) continue;
+    texts.push(block);
     deliveries.push({ ids, extra: { mode: 'after_tool', ...(p.trigger ? { trigger: p.trigger } : {}) } });
   }
   let step;
   if (texts.length) {
     step = prepareStep([REMINDER_HEADER, ...texts].join('\n\n'));
     if (!step || overBudget()) return null;
-    s.reminded = addIds(s.reminded, queued);
   }
+  markReminded(s, [...queued].map(key => available.get(key)));
   s.reminded = s.reminded.filter(id => !reserved.has(id) || queued.has(id));
   s.pending = [];
   return { entries, step, deliveries };
@@ -992,11 +1053,13 @@ function deliverPreInvocation(payload, ctx, opts, nowPerf, callStartedAt) {
   // 同一份会话快照上准备两组提醒。锁内只复核原件和最终预算，提交成功后才注入、记账。
   const steps = [];
   const deliveries = [];
+  let currentTurn;
+  const turn = () => currentTurn ??= sliceCurrentTurnEntries(readInvocationTranscriptTail(payload, ctx?.appDataDir, MAX_TRANSCRIPT_TAIL_BYTES));
   const saved = patchDeliveryState(identity.conversationId, ctx, (s) => {
     const hadPending = s.pending.length > 0;
     let entries;
     if (hadPending) {
-      const pending = preparePendingReminders(s, scope, ctx, overBudget, prepareStep);
+      const pending = preparePendingReminders(s, scope, ctx, overBudget, prepareStep, turn);
       if (!pending) return false;
       entries = pending.entries;
       if (pending.step) steps.push(pending.step);
@@ -1005,12 +1068,22 @@ function deliverPreInvocation(payload, ctx, opts, nowPerf, callStartedAt) {
 
     // 已有待送内容时留出最后四分之一给状态准备、取锁和复核，避免重载下的新候选一直挤掉队列。
     const stopMatching = steps.length ? () => overBudget(budgetMs * 0.75) : overBudget;
-    const reminder = !stopMatching() && evaluateContextReminders(payload, ctx, scope, s, stopMatching, entries);
-    if (!reminder) return hadPending;
+    entries ??= loadDeliverableEntries(scope, ctx);
+    const reminder = !stopMatching() && evaluateContextReminders(payload, ctx, scope, s, stopMatching, entries, turn);
+    if (!reminder) {
+      if (hadPending || !(Number(payload.invocationNum) >= 1) || stopMatching()) return hadPending;
+      const retry = evaluateCommandRetry(turn(), new Set(s.retryHints), payload.lastUserInput);
+      if (!retry || overBudget()) return false;
+      const hint = prepareStep(retry.text);
+      if (!hint || overBudget()) return false;
+      s.retryHints = [...s.retryHints.slice(-15), retry.key];
+      steps.push(hint);
+      return true;
+    }
     const step = prepareStep(reminder.text);
     if (!step || overBudget()) return false;
     steps.push(step);
-    s.reminded = addIds(s.reminded, reminder.ids);
+    markReminded(s, reminder.entries);
     reminder.ids.forEach((id, i) => {
       deliveries.push({ ids: [id], extra: reminder.triggers[i] ? { trigger: reminder.triggers[i] } : {} });
     });
@@ -1212,7 +1285,7 @@ function evaluateCommandReminder(payload, ctx, base, identity, scope, { silent =
   const skip = new Set([...state.reminded, ...state.residentIds]);
   const matched = [];
   for (const entry of loadDeliverableEntries(scope, ctx)) {
-    if (entry.tier !== 'T2' || entry.commands.length === 0 || skip.has(String(entry.id))) continue;
+    if (entry.tier !== 'T2' || entry.commands.length === 0 || alreadyReminded(state, entry, skip)) continue;
     const pattern = entry.commands.find((p) => matchCommandPattern(p, command) && safeTrigger(entry, p));
     if (pattern) matched.push({ entry, pattern });
   }
@@ -1223,7 +1296,7 @@ function evaluateCommandReminder(payload, ctx, base, identity, scope, { silent =
     const render = (m) => renderFullReminder(m.entry, { kind: 'command', value: m.pattern }, maxChars);
     const delivered = [...blocking, ...nonBlocking];
     const saved = patchDeliveryState(identity.conversationId, ctx, (s) => {
-      s.reminded = addIds(s.reminded, delivered.map((m) => m.entry.id));
+      markReminded(s, delivered.map(m => m.entry));
       for (const m of nonBlocking) {
         s.pending.push({
           text: render(m), ids: [m.entry.id], indexKey: scope.indexKey, trigger: { kind: 'command', value: m.pattern },

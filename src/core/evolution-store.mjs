@@ -2370,6 +2370,24 @@ export function createInboxProposalInTx(db, proposal, { inboxSoftCap = 100, now 
   return writeInboxProposal(proposal, { dbInTx: db, inboxSoftCap, now });
 }
 
+// 即时提案必须绑定出题时的原件与修订。不能仅按标题或编号，在用户确认旧稿后写到新版本上。
+export function memoryProposalBaseInTx(db, targetKind, workspaceHash, title, draft) {
+  const scope = { memory_private: 'project_private', memory_global: 'global', memory_stack: 'stack' }[targetKind];
+  const owner = scope && findMemoryUniqueKeyOwnerInTx(db, {
+    workspaceHash: scope === 'project_private' ? workspaceHash : '', scope, title: draft.title || title
+  });
+  const target = scope ? owner?.id : draft.memoryId;
+  const ids = new Set([target, ...(draft.supersedes || [])].filter(Boolean));
+  const revision = db.prepare('SELECT MAX(id) AS id FROM memory_revisions WHERE memory_id=?');
+  const basis = [...ids].map(id => {
+    const memory = readMemorySnapshotInTx(db, id);
+    if (!memory) return [id, null];
+    const { hitCount, lastHitMs, ...content } = memory;
+    return [id, revision.get(id).id, content];
+  });
+  return createHash('sha256').update(JSON.stringify([targetKind, workspaceHash, title, draft, target, basis])).digest('hex');
+}
+
 function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLocked, now }) {
   try {
     if (!dbInTx && shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
@@ -2426,6 +2444,18 @@ function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLoc
       if (verification.hashes.has(workspaceHash) || sources.some(cid => verification.conversations.has(cid))) {
         return { skipped: false, rejected: true, reason: 'verification_only' };
       }
+      if (!fromReport && (targetKind === 'memory_update' && Number.isSafeInteger(safeParseJsonObject(draftPayloadJson).memoryId) ||
+          inEvidence.routeKind && ['memory_private', 'memory_global', 'memory_stack'].includes(targetKind))) {
+        inEvidence.memoryBase = memoryProposalBaseInTx(db, targetKind, workspaceHash, title, JSON.parse(draftPayloadJson));
+        // 即时提案没有提炼报告。原件、草案、来源及会话都相同，不能反复打扰用户。
+        const rejected = db.prepare(`SELECT evidence_json FROM evolution_inbox WHERE dedupe_key=? AND status='rejected'
+          AND workspace_hash=? AND target_kind=? AND draft_payload_json=?`);
+        for (const prior of rejected.iterate(dedupeKey, workspaceHash, targetKind, draftPayloadJson)) {
+          const old = safeParseJsonObject(prior.evidence_json);
+          if (old.memoryBase === inEvidence.memoryBase && old.source === inEvidence.source &&
+              old.conversationId === inEvidence.conversationId) return { rejected: true, reason: 'unchanged_evidence' };
+        }
+      }
       const existing = db.prepare(
         "SELECT * FROM evolution_inbox WHERE dedupe_key = ? AND status = 'pending'"
       ).get(dedupeKey);
@@ -2437,7 +2467,7 @@ function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLoc
         const prior = safeParseJsonObject(existing.evidence_json);
         // 即时记忆的同名待审项只合并相同草案。改写提醒条件时不能沿用旧稿并回报成功。
         if (!fromReport && (inEvidence.routeKind || targetKind === 'memory_update') &&
-            existing.draft_payload_json !== draftPayloadJson) {
+            (existing.draft_payload_json !== draftPayloadJson || prior.memoryBase !== inEvidence.memoryBase)) {
           return { rejected: true, reason: 'dedupe_conflict' };
         }
         if ((prior.source === 'evolve_report') !== fromReport || (fromReport && prior.sourceKind !== inEvidence.sourceKind) ||

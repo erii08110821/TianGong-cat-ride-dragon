@@ -14,6 +14,7 @@ import {
   checkReviewDuplicateInTx, checkReviewExpansionInTx, checkReviewPromotionInTx, reviewMemories
 } from '../src/core/memory-review.mjs';
 import { exportEvolveRound } from '../src/core/evolve-round-export.mjs';
+import { markWorkspaceEvolveReviewed } from '../src/core/evolution-scan.mjs';
 import { resolveTiangongHomeForData, updateTiangongConfig } from '../src/core/tiangong-home.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 import {
@@ -103,6 +104,9 @@ test('复审只标注已启用的同域外部重复，跨项目反例不取得�
   assert.equal(duplicate(), false);
   assert.ok(updateTiangongConfig({ imports: { claude: { enabled: true } } }, home).ok);
   assert.ok(duplicate());
+  const exception = memory({ guidance, howToApply: '仅节假日使用', sourceType: 'external', externalRef: 'holiday.md',
+    sourceEvidence: { importer: 'claude' }, externalState: 'active' });
+  assert.equal(inspect(db => checkReviewDuplicateInTx(db, main, exception, ctx)), false);
   const enabled = topic(main);
   assert.deepEqual(enabled.snapshot.externalDuplicateIds, [external]);
   assert.ok(enabled.memoryIds.includes(external));
@@ -193,6 +197,52 @@ test('普通经验按校准门槛限制许可，明确纠正单独判断，报�
   assert.ok(second.ok, second.error);
   for (let i = 0; i < 21; i++) assert.ok(exportEvolveRound({ ...ctx, now: now + i * 1000 }).ok);
   assert.ok(existsSync(round.runDir), '不删除运行中的回合');
+});
+
+test('待判与剔除分账：保留项目原件且局部纠正不授权全局', t => {
+  const { ctx, hash } = fixture(t);
+  const signals = ['instruction', 'missing_conclusion'].map((category, i) => ({
+    uid: 'pending-' + i, signalType: 'user_feedback', workspaceHash: hash, conversationId: 'case-' + i,
+    ts: now - 50 + i, payload: { category, quote: '只在当前项目先给结论' }
+  }));
+  assert.equal(insertFrictionSignals(signals, ctx).inserted, 2);
+  const round = exportEvolveRound(ctx);
+  assert.equal(round.topics.length, 2);
+  assert.ok(round.topics.every(t => !t.allowedTargets.includes('memory_global')));
+  assert.ok(exportEvolveRound({ ...ctx, kind: 'global' }).topics.every(t => !t.allowedTargets.includes('memory_global')));
+  const { runId } = startEvolutionRun({ ...ctx, ...round });
+  assert.ok(attachEvolutionRun({ ...ctx, runId, conversationId: 'reviewer' }).ok);
+  const file = join(round.runDir, 'proposals.json');
+  const decisions = round.topics.map(({ topicKey }, i) => ({ topicKey, verdict: i ? 'discarded' : 'pending',
+    reason: i ? '一次性调整' : '存在另一个合理解释，缺业务验收' }));
+  writeFileSync(file, JSON.stringify({ runId, proposals: [], decisions }));
+  assert.equal(importEvolutionReport({ ...ctx, runId, file }).pending, 1);
+  assert.equal(getEvolutionReport({ ...ctx, runId }).report.summary.discarded, 1);
+  assert.equal(markWorkspaceEvolveReviewed({ ...ctx, ...round.review }).marked, 1);
+  assert.deepEqual(exportEvolveRound({ ...ctx, now: now + 1 }).topics.map(t => t.topicKey), [decisions[0].topicKey]);
+});
+
+test('升硬要求改写后的可核实送达和独立任务，展示正反两面', t => {
+  const { ctx, memory, event, topic } = fixture(t);
+  const id = memory();
+  assert.ok(updateMemoryContent(id, { body: '新条件' }, { ...ctx, now: now - 5000 }).ok);
+  const fail = (conversationId, detail, extra = {}) => event(id, 'failed', { conversationId, ...extra },
+    { command: 'python -c "print(\\"x\\")"', reportedExitCode: 1, ...detail });
+  fail('missing', {});
+  fail('lost', { deliveredMs: now - 500, deliveryId: 999999 });
+  const parent = { isSubsession: true, parentConversationId: 'parent' };
+  fail('one', { deliveredMs: now - 500 }, parent);
+  fail('two', { deliveredMs: now - 500 }, parent);
+  event(id, 'held');
+  event(id, 'used');
+  const snapshot = topic(id).snapshot;
+  assert.equal(snapshot.promotion.failedSessions, 1);
+  assert.equal(snapshot.promotion.eligible, false);
+  assert.ok(snapshot.events.some(e => e.eventType === 'held'));
+  assert.ok(snapshot.events.some(e => e.eventType === 'used'));
+  const deliveryId = event(id, 'delivered', { ts: now - 500, conversationId: 'independent' });
+  fail('independent', { deliveredMs: now - 500, deliveryId });
+  assert.ok(topic(id).snapshot.promotion.eligible);
 });
 
 test('复审双草案按具名报告一次提交收件箱，不把候选写成审批结果', t => {

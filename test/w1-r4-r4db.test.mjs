@@ -1,5 +1,6 @@
 /** W1 第四轮 · 首次打开、旧库迁移和归位。目录、用户文件、凭据及旧库全部为隔离夹具。 */
 import './helpers/isolate-tiangong-home.mjs';
+import { spyFsPaths } from './helpers/fs-spy.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -49,20 +50,16 @@ function deniedOpen(f) {
 }
 
 function intercept(method, run, hook) {
-  const original = fs[method];
   let fired = 0;
-  fs[method] = (...args) => {
-    if (hook(...args)) fired++;
-    return original(...args);
-  };
-  syncBuiltinESMExports();
+  const spy = spyFsPaths([], { observeAll(name, [path], args) {
+    if (name === method && hook(path, ...args.slice(1))) fired++;
+  } });
   try {
     const result = run();
     assert.equal(fired, 1, '时序探针须实际触发');
     return result;
   } finally {
-    fs[method] = original;
-    syncBuiltinESMExports();
+    spy.restore();
   }
 }
 

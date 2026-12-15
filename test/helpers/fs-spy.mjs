@@ -135,12 +135,13 @@ export function isWriteCall(fnName, args = []) {
 }
 
 /**
- * spyFsPaths(prefixes, { throwFor, observeAll, includeSqlite }) -> { calls: [{ fn, path, ms }], restore() }
+ * spyFsPaths(prefixes, { throwFor, observeAll, afterWriteFileSync, includeSqlite }) -> { calls: [{ fn, path, ms }], restore() }
+ * afterWriteFileSync(path) 在同步写入成功后、调用方继续执行前触发，用于模拟提交前的并发手改。
  * throwFor(fnName, path) 返回 Error 时抛出该错误（模拟权限、占用等读不到的情况）
  * observeAll(fnName, paths, args) 对每次调用（不论是否命中前缀）回调一次，抛错时中止该调用
  * includeSqlite 为 true 时 node:sqlite 的打开库文件、VACUUM INTO、ATTACH、backup() 同样记录（记录名 sqlite.*）
  */
-export function spyFsPaths(prefixes, { throwFor = null, observeAll = null, includeSqlite = false } = {}) {
+export function spyFsPaths(prefixes, { throwFor = null, observeAll = null, afterWriteFileSync = null, includeSqlite = false } = {}) {
   const keys = (Array.isArray(prefixes) ? prefixes : [prefixes]).filter(Boolean).map(normalizeKey);
   const calls = [];
   const originals = [];
@@ -177,15 +178,27 @@ export function spyFsPaths(prefixes, { throwFor = null, observeAll = null, inclu
       for (const p of hits) calls.push({ fn: label, path: p, ms });
     }
   };
+  // 原子写先排他打开，再对同一描述符写入。按打开路径注入故障，关闭时立刻解除映射，避免编号复用串到别的文件。
+  const opened = new Map();
+  const close = fs.closeSync;
+  originals.push([fs, 'closeSync', close]);
+  fs.closeSync = function (fd) {
+    opened.delete(fd);
+    return close.call(this, fd);
+  };
   const pathsOf = (label, args) => {
     const base = baseName(label);
     if (base === 'glob') return globPaths(args[0], args[1]);
-    const paths = [toPathString(args[0])];
+    const paths = [opened.get(args[0]) || toPathString(args[0])];
     if (TWO_PATH_FNS.has(base)) paths.push(toPathString(args[1]));
     return paths;
   };
   const makeSpy = (original, label) => function spied(...args) {
-    return invoke(label, pathsOf(label, args), args, () => original.apply(this, args));
+    const paths = pathsOf(label, args);
+    const result = invoke(label, paths, args, () => original.apply(this, args));
+    if (label === 'openSync' && paths[0]) opened.set(result, resolve(paths[0]));
+    if (label === 'writeFileSync' && paths[0]) afterWriteFileSync?.(paths[0]);
+    return result;
   };
   const wrap = (target, name, label) => {
     const original = target[name];

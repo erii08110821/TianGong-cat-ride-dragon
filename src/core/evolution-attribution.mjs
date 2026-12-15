@@ -3,6 +3,7 @@
  * 借用这条关联。送达另查实际账本，当前触发器能命中不等于当时已经送达。
  */
 import { join } from 'node:path';
+import { outputContract } from './memory-outcome.mjs';
 import { getAntigravityRoot, readConversationSummaries } from './antigravity-db.mjs';
 import { dispatchCandidateKey, readMemoryIndex, readMemorySnapshotInTx } from './evolution-store.mjs';
 import { hostAllows, matchCommandPattern } from './memory-delivery-format.mjs';
@@ -84,6 +85,7 @@ export function readScanMemories(db, { dataDir, wsHash, nowMs, snapshots }) {
       (snap.scope === 'global' || (snap.scope === 'stack' ? entry.scope === 'stack' : snap.workspaceHash === wsHash));
     (entry.versions ??= []).push({ ts: r.ts, id: r.id, valid, scope: snap.scope, category: snap.category,
       memoryType: snap.memoryType, topics: memoryTopics(snap.sourceEvidence), filePath: snap.filePath,
+      output: valid && snap.triggers.some(t => t.kind === 'command') ? outputContract(snap.body) : '',
       triggers: valid ? snap.triggers : [] });
   }
   // 明确的已采纳、已合并主题才建立关联。剔除、被改判的记录不产生关联。
@@ -127,6 +129,8 @@ export function triggersAt(memory, ts) {
     memory = { ...memory, triggers: version.triggers, topics: version.topics, category: version.category,
       memoryType: version.memoryType, filePath: version.filePath || '', ...triggerFields(version.triggers) };
   }
+  // 调用约定随修订变化，不能拿最新输出口径回判旧命令。
+  if (version?.output) memory = { ...memory, output: version.output };
   const available = t => !t.createdMs || t.createdMs <= ts ||
     ['fingerprint_signal', 'legacy_keywords', 'legacy_path_globs'].includes(t.evidence?.from) ||
     (t.createdMs === memory.legacyAt && ['error_signature', 'error_signature_text'].includes(t.evidence?.from));

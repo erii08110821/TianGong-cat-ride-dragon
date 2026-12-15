@@ -19,6 +19,7 @@ import {
   SUBSESSION_TITLE_CHARS,
   SUBSESSION_TOKEN_TARGET
 } from './evolution-contract.mjs';
+import { matchGlob } from './path-glob.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
 
 /**
@@ -28,8 +29,8 @@ export const HOST_SHELL_CATEGORY_RE = /(?:^|_)(?:powershell|pwsh|shell|cmd|bash)
 const MIN_RELEVANCE_SCORE = 2;
 const DEFAULT_REMINDER_MAX_CHARS = 1200;
 
-export const SESSION_START_HEADER = '【天工记忆索引】本会话可用的记忆（项目与全局）。用到时按编号 memory_get 取全文，发现不对或过时当场 memory_update / memory_forget 修订：';
-export const SUBAGENT_HEADER = '【天工记忆·与本任务相关】需要全文时按编号 memory_get 读取，发现不对或过时当场修订：';
+export const SESSION_START_HEADER = '【天工记忆索引】本会话可用的记忆（项目与全局）。按编号 memory_get 取所需全文，已给正文不重复取。当前明确要求优先，核对范围、例外和原件；冲突不明先列差异，不自行覆盖。查无项目约定不要猜测或反查其他项目、历史及插件内部：';
+export const SUBAGENT_HEADER = '【天工记忆·与本任务相关】按任务和范围取用，已给正文不重复取。冲突时报告差异，不自行覆盖：';
 export const DISPATCH_BRIEF_MARKER = '【天工记忆·派工补注】';
 export const DISPATCH_BRIEF_HEADER = `${DISPATCH_BRIEF_MARKER}与本任务相关的记忆。你不能调用 memory_* 工具：需要全文时用 read_file 读取所附文件；要记下的新经验写进回报，由主会话代记。`;
 
@@ -135,7 +136,8 @@ export function applicabilityOf(entry, { redact = false } = {}) {
 export function formatIndexLine(entry, { titleChars = Infinity, conditionChars = Infinity, filePath = '' } = {}) {
   const title = truncateChars(redactForDelivery(entry?.title || ''), titleChars);
   const cond = truncateChars(applicabilityOf(entry, { redact: true }), conditionChars);
-  const head = `#${entry?.id} [${entry?.memoryType || 'lesson'}] ${memoryReviewHint(entry)}${title}`;
+  const origin = entry?.sourceType === 'external' ? '【外部只读】' : entry?.scopeLabel || '';
+  const head = `#${entry?.id} [${entry?.memoryType || 'lesson'}] ${memoryReviewHint(entry)}${title}${origin}`;
   const line = cond ? `${head} — ${cond}` : head;
   return filePath ? `${line}（文件：${redactForDelivery(String(filePath).replace(/\\/g, '/'))}）` : line;
 }
@@ -145,13 +147,17 @@ export function formatIndexLine(entry, { titleChars = Infinity, conditionChars =
  * 最多 30 条且估算不超过 1800 token，未列出的条数写在末行。返回 null 表示没有可注入的记忆
  */
 export function renderSessionStartIndex(entries, {
+  taskText = '',
   header = SESSION_START_HEADER,
   maxLines = SESSION_START_MAX_LINES,
   tokenTarget = SESSION_START_TOKEN_TARGET,
   titleChars = SESSION_START_TITLE_CHARS,
   conditionChars = SESSION_START_CONDITION_CHARS
 } = {}) {
-  const sorted = (Array.isArray(entries) ? entries : []).filter(Boolean).slice().sort(compareForSessionStart);
+  const list = (Array.isArray(entries) ? entries : []).filter(Boolean);
+  const ranked = rankTaskEntries(list, taskText);
+  const sorted = ranked.sort((a, b) => Number(Boolean(b.entry.pinned)) - Number(Boolean(a.entry.pinned)) ||
+    compareTaskMatch(a, b) || compareForSessionStart(a.entry, b.entry)).map(s => s.entry);
   if (sorted.length === 0) return null;
 
   if (sorted.length <= maxLines) {
@@ -261,6 +267,34 @@ export function subagentCanRunCommands(typeName) {
  * 选出子会话精简版的条目（§6.1）：任务要执行命令时先保留最多 3 条宿主命令写法经验，其余名额给与任务文本相关的记忆
  * （同分时 lesson 与 feedback 优先）；合计不超过 8 条
  */
+function rankTaskEntries(entries, taskText) {
+  const text = String(taskText || '').slice(0, 4000);
+  const terms = extractRelevanceTerms(text);
+  // 题面中的相对路径只影响排序，不证明实际编辑，更不能据此记为遵守。
+  const editing = /(?:编辑|修改|写入|重构|变更|\b(?:edit|modify|write|refactor)\b)/i.test(text) &&
+    !/(?:只读|仅解释|不要(?:编辑|修改)|禁止(?:编辑|修改)|read.only)/i.test(text);
+  const paths = editing ? (text.match(/[a-z0-9_@.-]+(?:[\\/][a-z0-9_@.-]+)+/ig) || []).slice(0, 16) : [];
+  const counts = new Map();
+  const keyOf = entry => oneLine(entry.title).toLowerCase();
+  for (const entry of entries) counts.set(keyOf(entry), (counts.get(keyOf(entry)) || 0) + 1);
+  return entries.map(entry => {
+    const pathHit = paths.length && entry.pathGlobs?.some(glob => paths.some(path => matchGlob(glob, path)));
+    const scopeLabel = counts.get(keyOf(entry)) > 1
+      ? ({ project_private: '【项目私有】', project_shared: '【项目共享】', global: '【全局】', stack: '【技术栈】' })[entry.scope] : '';
+    return { entry: scopeLabel ? { ...entry, scopeLabel } : entry, score: scoreTaskRelevance(entry, text, terms) + (pathHit ? 8 : 0) };
+  });
+}
+
+function localPriority(entry) {
+  if (entry.sourceType === 'external' || entry.health === 'outdated') return 0;
+  return ['project_private', 'project_shared'].includes(entry.scope) ? 2 : 1;
+}
+
+function compareTaskMatch(a, b) {
+  const score = s => s.score >= MIN_RELEVANCE_SCORE ? s.score : 0;
+  return score(b) - score(a) || (score(a) ? localPriority(b.entry) - localPriority(a.entry) : 0);
+}
+
 export function selectSubSessionEntries(entries, {
   taskText = '',
   canRunCommands = true,
@@ -269,11 +303,12 @@ export function selectSubSessionEntries(entries, {
   maxCommandLessons = SUBSESSION_MAX_COMMAND_LESSONS
 } = {}) {
   const pool = (Array.isArray(entries) ? entries : []).filter((e) => e && hostAllows(e, host));
-  const terms = extractRelevanceTerms(taskText);
-  const scored = pool.map((entry) => ({ entry, score: scoreTaskRelevance(entry, taskText, terms) }));
+  const scored = rankTaskEntries(pool, taskText);
+  const readOnly = /(?:只读|仅解释|不运行命令|read.only)/i.test(taskText) &&
+    !/(?:执行|运行|\brun\b)\s*(?:node|python|pwsh|git|npm|rg)\b/i.test(taskText);
 
   const picked = new Map();
-  if (canRunCommands) {
+  if (canRunCommands && !readOnly) {
     const commandLessons = scored
       .filter((s) => isHostCommandLesson(s.entry, host))
       .sort((a, b) => (b.score - a.score) || compareForSessionStart(a.entry, b.entry))
@@ -283,12 +318,13 @@ export function selectSubSessionEntries(entries, {
   const typeRank = (e) => (e.memoryType === 'lesson' || e.memoryType === 'feedback' ? 0 : 1);
   const relevant = scored
     .filter((s) => s.score >= MIN_RELEVANCE_SCORE && !picked.has(s.entry.id))
-    .sort((a, b) => (b.score - a.score) || (typeRank(a.entry) - typeRank(b.entry)) || compareForSessionStart(a.entry, b.entry));
+    .sort((a, b) => compareTaskMatch(a, b) || (typeRank(a.entry) - typeRank(b.entry)) || compareForSessionStart(a.entry, b.entry));
   for (const s of relevant) {
     if (picked.size >= maxLines) break;
     picked.set(s.entry.id, { ...s, reason: 'relevant' });
   }
-  return Array.from(picked.values()).slice(0, maxLines);
+  // 先装入命中任务的约定，避免无关的通用经验耗尽派工字数。
+  return Array.from(picked.values()).sort(compareTaskMatch).slice(0, maxLines);
 }
 
 /**
@@ -358,7 +394,7 @@ export function renderReminderBlock(entry, full = {}, { trigger = null, maxChars
   return lines.join('\n');
 }
 
-export const REMINDER_HEADER = '【天工记忆提醒】以下记忆与刚才的情况相关，请对照执行（发现不对或过时当场 memory_update / memory_forget 修订）：';
+export const REMINDER_HEADER = '【天工记忆提醒】只采用与当前目标和操作相符的条件。不要把同条中的其他任务追加到本次交付；遵守用户指定的输出格式。冲突或过时时先核对来源和适用范围：';
 
 export function buildCommandDenyReason(blocks) {
   return [

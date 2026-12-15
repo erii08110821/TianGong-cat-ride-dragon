@@ -2,6 +2,22 @@
  * 单元测试共享辅助：构造符合 Antigravity 2.31 真实字段号的 Protobuf 夹具
  */
 
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+// 仅为合成宿主提供真实解码路径，测试不访问本机会话库。
+export function writeGenerationFixture(appDataDir, conversationId, models) {
+  const folder = join(appDataDir, 'conversations');
+  mkdirSync(folder, { recursive: true });
+  const db = new DatabaseSync(join(folder, conversationId + '.db'));
+  try {
+    db.exec('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); DELETE FROM gen_metadata');
+    const add = db.prepare('INSERT INTO gen_metadata VALUES (?, ?)');
+    models.forEach((modelName, i) => add.run(i, buildGenMetadataBlob({ modelName, outputTokens: 32 })));
+  } finally { db.close(); }
+}
+
 function encodeVarint(value) {
   let v = BigInt(value);
   const bytes = [];

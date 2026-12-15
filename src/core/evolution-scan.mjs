@@ -967,7 +967,7 @@ export function scanGlobalEvolution({
     for (const row of db.prepare(`
       SELECT r.workspace_hash, r.conversation_id, d.evidence_json FROM evolve_decisions d
       JOIN evolve_runs r ON d.run_id = r.id
-      WHERE r.kind = 'global' AND r.status = 'completed' AND d.created_ms >= ? AND json_valid(d.evidence_json)
+      WHERE r.kind = 'global' AND r.status = 'completed' AND d.verdict <> 'pending' AND d.created_ms >= ? AND json_valid(d.evidence_json)
     `).iterate(cutoffTs)) {
       if (excluded(row)) continue;
       const ids = JSON.parse(row.evidence_json)?.topic?.signalIds;
@@ -1123,6 +1123,18 @@ export function markWorkspaceEvolveReviewed({
             expiredIds = expiredIds.filter(id => ids.has(id));
             noiseIds = noiseIds.filter(id => ids.has(id));
           }
+          // 不能把待判当作剔除。后续同一线索有明确裁决后才可消费，旧票据重放仍按原语义幂等。
+          const unresolved = new Set();
+          const decisions = db.prepare(`SELECT d.verdict,d.evidence_json FROM evolve_decisions d JOIN evolve_runs r ON r.id=d.run_id
+            WHERE r.workspace_hash=? AND r.kind='semantic' AND r.status='completed' AND d.created_ms>=?
+            ORDER BY d.id`);
+          for (const row of decisions.iterate(wsHash, safeCutoffTs)) {
+            for (const id of JSON.parse(row.evidence_json)?.topic?.signalIds || []) {
+              if (row.verdict === 'pending') unresolved.add(id);
+              else unresolved.delete(id);
+            }
+          }
+          presentedIds = presentedIds.filter(id => !unresolved.has(id));
           // 采集器可在同一行补记后续失败交替，另一会话也可能刚编辑了同一文件。
           // 持有写事务后重验原票据及重算得到的噪声，不消费 scan 当时没展示过的有效证据。
           if (noiseIds.length) {

@@ -2469,27 +2469,6 @@ function buildSharedEntryExtras(extras) {
 }
 
 /**
- * 审批通过后归档被取代的记忆（仅限天工自己的记忆；修订历史保留原文）
- */
-function archiveSupersededMemories(ids, newId, { dataDir, now }) {
-  const out = [];
-  for (const rawId of Array.isArray(ids) ? ids : []) {
-    const id = Math.trunc(Number(rawId));
-    if (!Number.isInteger(id) || id <= 0 || id === newId) continue;
-    const res = applyMemoryPatch(id, { status: 'archived' }, {
-      reason: `被 #${newId} 取代`,
-      actor: 'approval',
-      source: 'approval'
-    }, { dataDir, now });
-    if (res.ok) out.push(id);
-  }
-  return out;
-}
-
-/**
- * 记忆修订 / 删除提案的落地：仓库共享经验同步改写 .tiangong/memory.json，其余作用域改写天工记忆文件
- */
-/**
  * 直接修订或删除一条天工记忆（审批落地与面板编辑共用）：仓库共享经验先改写仓库 .tiangong/memory.json（失败回滚），
  * 再写库、记忆文件与修订历史，最后重建受影响的送达索引。外部记忆只读
  * 返回 { ok, memoryId, memoryScope, action, revisionId, filePath?, rebuiltWorkspaces } 或 { ok: false, reason, error }
@@ -2862,7 +2841,7 @@ export function applyInboxProposalDecision({
 
     const upsertRes = materializeMemoryFile(null, {
       proposalId: proposal.id,
-      createOnly: fromReport,
+      createOnly: fromReport, supersedes: vd.supersedes,
       workspaceRoot: scope === 'project_private' && normalizedWsHash === memWsHash ? normalizedWsRoot : '',
       upsert: {
         workspaceHash: memWsHash,
@@ -2889,7 +2868,7 @@ export function applyInboxProposalDecision({
     if (scope === 'project_private' && memWsHash && normalizedWsRoot && normalizedWsHash === memWsHash) {
       recordWorkspaceMeta(memWsHash, { workspaceRoot: normalizedWsRoot, dataDir: resolvedDataDir, now: nowMs });
     }
-    const superseded = archiveSupersededMemories(vd.supersedes, upsertRes.id, { dataDir: resolvedDataDir, now: nowMs });
+    const superseded = upsertRes.superseded;
 
     const rebuildWsHash = scope === 'project_private'
       ? memWsHash

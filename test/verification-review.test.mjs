@@ -48,7 +48,7 @@ function fixture(t) {
   const event = (memoryId, workspaceHash, conversationId, extra = {}) => {
     const id = withEvolutionWriteTransaction(db => insertMemoryEventInTx(db, {
       memoryId, workspaceHash, conversationId, ts: now - 100, eventType: 'failed',
-      detail: { source: 'attribution', category: 'acted_before_answer' }, ...extra
+      detail: { source: 'attribution', category: 'acted_before_answer', deliveredMs: (extra.ts ?? now - 100) - 1 }, ...extra
     }), ctx).value;
     assert.ok(id);
     return id;
@@ -104,7 +104,8 @@ test('扩域按原件复核页外证据：登记后不能混入旧建议，普�
   const id = memory(ordinary);
   const excludedId = memory(sample);
   const proof = event(excludedId, sample, 'verified');
-  const retained = event(memory(other), other, 'retained');
+  const peer = memory(other);
+  const retained = event(peer, other, 'retained');
   const topic = () => reviewMemories({ ...ctx, workspaceHash: ordinary }).topics[0];
   const before = topic();
   const eligible = ids => inspect(db => checkReviewExpansionInTx(db, id, ids, ctx).eligible);
@@ -117,6 +118,10 @@ test('扩域按原件复核页外证据：登记后不能混入旧建议，普�
   assert.deepEqual(topic().snapshot.expansion.eventIds, [retained]);
   assert.throws(() => inspect(db => reviewEvidenceDigestInTx(db, before)));
   assert.equal(getProjectMemoryById(excludedId, ctx).status, 'active');
+  const independent = topic();
+  event(peer, other, 'correction', { eventType: 'corrected', ts: now - 1 });
+  assert.equal(eligible([retained]), false);
+  assert.notEqual(inspect(db => reviewEvidenceDigestInTx(db, independent)), independent.snapshot.evidenceDigest);
 });
 
 test('复审提案入箱后才登记：不能按原快照批准，仍可拒绝，正文不变', t => {

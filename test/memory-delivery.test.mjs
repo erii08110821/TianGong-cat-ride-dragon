@@ -716,6 +716,65 @@ test('W1R2-22 同类：报错类别与关键词的逐条比对同样在循环里
   assert.ok(kwReads <= 24, `关键词逐条比对时超预算即退出（读时钟 ${kwReads} 次）`);
 });
 
+test('无索引只在要求沿用项目约定的首轮限定查找范围，不虚报送达或断言没有约定', () => {
+  const env = createFixture();
+  const base = { conversationId: 'cold', rootConversationId: 'cold', workspacePaths: [env.workspaceRoot],
+    lastUserInput: '按这个项目平时的口径处理交接记录。', invocationNum: 0, initialNumSteps: 1 };
+  const ask = extra => injectedText(dispatchHookEvent('PreInvocation', { ...base, ...extra }, env.opts(Date.now())));
+  assert.equal(ask({ lastUserInput: '讨论下仓库的规范' }), '');
+  assert.equal(ask({ workspacePaths: [] }), '');
+  assert.equal(ask({ initialNumSteps: 40 }), '');
+  assert.equal(ask({ lastUserInput: '按本项目约定 #skip-memory' }), '');
+  assert.match(ask({}), /没有可展示的项目索引.*项目范围.*查不到.*插件源码/);
+  assert.equal(ask({}), '');
+  assert.equal(env.signals().length, 0);
+});
+
+test('同一路径询问现状只给查阅条件，实际编辑保留更新约定', () => {
+  const env = createFixture();
+  env.writeIndex(['在更新方案、改造模块时', '查阅方案时'].map((howToApply, i) =>
+    memoryEntry(71 + i, { tier: 'T2', pathGlobs: ['docs/*.md'], howToApply })));
+  const cid = 'conv-path-scope';
+  const path = join(env.workspaceRoot, 'docs', 'plan.md');
+  const entries = [{ type: 'USER_INPUT', content: '是否有这个功能？' },
+    { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', args: { Path: path } }] }];
+  const payload = { conversationId: cid, rootConversationId: cid, workspacePaths: [env.workspaceRoot],
+    lastUserInput: entries[0].content, invocationNum: 1, transcriptPath: env.writeTranscript(cid, entries) };
+  const first = injectedText(dispatchHookEvent('PreInvocation', payload, env.opts(Date.now())));
+  assert.match(first, /#72 /);
+  assert.doesNotMatch(first, /#71 /);
+  env.writeTranscript(cid, [...entries, { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'edit_file', args: { TargetFile: path } }] }]);
+  assert.match(injectedText(dispatchHookEvent('PreInvocation', { ...payload, invocationNum: 2 }, env.opts(Date.now()))), /#71 /);
+});
+
+test('同轮已核实的相同正文不再排队重复送达，错误或旧正文仍提醒，修订后重新判断', () => {
+  const env = createFixture();
+  const now = Date.now();
+  const entry = memoryEntry(87, { memoryType: 'project', tier: 'T2', commands: ['node verify.mjs'], keywords: ['验收约定'] });
+  env.writeIndex([entry]);
+  const base = { workspacePaths: [env.workspaceRoot], lastUserInput: '检查数据', invocationNum: 2 };
+  const toolCall = { name: 'run_command', args: { CommandLine: 'node verify.mjs' } };
+  for (const [i, status, body, expected] of [[1, 'DONE', entry.guidance, false], [2, 'ERROR', entry.guidance, true], [3, 'DONE', '旧正文', true]]) {
+    const cid = 'conv-body-' + i;
+    const transcriptPath = env.writeTranscript(cid, [
+      { type: 'USER_INPUT', content: '检查数据' },
+      { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'memory_get', args: { ids: [87] } }] },
+      { type: 'GENERIC', status, content: `#87 [project] 标题\n${body}\n适用条件：${entry.howToApply}` },
+      { type: 'PLANNER_RESPONSE', tool_calls: [toolCall] },
+      { type: 'GENERIC', status: 'DONE', content: 'Command exited with code 0.' }
+    ]);
+    const payload = { ...base, transcriptPath, conversationId: cid, rootConversationId: cid };
+    dispatchHookEvent('PreToolUse', { ...payload, toolCall }, env.opts(now));
+    const result = dispatchHookEvent('PreInvocation', payload, env.opts(now + 10));
+    assert.equal(injectedText(result).includes('#87 '), expected);
+  }
+  env.writeIndex([{ ...entry, guidance: '本轮新内容', updatedMs: entry.updatedMs + 1 }]);
+  clearMemoryIndexHookCache();
+  const next = dispatchHookEvent('PreInvocation', { ...base, conversationId: 'conv-body-3', rootConversationId: 'conv-body-3',
+    invocationNum: 0, initialNumSteps: 12, lastUserInput: '验收约定' }, env.opts(now + 1000));
+  assert.match(injectedText(next), /本轮新内容/);
+});
+
 test('情境提醒·命令（执行前）: 同会话首次命中拦截并给正确写法、重发放行；project 类改为下一次调用前的非阻断提醒；静默期不拦截', () => {
   const env = createFixture();
   const now = Date.parse('2026-12-12T07:00:00Z');

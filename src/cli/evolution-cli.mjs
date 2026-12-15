@@ -19,6 +19,7 @@ import {
   getEvolutionDecision, getEvolutionReport, importEvolutionReport, listEvolutionReports
 } from '../core/evolution-reports.mjs';
 import { getEvolveRunsRoot } from '../core/evolve-workspace.mjs';
+import { learningEvidence } from '../core/learning-evidence.mjs';
 import { reviewMemories } from '../core/memory-review.mjs';
 import { readEvolutionPolicy } from '../core/evolution-policy.mjs';
 import { requirePlainPath } from '../core/secret-scan.mjs';
@@ -261,6 +262,7 @@ function emitUsage(writeOut) {
     '  report            [--workspace <abs>] [--before-id <回合编号>] [--limit 30] [--data-dir <dir>] [--json]',
     '  report            (--run-id <回合编号> | --decision-id <判断编号>) [--data-dir <dir>] [--json]',
     '  isolate-verification --workspace <abs> --yes [--data-dir <dir>] [--json] 将独立验收工程的历史及后续证据排除出正式学习，保留审计',
+    '  learning          --workspace <abs> --memory <编号> [--since-days 7] [--app-data-dir <dir>] [--data-dir <dir>] [--json] 只读核对命令与编辑机会、送达、尝试和输出',
     '  review-memories   [--workspace <abs>] [--data-dir <dir>] [--json]  只读复审线索与建议，不发起会话或写入提案',
     '  mark-reviewed     --workspace <abs> --until-id <n> --cutoff-ts <ms> [--batch-id <批次编号>] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
     '  list              --workspace <abs> [--status pending] [--data-dir <dir>] [--json]',
@@ -401,8 +403,15 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
     if (unsafeMemoryPath(dataDir)) throw new Error('数据目录含疑似凭据，已取消操作');
     const appRoot = flags['app-data-dir'] || opts?.appDataDir;
     const appDataDir = typeof appRoot === 'string' && appRoot.trim() ? resolve(appRoot.trim()) : undefined;
-    if (['scan', 'evidence', 'mark-reviewed'].includes(command) && appDataDir && unsafeMemoryPath(appDataDir)) {
+    if (['scan', 'evidence', 'learning', 'mark-reviewed', 'import-proposals'].includes(command) && appDataDir && unsafeMemoryPath(appDataDir)) {
       throw new Error('会话目录含疑似凭据，已取消操作');
+    }
+    if (command === 'learning') {
+      const { wsHash } = resolveRequiredWorkspace(flags);
+      const result = learningEvidence({ dataDir, appDataDir, wsHash, memoryId: positiveId(flags.memory),
+        sinceDays: parseSinceDaysFlag(flags), now: nowMs });
+      emitJson(writeOut, result);
+      return result.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
     }
     if (command === 'scan') {
       const { normRoot } = resolveRequiredWorkspace(flags);
@@ -531,7 +540,7 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
       const inboxSoftCap = Number(settings?.modules?.quotaGuard?.evolution?.inboxSoftCap) || 100;
       if (flags['run-id']) {
         const result = importEvolutionReport({
-          dataDir, now: nowMs, inboxSoftCap, file: flags.file, runId: positiveId(flags['run-id']),
+          dataDir, appDataDir, now: nowMs, inboxSoftCap, file: flags.file, runId: positiveId(flags['run-id']),
           workspaceHash: flags.workspace ? resolveRequiredWorkspace(flags).wsHash : undefined
         });
         emitJson(writeOut, result);

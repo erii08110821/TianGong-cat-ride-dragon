@@ -11,6 +11,11 @@ import { join } from 'node:path';
 if (!globalThis.__tiangongTestHomeIsolated) {
   globalThis.__tiangongTestHomeIsolated = true;
   const home = mkdtempSync(join(tmpdir(), 'tg-test-home-'));
+  // 未显式传 appDataDir 的宿主兜底也必须在本测试进程内。否则空回调可能扫描真实 AG 会话。
+  const profile = join(home, 'profile');
+  process.env.HOME = profile;
+  process.env.USERPROFILE = profile;
+  process.env.PLUGIN_DATA = join(profile, '.gemini', 'antigravity', 'plugin_data', 'tiangong');
   process.env.TIANGONG_HOME = home;
   process.env.TIANGONG_HOME_PER_DATA_DIR = '1';
   process.env.CLAUDE_CONFIG_DIR = join(home, 'no-claude-config');

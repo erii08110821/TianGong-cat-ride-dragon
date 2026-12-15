@@ -11,6 +11,8 @@ import { hostAllows, renderReminderBlock } from '../../core/memory-delivery-form
 import { getStatePath, updateStateKey } from '../../core/state.mjs';
 import { assertManagedFile } from '../../core/tiangong-home.mjs';
 
+import { guardCorrection } from './command-retry.mjs';
+
 const PASS_TTL_MS = 10 * 60_000;
 const MAX_PENDING = 32;
 const MAX_WARNED = 400;
@@ -19,22 +21,13 @@ const SIGNAL_LOCK_BUDGET_MS = 60;
 const digest = value => createHash('sha256').update(value).digest('hex');
 const validId = id => isSafeConversationId(id) && id === safeSignalIdentifier(id);
 
-function correction(pattern) {
-  if (pattern === 'git && :assign') return '把赋值拆到新语句，确认上一条 Git 命令成功后再取结果。';
-  if (pattern === 'node -e :unchecked_read') return '先确认工作目录和目标文件是否存在，再读取文件并处理读取异常。';
-  if (pattern === 'node :variable_redirect') return '先展开并核对输出路径，确认目录存在，再将结果写入文件。';
-  if (pattern === 'pnpm :chained_dir') return '先核对各个 --dir 目录，给路径加引号，分开执行并逐一检查退出码。';
-  if (pattern === 'rg :escaped_quote') return '用单引号包住搜索表达式，或把模式写入文件后用 -f 读取。';
-  return '将内联代码保存为独立的脚本文件，再用对应解释器执行。';
-}
-
 function blockReason(blocks, ticket, base) {
   const deny = blocks.some(item => item.guard.mode === 'deny');
   const lines = ['【天工命令守卫·' + (deny ? 'deny' : 'warn') + '】本次 run_command 已拦截。'];
   for (const { entry, patterns } of blocks) {
     // 不从来自旧索引的任意文件路径取全文。各段文字在 renderReminderBlock 中先脱敏再截断。
     lines.push(renderReminderBlock(entry, { body: entry.bodyFull || entry.guidance }, { maxChars: 400 }));
-    for (const guidance of new Set(patterns.map(correction))) lines.push(guidance);
+    for (const guidance of new Set(patterns.map(guardCorrection))) lines.push(guidance);
   }
   if (base.reason) lines.push(base.reason);
   lines.push(deny ? '请按上面的写法改写，直接重发仍会拦截。' : '请改写后再执行，warn 在本会话只提醒一次。');

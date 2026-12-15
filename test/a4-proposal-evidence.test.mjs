@@ -91,6 +91,43 @@ for (const change of ['原事件证伪', '原事件缺失', '事件内容变化'
   });
 }
 
+test('同证据换标题重提不入箱；新增独立反例后允许重提', t => {
+  const { ctx, id, hash, rewrite, guard, decide } = review(t);
+  assert.ok(decide(rewrite, 'rejected').ok);
+  assert.ok(decide(guard, 'rejected').ok);
+  function submit(name) {
+    const [topic] = reviewMemories(ctx).topics;
+    const runDir = join(getEvolveRunsRoot(ctx), name);
+    mkdirSync(runDir, { recursive: true });
+    const { runId } = startEvolutionRun({ ...ctx, runDir, kind: 'review', topics: [topic] });
+    assert.ok(attachEvolutionRun({ ...ctx, runId, conversationId: name }).ok);
+    const file = join(runDir, 'proposals.json');
+    writeFileSync(file, JSON.stringify({ runId, proposals: topic.snapshot.candidates.map(p => ({ ...p, title: p.title + name })),
+      decisions: [{ topicKey: topic.topicKey, verdict: 'accepted', reason: '重新核对', proposalIndexes: [0, 1] }] }));
+    return importEvolutionReport({ ...ctx, runId, file });
+  }
+  const duplicate = submit('same');
+  assert.ok(duplicate.ok && duplicate.accepted === 0 && duplicate.pending === 1);
+  assert.equal(listInboxProposals({ ...ctx, status: 'pending' }).length, 0);
+  assert.equal(recordMemoryEvents([{ memoryId: id, workspaceHash: hash, ts: ctx.now - 1, conversationId: 'new-session',
+    eventType: 'failed', detail: { source: 'attribution', deliveredMs: ctx.now - 10, reportedExitCode: 1 } }], ctx).inserted, 1);
+  assert.equal(submit('independent').accepted, 2);
+});
+
+for (const change of ['新增纠正', '提案草案变化']) test('入箱后复核：' + change, t => {
+  const { ctx, id, hash, rewrite, decide, inbox, write } = review(t);
+  if (change === '新增纠正') {
+    assert.equal(recordMemoryEvents([{ memoryId: id, workspaceHash: hash, ts: ctx.now - 1, conversationId: 'new-user',
+      eventType: 'corrected', detail: { source: 'attribution', quote: '只在周末生效' } }], ctx).inserted, 1);
+  } else {
+    write(db => db.prepare(`UPDATE evolution_inbox SET draft_payload_json=json_set(draft_payload_json,'$.patch.body',?)
+      WHERE id=?`).run('不是原提案', rewrite));
+  }
+  assert.equal(decide(rewrite).ok, false);
+  assert.equal(inbox(rewrite).status, 'pending');
+  assert.equal(getProjectMemoryById(id, ctx).guidance, '先核对命令和引号');
+});
+
 test('出题后、登记前失效的事件不能按新内容补签原主题', t => {
   const { ctx, topic, correct } = review(t);
   correct();

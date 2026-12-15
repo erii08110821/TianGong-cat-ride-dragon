@@ -21,6 +21,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { sameTempFile, sameTempObject, tempOwner } from './managed-temp.mjs';
 
 const RETRYABLE_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 // 空锁的宽限期：取锁进程创建锁文件后立即写入内容，超过这个时间仍为空即视为崩溃残留
@@ -74,10 +75,21 @@ export function readFileSyncWithRetry(targetPath, { encoding = 'utf8', maxRetrie
  * 带 Windows 瞬态锁重试的同步追加写入
  */
 export function appendFileSyncWithRetry(targetPath, content, { maxRetries = 6 } = {}) {
-  mkdirSync(dirname(targetPath), { recursive: true });
+  const owner = tempOwner(targetPath);
+  if (!owner) mkdirSync(dirname(targetPath), { recursive: true });
   const isBinary = Buffer.isBuffer(content) || content instanceof Uint8Array;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
+      if (owner) {
+        const prior = owner.verifyFile(targetPath);
+        const fd = openSync(targetPath, prior ? 'a' : 'ax', 0o600);
+        try {
+          if (prior && !sameTempFile(fstatSync(fd, { bigint: true }), prior)) throw new Error('临时日志已变化');
+          appendFileSync(fd, content);
+          owner.record(targetPath, fstatSync(fd, { bigint: true }));
+        } finally { closeSync(fd); }
+        return;
+      }
       if (isBinary) {
         appendFileSync(targetPath, content);
       } else {
@@ -208,6 +220,8 @@ function handleLockConflict(err, lockPath, staleMs, deadline, permissionStreak) 
 export function withFileLockSync(lockPath, fn, { timeoutMs = 1500, staleMs = 15000 } = {}) {
   // 限时送达通常已有状态目录且锁不存在。省去重复建目录与正常缺锁的异常构造。
   const parent = dirname(lockPath);
+  const owner = tempOwner(lockPath);
+  if (owner?.verifyFile(lockPath)) throw lockUnusableError(lockPath, '临时锁已占用');
   const dir = timeoutMs === 0 && lstatSync(parent, { throwIfNoEntry: false });
   if (!dir) mkdirSync(parent, { recursive: true });
   else if (!dir.isDirectory() || dir.isSymbolicLink()) throw lockUnusableError(lockPath, '父目录不可用');
@@ -224,6 +238,7 @@ export function withFileLockSync(lockPath, fn, { timeoutMs = 1500, staleMs = 150
     try {
       fd = openSync(lockPath, 'wx');
     } catch (err) {
+      if (owner) throw err; // 隔离任务不应竞争锁，不能接管或回收意外出现的锁。
       permissionStreak = handleLockConflict(err, lockPath, staleMs, deadline, permissionStreak);
       continue;
     }
@@ -232,6 +247,7 @@ export function withFileLockSync(lockPath, fn, { timeoutMs = 1500, staleMs = 150
       // 锁记录只含 ASCII 数字、十六进制和固定键名。直接写入已排他打开的描述符，短写视为失败。
       record = JSON.stringify({ pid: process.pid, nonce, at: Date.now() });
       if (writeSync(fd, record) !== record.length) throw new Error('文件锁写入不完整');
+      owner?.record(lockPath, fstatSync(fd, { bigint: true }));
       // 创建后若长暂停，空锁可能已被回收，或有回收者已做完删除前最后一次检查。
       // 先排除在途回收，再确认路径仍为自己所有。正常短写入不增加文件系统调用。
       if (Date.now() - started >= EMPTY_LOCK_GRACE_MS &&
@@ -269,6 +285,11 @@ export function withFileLockSync(lockPath, fn, { timeoutMs = 1500, staleMs = 150
 }
 
 function releaseFileLock(lockPath, nonce) {
+  const owner = tempOwner(lockPath);
+  if (owner) {
+    try { owner.remove(lockPath); } catch { /* 保留失证现场，任务收口时再次核验 */ }
+    return;
+  }
   // 活 PID 不按时间回收，避免一次瞬态异常让长驻进程留下锁。重试不等待，每次重新验明身份。
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
@@ -289,24 +310,41 @@ function releaseFileLock(lockPath, nonce) {
  * beforeReplace 在临时文件写好后、每次改名前调用，供用户文件核对原版本。抛错即停止，不替换目标。
  */
 export function atomicWriteFileSync(targetPath, content, { maxRetries = 6, beforeReplace, stageDir } = {}) {
-  mkdirSync(dirname(targetPath), { recursive: true });
-  const suffix = `${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`;
+  const owner = tempOwner(targetPath);
+  if (owner) owner.verifyFile(targetPath);
+  else mkdirSync(dirname(targetPath), { recursive: true });
+  const suffix = `${process.pid}.${Date.now()}.${randomBytes(12).toString('hex')}`;
   // 技能的临时字节暂存在同卷的管理目录，进程中止时不会被宿主当作目录附件。
   const base = stageDir ? join(stageDir, basename(targetPath)) : targetPath;
   const tmpPath = `${base}.${suffix}.tmp`;
-  const isBinary = Buffer.isBuffer(content) || content instanceof Uint8Array;
-
+  const folder = dirname(tmpPath);
+  const directory = lstatSync(folder, { bigint: true });
+  if (!directory.isDirectory() || !directory.ino) throw new Error('无法核实临时文件目录');
+  let created;
+  function verifyStage() {
+    if (!sameTempObject(lstatSync(folder, { bigint: true }), directory) ||
+        !sameTempFile(lstatSync(tmpPath, { bigint: true }), created)) throw new Error('临时文件已变化，已保留');
+  }
   try {
-    if (isBinary) {
-      writeFileSync(tmpPath, content);
-    } else {
-      writeFileSync(tmpPath, content, 'utf8');
-    }
+    const fd = openSync(tmpPath, 'wx', owner ? 0o600 : 0o666);
+    try {
+      writeFileSync(fd, content);
+      created = fstatSync(fd, { bigint: true });
+    } catch (err) {
+      // 排他创建后首次写就可能失败。仅回收仍为空的原对象；部分写入的字节无法核实，保留现场。
+      try {
+        const empty = fstatSync(fd, { bigint: true });
+        if (empty.size === 0n) created = empty;
+      } catch { /* 无法确认身份，保留原错误 */ }
+      throw err;
+    } finally { closeSync(fd); }
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       beforeReplace?.(targetPath);
+      owner?.verifyFile(targetPath);
+      verifyStage();
       try {
         renameSync(tmpPath, targetPath);
-        return;
+        break;
       } catch (err) {
         // 目标位置被目录占用时改名报 EPERM，等多久都不会变好：不再退避重试（钩子路径不空等约 250 ms）
         if (attempt < maxRetries && RETRYABLE_CODES.has(err?.code) && !isDirectoryPath(targetPath)) {
@@ -317,7 +355,13 @@ export function atomicWriteFileSync(targetPath, content, { maxRetries = 6, befor
       }
     }
   } catch (err) {
-    try { unlinkSync(tmpPath); } catch { /* 清理失败忽略 */ }
+    try {
+      if (created) {
+        verifyStage();
+        unlinkSync(tmpPath);
+      }
+    } catch { /* 失证、被替换或清理失败均保留，不掩盖原始异常 */ }
     throw err;
   }
+  owner?.record(targetPath, created);
 }

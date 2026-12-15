@@ -36,6 +36,7 @@ import {
   validateMemorySaveInput
 } from '../src/core/memory-routing.mjs';
 import {
+  applyMemoryPatch,
   forgetMemory,
   getMemories,
   reconcileMemoryFiles,
@@ -418,6 +419,75 @@ test('记忆文件对账：手工修改回写索引并记修订、手工删除�
   assert.equal(readFileSync(join(dir, 'MEMORY.md'), 'utf8').includes('甲'), false);
   assert.ok(readdirSync(dir).includes('MEMORY.md'));
   assert.ok(existsSync(getEvolutionDbPath(env.dataDir)));
+});
+
+test('即时取代按组撤销，旧修订不能覆盖人工决定，同名不同用途不能覆盖', () => {
+  const { dataDir, ws } = makeEnv();
+  const ctx = { dataDir };
+  const base = { workspaceRoot: ws, type: 'lesson', title: '约定', body: '先核对参数', why: '防止转义', howToApply: '运行脚本前' };
+  const a = saveMemory(base, ctx);
+  const b = saveMemory({ ...base, title: '新约定', supersedes: [a.id] }, ctx);
+  const row = id => listProjectMemories({ dataDir, ids: [id] })[0];
+  assert.equal(row(a.id).status, 'archived');
+  assert.equal(saveMemory(base, ctx).code, 'CONFLICT');
+  assert.ok(rollbackMemoryRevision(b.revisionId, ctx).ok);
+  assert.equal(row(a.id).status, 'active');
+  assert.equal(row(b.id), undefined);
+  assert.equal(saveMemory({ ...base, type: 'project', body: '周末轮班', howToApply: '周末交接' }, ctx).code, 'CONFLICT');
+  const change = updateMemory({ id: a.id, body: '变更参数', reason: '修订范围' }, ctx);
+  assert.ok(applyMemoryPatch(a.id, { body: '人工决定' }, { actor: 'panel' }, ctx).ok);
+  assert.equal(rollbackMemoryRevision(change.revisionId, ctx).code, 'CONFLICT');
+  assert.equal(row(a.id).guidance, '人工决定');
+});
+
+test('即时全局提案驳回后原样重发不入箱，有新会话原件仍只入箱', () => {
+  const { dataDir } = makeEnv();
+  const ctx = { dataDir, conversationId: 'source' };
+  const input = { type: 'user', title: '格式', body: '使用中文', scope: 'global' };
+  const first = saveMemory(input, ctx);
+  assert.ok(applyInboxProposalDecision({ dataDir, proposalId: first.proposalId, decision: 'rejected' }).ok);
+  assert.equal(saveMemory(input, ctx).code, 'CONFLICT');
+  assert.equal(listInboxProposals({ dataDir, status: 'pending' }).length, 0);
+  assert.equal(saveMemory(input, { ...ctx, conversationId: 'another' }).governance, 'inbox');
+  assert.equal(listProjectMemories(ctx).length, 0);
+});
+
+test('全局提案跨项目取代时整组不写；同域提案仍可审批并整组撤销', () => {
+  const { dataDir, ws } = makeEnv();
+  const ctx = { dataDir };
+  const proposal = { type: 'user', title: '格式', body: '使用中文', scope: 'global' };
+  const approve = p => applyInboxProposalDecision({ dataDir, proposalId: p.proposalId, decision: 'approved' });
+  const old = saveMemory({ workspaceRoot: ws, type: 'project', title: '本地决定', body: '单独保留', why: '例外', howToApply: '项目内' }, ctx);
+  assert.equal(approve(saveMemory({ ...proposal, title: '错误范围', supersedes: [old.id] }, ctx)).ok, false);
+  assert.equal(listProjectMemories({ dataDir, ids: [old.id] })[0].status, 'active');
+  assert.equal(listProjectMemories(ctx).length, 1);
+  const first = approve(saveMemory(proposal, ctx));
+  const next = approve(saveMemory({ ...proposal, title: '新格式', supersedes: [first.memoryId] }, ctx));
+  assert.ok(next.ok);
+  const [retire] = listMemoryRevisions(first.memoryId, ctx);
+  assert.ok(rollbackMemoryRevision(retire.id, ctx).ok);
+  assert.equal(listProjectMemories({ dataDir, ids: [first.memoryId] })[0].status, 'active');
+  assert.equal(listProjectMemories({ dataDir, ids: [next.memoryId] }).length, 0);
+});
+
+for (const action of ['update', 'forget', 'sameTitle']) test('全局审批核对人工修订并保留待审原件：' + action, () => {
+  const { dataDir } = makeEnv();
+  const ctx = { dataDir };
+  const proposal = { type: 'user', title: '项目文风', body: '中文回复', scope: 'global' };
+  const approve = p => applyInboxProposalDecision({ dataDir, proposalId: p.proposalId, decision: 'approved' });
+  const { memoryId: id } = approve(saveMemory(proposal, ctx));
+  const input = { id, reason: '修改偏好' };
+  const propose = () => action === 'forget' ? forgetMemory(input, ctx) : action === 'update'
+    ? updateMemory({ ...input, body: '拟议变更' }, ctx) : saveMemory({ ...proposal, body: '拟议变更' }, ctx);
+  const pending = propose();
+  assert.ok(pending.ok);
+  assert.ok(applyMemoryPatch(id, { body: '人工决定' }, { actor: 'panel' }, ctx).ok);
+  assert.equal(propose().code, 'CONFLICT');
+  assert.equal(approve(pending).ok, false);
+  assert.equal(listProjectMemories({ dataDir, ids: [id] })[0].guidance, '人工决定');
+  assert.equal(listInboxProposals({ dataDir, status: 'pending' }).length, 1);
+  assert.ok(applyInboxProposalDecision({ dataDir, proposalId: pending.proposalId, decision: 'rejected' }).ok);
+  assert.ok(approve(propose()).ok);
 });
 
 test('提案落地：supersedes 在批准后归档被取代的记忆；inbox 列表可见待批的记忆修订提案', () => {

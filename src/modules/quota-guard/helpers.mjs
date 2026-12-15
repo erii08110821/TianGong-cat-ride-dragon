@@ -3,16 +3,8 @@
  */
 
 import { redactCredentialText } from '../../core/privacy-redact.mjs';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  unlinkSync
-} from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { withProbeDirectory } from '../../core/managed-temp.mjs';
 import { join } from 'node:path';
 import { formatModelLabel } from '../../core/models.mjs';
 import { BUILTIN_SUBAGENT_NAMES, isReviewWorkerName } from '../../core/antigravity-db.mjs';
@@ -752,41 +744,29 @@ export function resolveEffectiveHookCtx(payload, ctx) {
  * 在只读隔离沙盒数据目录中探测质量门禁是否触发（用于静默期无副作用检测，避免提前消耗去重键或写入真实 deny/continue 事件）
  */
 export function runWithSilentProbeDataDir(ctx, conversationId, fn) {
-  const probeDir = mkdtempSync(join(tmpdir(), 'tg-silent-probe-'));
   try {
-    const realDataDir = ctx?.dataDir ? getPluginDataDir(ctx.dataDir) : '';
-    if (realDataDir && existsSync(realDataDir)) {
-      const probeStateDir = join(probeDir, 'state');
-      mkdirSync(probeStateDir, { recursive: true });
-      // 旧状态可能含敏感键值，临时探测目录同样不能复制原文。
-      for (const key of new Set([conversationId, 'anon', 'global'].filter(Boolean))) {
-        try {
+    return withProbeDirectory((probeDir, verify) => {
+      const realDataDir = ctx?.dataDir ? getPluginDataDir(ctx.dataDir) : '';
+      if (realDataDir && existsSync(realDataDir)) {
+        // 旧状态可能含敏感键值，临时探测目录同样不能复制原文。
+        for (const key of new Set([conversationId, 'anon', 'global'].filter(Boolean))) {
           const state = loadState({ dataDir: realDataDir, key, now: ctx?.now });
           if (Object.keys(state.keys).length) atomicWriteFileSync(getStatePath(probeDir, key), JSON.stringify(state));
-        } catch {
-          // 忽略瞬态拷贝失败
         }
       }
-    }
-    const effectiveQuotaSamplesPath = ctx?.quotaSamplesPath ||
-      (realDataDir && existsSync(join(realDataDir, 'quota-samples.json'))
-        ? join(realDataDir, 'quota-samples.json')
-        : undefined);
-    const probeCtx = {
-      ...ctx,
-      dataDir: probeDir,
-      ...(effectiveQuotaSamplesPath ? { quotaSamplesPath: effectiveQuotaSamplesPath } : {})
-    };
-    const result = fn(probeCtx);
-    const events = readEvents({ dataDir: probeDir, limit: 10 });
-    return { result, events };
+      const effectiveQuotaSamplesPath = ctx?.quotaSamplesPath ||
+        (realDataDir && existsSync(join(realDataDir, 'quota-samples.json'))
+          ? join(realDataDir, 'quota-samples.json')
+          : undefined);
+      const result = fn({
+        ...ctx,
+        dataDir: probeDir,
+        ...(effectiveQuotaSamplesPath ? { quotaSamplesPath: effectiveQuotaSamplesPath } : {})
+      });
+      verify();
+      return { result, events: readEvents({ dataDir: probeDir, limit: 10 }) };
+    });
   } catch {
     return { result: null, events: [] };
-  } finally {
-    try {
-      rmSync(probeDir, { recursive: true, force: true });
-    } catch {
-      // 忽略清理异常
-    }
   }
 }

@@ -114,7 +114,7 @@ function recordGroup(db, changes, evidence, reason, now) {
     queueMemoryHealthIndexInTx(db, memory.id);
     return revisionId;
   });
-  const primary = changes[0].after;
+  const primary = changes[0].after || changes[0].before;
   return {
     ok: true, memoryId: primary.id, memoryScope: primary.scope, filePath: primary.filePath,
     operation: evidence.operation, revisionId: revisionIds[0], revisionIds, changes
@@ -158,14 +158,19 @@ export function approveReviewInTx(db, ctx, io) {
 // 命中计数不参与内容版本判定，撤销时也不回填旧计数。即使后来同文重存，也必须先核对较新修订。
 function loadRollbackGroup(db, rev, io) {
   const { group, proposalId, operation } = rev.evidence;
+  const replacement = rev.evidence.replacementRevisionId;
   requireReview(Array.isArray(group) && group.includes(rev.memoryId) && group.every(validId) &&
-    new Set(group).size === group.length && validId(proposalId) && OPERATIONS.includes(operation));
+    new Set(group).size === group.length && OPERATIONS.includes(operation) &&
+    (replacement ? validId(replacement) && operation === 'supersede' && group.length > 1 : validId(proposalId)));
   const latest = db.prepare('SELECT * FROM memory_revisions WHERE memory_id=? ORDER BY id DESC LIMIT 1');
   return group.map((id, i) => {
     const row = latest.get(id);
     const evidence = row && JSON.parse(row.evidence_json);
-    requireReview(row?.action === 'review' && row.actor === 'approval' && !row.rolled_back_ms &&
-      (id !== rev.memoryId || row.id === rev.id) && evidence.proposalId === proposalId &&
+    requireReview(row && !row.rolled_back_ms && (replacement
+      ? evidence.replacementRevisionId === replacement && (i === 0 ? row.id === replacement && ['create', 'update'].includes(row.action)
+        : row.action === 'supersede' && evidence.supersededBy === group[0])
+      : row.action === 'review' && row.actor === 'approval' && evidence.proposalId === proposalId) &&
+      (id !== rev.memoryId || row.id === rev.id) &&
       evidence.operation === operation && isDeepStrictEqual(group, evidence.group),
     '复审涉及的记忆已有新修订，不能单独撤销或覆盖新版本');
     const current = readMemorySnapshotInTx(db, id);
@@ -173,7 +178,7 @@ function loadRollbackGroup(db, rev, io) {
     const target = row.before_json ? JSON.parse(row.before_json) : null;
     requireReview(softNative(current) && isDeepStrictEqual(current, {
       ...expected, hitCount: current.hitCount, lastHitMs: current.lastHitMs
-    }) && (target ? softNative(target) && target.id === id : i > 0 && operation === 'split'),
+    }) && (target ? softNative(target) && target.id === id : replacement ? i === 0 : i > 0 && operation === 'split'),
     '复审后的内容或送达状态已变化，请核对当前记录');
     return { before: current, target, original: io.original(current), rollbackOf: row.id };
   });
@@ -207,5 +212,6 @@ export function undoReviewInTx(db, rev, { now }, io) {
     return { before, after, rollbackOf };
   });
   const { proposalId, runId, operation } = rev.evidence;
-  return recordGroup(db, changes, { proposalId, runId, operation }, '撤销复审提案 #' + proposalId, now);
+  const reason = rev.evidence.replacementRevisionId ? '撤销取代修订 #' + rev.evidence.replacementRevisionId : '撤销复审提案 #' + proposalId;
+  return recordGroup(db, changes, { proposalId, runId, operation }, reason, now);
 }

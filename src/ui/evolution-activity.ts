@@ -52,7 +52,7 @@ interface Decision {
 const RUN_PAGE = 10;
 const TOPIC_PAGE = 20;
 const kinds: Record<string, string> = { semantic: '项目语义提炼', global: '全局提炼', review: '记忆复审', reconsider: '定点改判' };
-const verdicts: Record<string, string> = { accepted: '采纳', merged: '合并', discarded: '剔除' };
+const verdicts: Record<string, string> = { accepted: '采纳', merged: '合并', discarded: '剔除', pending: '待判' };
 const approvals: Record<string, string> = { pending: '待审批', approved: '已批准', rejected: '已驳回' };
 const failures: Record<string, string> = {
   protocol_unavailable: '会话未加载提炼规则，已停止，未提交任何提案',

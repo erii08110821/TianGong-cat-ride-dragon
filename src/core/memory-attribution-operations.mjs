@@ -16,13 +16,14 @@ import { isQuestionMessage, isLikelyMutatingCommand, matchCommandPattern } from 
 import { matchGlob } from './path-glob.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
 import { scoreKeywordHit } from '../modules/quota-guard/memory-delivery.mjs';
-import { triggersAt } from './evolution-attribution.mjs';
+import { revisionAt, triggersAt } from './evolution-attribution.mjs';
+import { commandOutcome, matchesOperation } from './memory-outcome.mjs';
 
 const IDLE_MS = 10 * 60_000;
 const cache = new Map();
 
 function relevantAction(call, memory, root, behavior) {
-  if (call.command && memory.commands.some(p => matchCommandPattern(p, call.command))) return 'command';
+  if (matchesOperation(call, memory, root)) return 'command';
   if (behavior && memory.behaviors.has('answer_before_act')) return 'behavior';
   for (const file of call.editPaths) {
     const path = displayPathForWorkspace(file, root);
@@ -101,7 +102,7 @@ function dispatchReceipt(entry, evidence, reads, nowMs) {
 
 // 只有命令、工作目录、调用号和两个步骤的终态都核实，才用执行区间核对提醒。
 // AG 若在命令开始和 Hook 结束之间跨秒，不能用展示的开始秒代替整个区间。
-function commandClock(call, entry, evidence, proof, nowMs, denied) {
+export function commandClock(call, entry, evidence, proof, nowMs, denied) {
   if (Number.isFinite(entry.ts) && call.numericClock) {
     return { requested: call.ts, start: entry.ts, end: entry.ts };
   }
@@ -210,6 +211,8 @@ function inspect(entries, participants, scope, nowMs, proof, evidence) {
               reminders.delete(item.id);
             }
           }
+          // 成功执行仍记为操作；不满足当时的输出约定不能计守住，也不推断为模型失守。
+          if (item.output && commandOutcome(entry, item.output) !== 'verified') uncertain.add(item.id);
           remember(item.id, ts, item.relation, entry);
         } else {
           const reminder = commandReminder(call, entry, item, ts, evidence, proof, nowMs);
@@ -273,7 +276,12 @@ function inspect(entries, participants, scope, nowMs, proof, evidence) {
         related.add(id);
         if (first.ts >= request.ts) continue;
         if (relation === 'behavior' && !answered) relation = 'unanswered';
-        request.actions.push({ id, relation, reminders });
+        const version = revisionAt(memory, request.ts);
+        if (version && (version.id !== revisionAt(memory, first.ts)?.id || !version.valid)) {
+          uncertain.add(id);
+          continue;
+        }
+        request.actions.push({ id, relation, reminders, output: relation === 'command' && version?.output });
       }
     }
     if (refined.length) reads = pendingToolBatch(refined.filter(c => c?.actions.length));

@@ -1,7 +1,9 @@
 /**
  * §13.8 离线回放。输入是已获授权的单文件旧库、原清单、配套会话副本、旧投影和七天完整投影。
  * node scripts/replay-command-guard.mjs --snapshot <db> --samples <json> --app-data-dir <dir>
- *   --pool <json> --full-pool <json> --out <新目录>
+ *   --pool <json> --full-pool <json> --out <新目录> [--current-pool <最近七天同结构投影>]
+ * 新窗另需 index 对账：requests、matched 均等于命令数，unreadable、mismatched 均为零。
+ * 另窗只核对现有认证是否仍保守，不替换冻结校准、放宽审批或将无样本当作零风险。
  * 窗口来自完整投影的 [start, end)，按动作时刻取连续 168 小时。只读；命令仅作字符串匹配。
  * 退出 0 表示原信号全部命中、warn 达标且和随代码的校准一致。deny 单独审计。
  * 退出 1 表示有差异或未达标，2 表示输入、取证或输出失败。任何退出码都不能更改线上校准。
@@ -13,7 +15,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { GUARD_RULE_VERSION, learnGuardPatterns, matchGuardPatterns, normalizeGuardPatterns } from '../src/core/command-guard.mjs';
-import { guardCalibration, verifyGuardReplay } from '../src/core/guard-calibration.mjs';
+import { calibratedGuardPatterns, guardCalibration, guardGroupCalibration, verifyGuardReplay } from '../src/core/guard-calibration.mjs';
 import { matchCommandPattern } from '../src/core/memory-delivery-format.mjs';
 import { assertManagedFile } from '../src/core/tiangong-home.mjs';
 import { parseLosslessJson } from '../src/core/checked-json.mjs';
@@ -120,32 +122,68 @@ export function replayGuardCommands(projection, selected) {
 
 // 和生产位集独立，逐个子集从逐笔记录重新演算。仅在开发工具内枚举，避免线上钩子扫描历史。
 function checkSubsets(patterns, ledger) {
-  check(patterns.length <= 12, '模式集合过大，无法穷举认证');
-  const result = { checked: 0, differences: [], warnAllowed: 0, denyAllowed: [] };
+  check(patterns.length <= 9, '模式集合过大，无法穷举认证');
+  const pairs = { checked: 0, aboveLimit: 0, unsafeAllowed: 0, keptRestricted: 0 };
   const hits = ledger.filter(r => r.deny);
+  const observed = new Set(hits.flatMap(r => r.matched));
+  const result = { checked: 0, differences: [], warnAllowed: 0, denyAllowed: [], pairs,
+    unobserved: patterns.filter(p => !observed.has(p)), unsafeAllowed: 0 };
+  const previous = [];
   for (let mask = 1; mask < 2 ** patterns.length; mask++) {
     const selected = patterns.filter((p, i) => (1 << i) & mask);
     const groups = new Set();
-    let warnRisk = 0;
+    const firstRisk = new Set();
     let denyRisk = 0;
     for (const r of hits) {
       if (!r.matched.some(p => selected.includes(p))) continue;
       if (r.risk) {
         denyRisk++;
-        if (!groups.has(r.session)) warnRisk++;
+        if (!groups.has(r.session)) firstRisk.add(r.ordinal);
       }
       groups.add(r.session);
     }
-    const warn = groups.size > 0 && warnRisk * 100 <= ledger.length;
-    const deny = groups.size > 0 && denyRisk === 0;
+    const warnRisk = firstRisk.size;
+    const covered = selected.every(p => observed.has(p));
+    const warn = covered && warnRisk * 100 <= ledger.length;
+    const deny = covered && denyRisk === 0;
     result.checked++;
     if (warn) result.warnAllowed++;
     if (deny) result.denyAllowed.push(selected);
     const cal = guardCalibration(selected);
     if (!cal || cal.total !== ledger.length || cal.warnRisk !== warnRisk || cal.denyRisk !== denyRisk ||
         cal.warn !== warn || cal.deny !== deny) result.differences.push(selected);
+    if ((cal?.warn && !warn) || (cal?.deny && !deny)) result.unsafeAllowed++;
+
+    // 全局与项目各自有一次首拦额度；同一笔只计一次，不能把两者合成一个守卫。
+    if (!covered) continue;
+    const guard = { patterns: selected, mode: 'warn' };
+    previous.push({ guard, firstRisk });
+    for (const other of previous) {
+      const total = new Set([...other.firstRisk, ...firstRisk]).size;
+      const allowed = guardGroupCalibration([other.guard, guard])?.warn;
+      pairs.checked++;
+      if (total * 100 > ledger.length) {
+        pairs.aboveLimit++;
+        if (allowed) pairs.unsafeAllowed++;
+      } else if (!allowed) pairs.keptRestricted++;
+    }
   }
   return result;
+}
+
+/** 只读复核新窗。与原始请求逐个配对的取证由投影生成端完成，计数不全不予认证。 */
+export function auditCurrentGuardWindow(projection) {
+  const { index, calls, stats } = projection;
+  check(Array.isArray(calls) && index?.requests === calls.length && index.matched === calls.length &&
+    index.unreadable === 0 && index.mismatched === 0 && stats?.unknownWorker === 0, '新窗缺少完整的原始请求对账');
+  const patterns = calibratedGuardPatterns();
+  const { ledger, metrics, roles } = replayGuardCommands(projection, patterns);
+  const subsets = checkSubsets(patterns, ledger);
+  const covered = subsets.unobserved.length === 0;
+  return { start: projection.start, end: projection.end, metrics, roles, subsets,
+    warn: covered && metrics.warn.risk * 100 <= metrics.total,
+    deny: covered && metrics.deny.risk === 0,
+    conservative: covered && !subsets.unsafeAllowed && !subsets.pairs.unsafeAllowed };
 }
 
 function bytes(file) {
@@ -326,10 +364,12 @@ function comparePool(pool, { start, end, calls }, patterns) {
 
 function run() {
   const keys = ['snapshot', 'samples', 'app-data-dir', 'pool', 'full-pool', 'out'];
-  const { values } = parseArgs({ options: Object.fromEntries(keys.map(k => [k, { type: 'string' }])) });
+  const { values } = parseArgs({ options: Object.fromEntries([...keys, 'current-pool'].map(k => [k, { type: 'string' }])) });
   check(keys.every(k => values[k]?.trim()), '缺少离线回放参数');
   const args = Object.fromEntries(keys.map(k => [k, resolve(values[k])]));
   const hashes = { transcripts: [] };
+  const current = values['current-pool'] === undefined ? null :
+    auditCurrentGuardWindow(parseJson(resolve(values['current-pool']), hashes, 'current'));
   const projection = parseJson(args['full-pool'], hashes, 'projection');
   const signals = originalSignals(args, hashes, projection);
   const patterns = normalizeGuardPatterns([...new Set(signals.flatMap(r => learnGuardPatterns(r.command)))]);
@@ -349,9 +389,10 @@ function run() {
   const deny = metrics.deny.hits > 0 && metrics.deny.risk === 0;
   const consistent = !subsets.differences.length && verifyGuardReplay(summary) && calibration?.warn === warn && calibration?.deny === deny &&
     calibration.warnRisk === metrics.warn.risk && calibration.denyRisk === metrics.deny.risk;
-  const accepted = coverage >= REQUIRED_SIGNALS && coverage === events.length && warn && consistent;
+  const accepted = coverage >= REQUIRED_SIGNALS && coverage === events.length && warn && consistent &&
+    !subsets.pairs.unsafeAllowed && (!current || current.warn && current.conservative);
   const report = {
-    hashes, start: projection.start, end: projection.end, stats: projection.stats,
+    hashes, start: projection.start, end: projection.end, stats: projection.stats, current,
     source: { total: events.length, coverage, evidence: counts(events, 'evidence'),
       worker: events.filter(r => r.worker).length, availableHooks: events.filter(r => r.hook).length,
       historicalBaseline: events.filter(r => r.historicalBaseline).length,

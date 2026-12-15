@@ -1,4 +1,5 @@
 import './helpers/isolate-tiangong-home.mjs';
+import { writeGenerationFixture } from './helpers/protobuf-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
@@ -49,7 +50,8 @@ function fixture(t) {
     const decisions = [{ topicKey: topics[0].topicKey, verdict, reason: '综合证据', proposalIndexes: proposals.map((_, i) => i) }];
     const file = join(runDir, 'proposals.json');
     writeFileSync(file, JSON.stringify({ runId, decisions, proposals }));
-    return importEvolutionReport({ dataDir, runId, file });
+    writeGenerationFixture(opts.appDataDir, 'strong-' + requests.length, ['gemini-4-neon-xhigh']);
+    return importEvolutionReport({ dataDir, appDataDir: opts.appDataDir, runId, file });
   }
   return { opts, requests, rpc, submit };
 }
@@ -103,7 +105,7 @@ test('复审双提案从导出走到报告与审批，改写前后都不能把�
     return recordMemoryEvents([0, 1].map(i => ({
       memoryId: id, eventType: 'failed', conversationId: prefix + i, ts: ts + i,
       detail: { command: 'python -c "print(\\"x\\")"', signalType: 'cmd_fail', reportedExitCode: 1,
-        category: 'pwsh_parser_error', source: 'attribution' }
+        category: 'pwsh_parser_error', source: 'attribution', deliveredMs: ts - 1 }
     })), { ...opts, now: ts + 2 });
   }
   assert.equal(failures('early-', now - 1000).inserted, 2);
@@ -151,7 +153,7 @@ test('复审双提案从导出走到报告与审批，改写前后都不能把�
   assert.equal(beforeFailures.failedSessions, 0);
   assert.match(beforeFailures.reason, /失守/);
   await assert.rejects(approve(guard), /重新核验/);
-  const afterRewrite = Date.now() + 1;
+  const afterRewrite = Date.now() + 10;
   assert.equal(failures('later-', afterRewrite).inserted, 2);
   // 新失守能满足升档门槛，但不能替换上轮审批依据。推进到下一轮，避开同类会话防连点窗口。
   t.mock.method(Date, 'now', () => afterRewrite + 120000);

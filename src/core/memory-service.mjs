@@ -34,6 +34,7 @@ import {
   listProjectMemories,
   markRevisionRolledBackInTx,
   memoryIndexStackTags,
+  memoryProposalBaseInTx,
   normalizeMemoryWrite,
   openEvolutionDb,
   restoreSnapshotExtrasInTx,
@@ -611,6 +612,59 @@ function reactivateIdleInTx(db, before, after, now, triggersChanged, resaved = f
   return evidence;
 }
 
+// 即时提案原件与其版本都要一致。普通回合与共享镜像另有独立许可和版本检查。
+function checkMemoryBase(db, proposalId, target, ctx) {
+  if (!proposalId) return;
+  const row = db.prepare("SELECT * FROM evolution_inbox WHERE id=? AND status='pending'").get(proposalId);
+  if (!row) throw fileGuardError('CONFLICT', '待审批提案已变化');
+  const proof = JSON.parse(row.evidence_json);
+  if (proof.source === 'evolve_report' || target?.scope === 'project_shared') return;
+  const draft = JSON.parse(row.draft_payload_json);
+  if (!proof.memoryBase && !proof.routeKind && row.target_kind !== 'memory_update' && !draft.supersedes?.length) return;
+  const matches = proof.memoryBase === memoryProposalBaseInTx(db, row.target_kind, row.workspace_hash, row.title, draft);
+  if (!matches || target && (target.sourceType !== 'native' || !isMemoryHealthFileCurrent(db, target, ctx, true))) {
+    throw fileGuardError('CONFLICT', '提案依据的原件或修订已变化，请重新核对后提案');
+  }
+}
+
+// 取代必须同域且可逆。与新内容同一事务记录双方修订；提交后仅清理已核对的旧文件。
+function supersedeInTx(db, ids, after, revisionId, ctx) {
+  const { actor, now, conversationId = '', proposalId } = ctx;
+  const superseded = [], filesToDelete = [], revisionIds = [revisionId];
+  for (const oldId of ids || []) {
+    if (oldId === after.id) continue;
+    const old = readMemorySnapshotInTx(db, oldId);
+    if (!old || old.sourceType !== 'native' || isHardTier(old.tier) || old.scope !== after.scope ||
+        old.workspaceHash !== after.workspaceHash || old.stackTag !== after.stackTag || old.status !== 'active') {
+      if (proposalId) throw fileGuardError('CONFLICT', '取代目标与当前提案不在同一范围或原件不可用');
+      continue;
+    }
+    if (proposalId && !isMemoryHealthFileCurrent(db, old, ctx, true)) throw fileGuardError('CONFLICT', '取代原件已变化');
+    const prior = guardMemoryEditInTx(db, oldId, homeOf(ctx), now);
+    const applied = applyMemoryPatchInTx(db, oldId, { status: 'archived', filePath: '', contentHash: '' }, { now });
+    const retiredId = insertMemoryRevisionInTx(db, {
+      memoryId: oldId, action: 'supersede', actor, reason: '被 #' + after.id + ' 取代',
+      before: applied.before, after: applied.after, evidence: { supersededBy: after.id, replacementRevisionId: revisionId }, now
+    });
+    insertMemoryEventInTx(db, {
+      memoryId: oldId, eventType: 'corrected', conversationId, workspaceHash: old.workspaceHash,
+      channel: proposalId ? 'approval' : 'memory_save', detail: { supersededBy: after.id, revisionId: retiredId }
+    }, { now });
+    if (old.filePath && prior) filesToDelete.push({ memoryId: oldId, path: old.filePath, contentHash: prior.contentHash });
+    superseded.push(oldId);
+    revisionIds.push(retiredId);
+  }
+  if (superseded.length) {
+    const group = JSON.stringify([after.id, ...superseded]);
+    const result = db.prepare(`UPDATE memory_revisions SET evidence_json=json_set(evidence_json,
+      '$.replacementRevisionId',?,'$.operation','supersede','$.group',json(?))
+      WHERE id IN (SELECT value FROM json_each(?))`)
+      .run(revisionId, group, JSON.stringify(revisionIds));
+    if (result.changes !== superseded.length + 1) throw fileGuardError('CONFLICT', '取代组修订不完整');
+  }
+  return { superseded, filesToDelete };
+}
+
 // 在写事务结束前核实终态。抛错让记忆、修订和账本一并回滚，延后提交的正文文件也不会落盘。
 function approvePendingInTx(db, proposalId, now) {
   const marked = db.prepare(`UPDATE evolution_inbox SET status = 'approved', decided_ms = ? WHERE id = ? AND status = 'pending'
@@ -665,6 +719,7 @@ export function saveMemory(input = {}, ctx = {}) {
       }, { dataDir: ctx.dataDir, now: nowMs });
       if (proposal.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
       if (proposal.rejected) {
+        if (proposal.reason === 'unchanged_evidence') return fail('CONFLICT', '同一提案已驳回，请先核对新的依据。');
         if (proposal.reason === 'dedupe_conflict') return fail('CONFLICT', '同名待审提案的内容不同，请先核对原提案。');
         return fail(proposal.reason === 'inbox_full' ? 'INBOX_FULL' : 'PROPOSAL_REJECTED',
           proposal.reason === 'inbox_full' ? '演进收件箱已满，请先在面板处理待审提案' : `提案被拒：${proposal.reason || ''}`);
@@ -687,7 +742,6 @@ export function saveMemory(input = {}, ctx = {}) {
     const wsHash = ws.wsHash;
     recordWorkspaceMeta(wsHash, { workspaceRoot: ws.normRoot, dataDir: ctx.dataDir, now: nowMs });
     const outcome = withMemoryTransaction((db, defer) => {
-      const filesToDelete = [];
       const existing = db.prepare(
         "SELECT id, status, tier FROM project_memories WHERE workspace_hash = ? AND scope = 'project_private' AND title = ? AND source_type = 'native'"
       ).get(wsHash, value.title);
@@ -701,6 +755,14 @@ export function saveMemory(input = {}, ctx = {}) {
       const reviewDueMs = computeMemoryReviewDueMs(value.type, nowMs);
       if (existing) {
         memoryId = Number(existing.id);
+        const current = readMemorySnapshotInTx(db, memoryId);
+        // 同名不能跨用途或宿主覆盖。明确修订应按原编号提交，而不是把标题当成授权。
+        if (actor === 'model' && (existing.status === 'active' && (value.type !== current.memoryType ||
+            input.hosts !== undefined && !isDeepStrictEqual([...value.hosts].sort(), [...current.hosts].sort())) ||
+            existing.status === 'archived' && db.prepare(`SELECT action FROM memory_revisions WHERE memory_id=?
+              AND rolled_back_ms IS NULL ORDER BY id DESC LIMIT 1`).get(memoryId)?.action === 'supersede')) {
+          return titleConflictFailure(current);
+        }
         action = 'update';
         original = guardMemoryEditInTx(db, memoryId, tiangongHome, nowMs);
         const applied = applyMemoryPatchInTx(db, memoryId, {
@@ -765,34 +827,8 @@ export function saveMemory(input = {}, ctx = {}) {
         detail: { revisionId }
       }, { now: nowMs });
 
-      const superseded = [];
-      for (const oldId of value.supersedes) {
-        if (oldId === memoryId) continue;
-        const old = readMemorySnapshotInTx(db, oldId);
-        if (!old || isHardTier(old.tier) || old.scope !== 'project_private' || old.workspaceHash !== wsHash || old.status === 'archived') continue;
-        const prior = guardMemoryEditInTx(db, oldId, tiangongHome, nowMs);
-        const applied = applyMemoryPatchInTx(db, oldId, { status: 'archived', filePath: '', contentHash: '' }, { now: nowMs });
-        insertMemoryRevisionInTx(db, {
-          memoryId: oldId,
-          action: 'supersede',
-          actor,
-          reason: `被 #${memoryId} 取代`,
-          before: applied.before,
-          after: applied.after,
-          evidence: { supersededBy: memoryId },
-          now: nowMs
-        });
-        insertMemoryEventInTx(db, {
-          memoryId: oldId,
-          eventType: 'corrected',
-          conversationId: ctx.conversationId || '',
-          workspaceHash: wsHash,
-          channel: 'memory_save',
-          detail: { supersededBy: memoryId }
-        }, { now: nowMs });
-        if (old.filePath && prior) filesToDelete.push({ memoryId: oldId, path: old.filePath, contentHash: prior.contentHash });
-        superseded.push(oldId);
-      }
+      const { superseded, filesToDelete } = supersedeInTx(db, value.supersedes, after, revisionId,
+        { ...ctx, actor, now: nowMs });
       return { memoryId, action, revisionId, filePath: after.filePath, superseded, filesToDelete, reactivated };
     }, { dataDir: ctx.dataDir, now: nowMs });
 
@@ -861,6 +897,7 @@ function proposeMemoryChange(mem, { action, patch = {}, reason }, ctx) {
       (sharedVersion ? ':' + sharedVersion : '')
   }, { dataDir: ctx.dataDir, now: nowOf(ctx.now) });
   if (proposal.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+  if (proposal.reason === 'unchanged_evidence') return fail('CONFLICT', '同一修订已驳回，请先核对新的依据。');
   if (proposal.reason === 'dedupe_conflict') return fail('CONFLICT', '已有不同的待审修订，请先核对原提案。');
   if (proposal.rejected) return fail('INBOX_FULL', '演进收件箱已满，请先在面板处理待审提案');
   return {
@@ -898,6 +935,20 @@ function newerReviewInTx(db, id, revisionId) {
   ).get(id, revisionId);
 }
 
+// 允许先撤销较新的修订再回退，但不可跳过仍生效的后续内容、人工编辑或作用域变化。
+function rollbackMatches(db, id, revisionId, ctx) {
+  if (!revisionId) return true;
+  const snap = readMemorySnapshotInTx(db, id);
+  if (!snap) return true; // 调用者按原语义返回 NOT_FOUND
+  const row = db.prepare('SELECT before_json,after_json FROM memory_revisions WHERE id=? AND memory_id=?').get(revisionId, id);
+  const expected = revisionJson(row?.after_json), before = revisionJson(row?.before_json);
+  return expected.id === id && ['title','body','why','howToApply','description','memoryType','status','scope',
+    'workspaceHash','tier','pinned','hosts','duplicateOf','reviewDueMs','triggers'].every(k =>
+    !Object.hasOwn(expected, k) || isDeepStrictEqual(expected[k], snap[k]) ||
+      ['pinned', 'tier', 'duplicateOf'].includes(k) && isDeepStrictEqual(before[k], expected[k])) &&
+    isMemoryHealthFileCurrent(db, snap, ctx, true);
+}
+
 const reviewConflict = () => fail('CONFLICT', '该记忆已参与后续复审，不能单独撤销旧版本');
 
 export function applyMemoryPatch(memoryId, patch, {
@@ -910,6 +961,7 @@ export function applyMemoryPatch(memoryId, patch, {
   const effectivePatch = patch?.status === 'archived' ? { ...patch, filePath: '', contentHash: '' } : patch;
   const outcome = withMemoryTransaction((db, defer) => {
     if (newerReviewInTx(db, memoryId, rollbackOf)) return reviewConflict();
+    if (approvalId) checkMemoryBase(db, approvalId, readMemorySnapshotInTx(db, memoryId), ctx);
     const currentTier = db.prepare('SELECT tier FROM project_memories WHERE id=?').get(memoryId)?.tier;
     if (ctx.sharedVersion && sharedEditVersion(readMemorySnapshotInTx(db, memoryId) || {}) !== ctx.sharedVersion) {
       return fail('CONFLICT', '共享原件已发生变化，请先同步再核对');
@@ -927,6 +979,7 @@ export function applyMemoryPatch(memoryId, patch, {
       });
       if (owner) return { ok: false, code: 'CONFLICT', owner };
     }
+    if (!rollbackMatches(db, memoryId, rollbackOf, ctx)) return fail('CONFLICT', '较新修订仍生效，请先核对或撤销较新的内容');
     if (reactivation) {
       // 撤销同名重记会恢复原送达状态，不能覆盖其后的修订或尚未对账的手改。
       const current = readMemorySnapshotInTx(db, memoryId);
@@ -1024,7 +1077,9 @@ export function applyMemoryForget(memoryId, {
   const tiangongHome = homeOf(ctx);
   const outcome = withMemoryTransaction((db) => {
     if (newerReviewInTx(db, memoryId, rollbackOf)) return reviewConflict();
+    if (approvalId) checkMemoryBase(db, approvalId, readMemorySnapshotInTx(db, memoryId), ctx);
     const original = guardMemoryEditInTx(db, memoryId, tiangongHome, nowMs, { mustBeMissing: actor === 'file' && source === 'reconcile' });
+    if (!rollbackMatches(db, memoryId, rollbackOf, ctx)) return fail('CONFLICT', '较新修订仍生效，不能撤销创建');
     const before = readMemorySnapshotInTx(db, memoryId);
     if (!before) return { ok: false, code: 'NOT_FOUND' };
     if (isHardTier(before.tier)) return hardTierConflict();
@@ -1408,7 +1463,7 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
  * 避免手改或编码冲突时已经改了库、批准了提案，却未能改写内容层。
  */
 export function materializeMemoryFile(id, {
-  proposalId = 0, workspaceRoot = '', actor = 'approval', reason = '', upsert, createOnly = false
+  proposalId = 0, workspaceRoot = '', actor = 'approval', reason = '', upsert, createOnly = false, supersedes = []
 } = {}, ctx = {}) {
   try {
     const nowMs = nowOf(ctx.now);
@@ -1422,6 +1477,7 @@ export function materializeMemoryFile(id, {
       // 导入与批准之间可能已经有人手动保存同名记忆。先在写锁内拒绝，连手改对账也不触发。
       if (owner && (createOnly || input.evidence.source === 'evolve_report')) return titleConflictFailure(owner);
       let memoryId = input ? owner?.id : id;
+      if (proposalId) checkMemoryBase(db, proposalId, memoryId && readMemorySnapshotInTx(db, memoryId), ctx);
       if (isHardTier(input?.tier) || (memoryId && isHardTier(readMemorySnapshotInTx(db, memoryId)?.tier))) return hardTierConflict();
       const original = memoryId ? guardMemoryEditInTx(db, memoryId, tiangongHome, nowMs) : null;
       const before = memoryId ? readMemorySnapshotInTx(db, memoryId) : null;
@@ -1461,12 +1517,14 @@ export function materializeMemoryFile(id, {
         channel: actor,
         detail: { revisionId, ...(proposalId ? { proposalId } : {}) }
       }, { now: nowMs });
+      const replaced = supersedeInTx(db, supersedes, after, revisionId, { ...ctx, actor, now: nowMs, proposalId });
       if (proposalId) approvePendingInTx(db, proposalId, nowMs);
-      return { ok: true, filePath: after.filePath, id: memoryId, created: !isUpdate, updated: isUpdate, reactivated };
+      return { ok: true, filePath: after.filePath, id: memoryId, created: !isUpdate, updated: isUpdate, reactivated, ...replaced };
     }, { dataDir: ctx.dataDir, now: nowMs, skipIfLocked: ctx.skipIfLocked !== false });
     if (outcome.skipped) return { ...outcome, ok: false };
     if (!outcome.value?.ok) return outcome.value;
-    const { reactivated, ...result } = outcome.value;
+    const { reactivated, filesToDelete, ...result } = outcome.value;
+    for (const p of filesToDelete) removeMemoryFileOrQueue(p.path, { memoryId: p.memoryId, contentHash: p.contentHash, tiangongHome, now: nowMs });
     if (reactivated) flushMemoryHealthIndexes({ ...ctx, now: nowMs });
     else refreshAfterWrite({ scope, workspaceHash: wsHash }, ctx);
     return result;
@@ -1685,7 +1743,7 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
     const rev = getMemoryRevision(revisionId, { dataDir: ctx.dataDir });
     if (!rev) return fail('NOT_FOUND', `未找到修订 #${revisionId}`);
     if (rev.rolledBackMs) return fail('ALREADY_ROLLED_BACK', `修订 #${revisionId} 已撤销过`);
-    if (rev.action === 'review') return reviewTransaction({ ...ctx, now: nowOf(ctx.now) }, rev);
+    if (rev.action === 'review' || rev.evidence?.replacementRevisionId && rev.action !== 'review_rollback') return reviewTransaction({ ...ctx, now: nowOf(ctx.now) }, rev);
     if (rev.action === 'review_rollback') return fail('NOT_REVERSIBLE', '已撤销的复审需要重新提案并核对当前版本');
     if (['tier_change', 'tier_rollback', 'guard_narrow'].includes(rev.action)) {
       const result = rollbackTierChange(rev, ctx, isMemoryHealthFileCurrent);
@@ -1798,15 +1856,15 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
         description: b.description,
         memoryType: b.memoryType,
         status: b.status,
-        tier: b.tier,
-        pinned: b.pinned,
+        ...(b.tier !== rev.after.tier || reactivation ? { tier: b.tier } : {}),
+        ...(b.pinned !== rev.after.pinned ? { pinned: b.pinned } : {}),
         hosts: b.hosts,
         triggers: b.triggers,
         reviewDueMs: b.reviewDueMs,
         ...(reactivation ? {
           category: b.category, stackTag: b.stackTag, governance: b.governance, sourceEvidence: b.sourceEvidence
         } : {}),
-        duplicateOf: b.duplicateOf || null
+        ...(!isDeepStrictEqual(b.duplicateOf, rev.after.duplicateOf) ? { duplicateOf: b.duplicateOf || null } : {})
       }, {
         reason, actor, source: 'rollback', rollbackOf: rev.id,
         reactivation

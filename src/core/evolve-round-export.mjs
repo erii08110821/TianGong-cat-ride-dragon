@@ -18,7 +18,7 @@ import { requirePlainPath } from './secret-scan.mjs';
 import { assertManagedFile } from './tiangong-home.mjs';
 
 const EVIDENCE_ITEMS_PER_CLUSTER = 4;
-const PROJECT_TARGETS = ['memory_private', 'memory_shared', 'memory_global', 'skill_draft',
+const PROJECT_TARGETS = ['memory_private', 'memory_shared', 'skill_draft',
   'tiangong_calibration', 'hygiene_rule', 'checklist_item', 'rule_patch'];
 const GLOBAL_TARGETS = ['memory_global', 'rule_patch'];
 const RUN_NAME = /^\d{8}-\d{6}-(?:[a-f0-9]{8}|ws)-[a-f0-9]{32}$/;
@@ -104,7 +104,7 @@ function scanTopic(cluster, evidence, scan, kind, policy) {
   const covered = signalIds.every(id => linked.has(id));
   const explicit = type === 'user_feedback' || type === 'memory_intent' || type === 'user_correction';
   const enough = explicit || sessions >= policy.minEvidenceSessions;
-  const grant = !covered && enough ? kind === 'global' ? GLOBAL_TARGETS : PROJECT_TARGETS : [];
+  const grant = !covered && enough ? kind === 'global' ? (cluster.workspaceCount === 1 ? [] : GLOBAL_TARGETS) : PROJECT_TARGETS : [];
   const snapshot = privateEvidence({
     cluster, evidence, hint: scan.hints[cluster.category] || '', policy,
     basis: covered ? 'recurrence' : explicit ? 'explicit' : enough ? 'sufficient' : 'insufficient_sessions'

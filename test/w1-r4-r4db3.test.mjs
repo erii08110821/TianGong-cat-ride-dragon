@@ -2,7 +2,7 @@
 import './helpers/isolate-tiangong-home.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
+import { spyFsPaths } from './helpers/fs-spy.mjs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -44,24 +44,28 @@ function fixture(t) {
 }
 
 // 文件写入前精确模拟标记被占用，真实 SQL、清洗、落盘与重试均由产品实现完成。
+function watchMarker(f, whenWriting) {
+  return spyFsPaths([], { observeAll(name, [path], args) {
+    if (name === 'writeFileSync' && path?.startsWith(f.marker + '.') && path.endsWith('.tmp')) {
+      whenWriting(JSON.parse(String(args[1])));
+    }
+  } });
+}
+
 function blockMarker(f, predicate) {
-  const write = fs.writeFileSync;
   let blocked = 0;
-  fs.writeFileSync = function (path, data, ...args) {
-    if (String(path).startsWith(f.marker + '.') && predicate(JSON.parse(String(data)))) {
+  const spy = watchMarker(f, marker => {
+    if (predicate(marker)) {
       blocked++;
       throw Object.assign(new Error('标记暂时占用'), { code: 'EBUSY' });
     }
-    return write.call(this, path, data, ...args);
-  };
-  syncBuiltinESMExports();
+  });
   try {
     const result = runProductMigration(f.opts);
     assert.ok(blocked > 0, '必须到达目标故障点');
     return result;
   } finally {
-    fs.writeFileSync = write;
-    syncBuiltinESMExports();
+    spy.restore();
   }
 }
 
@@ -166,24 +170,20 @@ test('W1R4-19 已登记的清洗副本被再次修改，恢复前须复核全表
 
 test('W1R4-19 整库摘要落盘前真实写入，拒绝发布过时的清洗结果', t => {
   const f = fixture(t);
-  const write = fs.writeFileSync;
   let fired = 0;
-  fs.writeFileSync = function (path, data, ...args) {
-    if (String(path).startsWith(f.marker + '.') && JSON.parse(String(data)).stagedDigest) {
+  const spy = watchMarker(f, marker => {
+    if (marker.stagedDigest) {
       withDb(f.stage, db => db.exec("UPDATE project_memories SET guidance='发布前修订'"));
       fired++;
     }
-    return write.call(this, path, data, ...args);
-  };
-  syncBuiltinESMExports();
+  });
   try {
     const first = backupLegacyEvolutionDb(f.opts);
     assert.equal(fired, 1);
     assert.equal(first.state, 'busy');
     assert.equal(first.error, 'staged_content_changed');
   } finally {
-    fs.writeFileSync = write;
-    syncBuiltinESMExports();
+    spy.restore();
   }
   assert.equal(backupLegacyEvolutionDb(f.opts).state, 'diverged');
   assert.equal(withDb(f.stage, db => db.prepare('SELECT guidance FROM project_memories').get().guidance), '发布前修订');

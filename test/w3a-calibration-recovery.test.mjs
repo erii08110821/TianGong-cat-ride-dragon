@@ -130,14 +130,13 @@ const child = `
     }
     return rename(source, dest);
   };
-  fs.writeFileSync = function (dest, ...args) {
-    const result = write(dest, ...args);
-    if (mode === 'edit' && typeof dest === 'string' && dest.includes('settings.json.') && dest.endsWith('.tmp')) {
-      write(opts.file, '{"edited":true}');
-    }
-    return result;
-  };
   syncBuiltinESMExports();
+  if (mode === 'edit') {
+    const { spyFsPaths } = await import(${JSON.stringify(new URL('./helpers/fs-spy.mjs', import.meta.url).href)});
+    spyFsPaths([], { afterWriteFileSync(dest) {
+      if (dest.startsWith(opts.file + '.') && dest.endsWith('.tmp')) write(opts.file, '{"edited":true}');
+    } });
+  }
   const api = await import(moduleUrl);
   const result = opts.id ? api.undoSettingCalibration(opts) : api.approveSettingCalibration(opts);
   process.exit(result.ok ? 0 : 1);

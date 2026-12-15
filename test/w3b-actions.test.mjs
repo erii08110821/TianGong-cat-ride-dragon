@@ -258,7 +258,8 @@ test('外部重复仅标注本项目原生记录，审批时复核开关，原�
   writeFileSync(externalRef, '外部文件');
   const ext = upsertProjectMemory({
     workspaceHash: f.hash, scope: 'project_private', sourceType: 'external', title: '外部经验', externalRef,
-    sourceEvidence: { importer: 'claude' }, guidance: f.row().guidance
+    sourceEvidence: { importer: 'claude' }, guidance: f.row().guidance, memoryType: 'project',
+    why: '需要复核', howToApply: '测试时'
   }, f.ctx);
   const enable = enabled => updateTiangongConfig({ imports: { claude: { enabled } } }, { tiangongHome: f.home });
   enable(true);

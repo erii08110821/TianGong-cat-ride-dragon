@@ -111,3 +111,43 @@ test('可选证据回调从长收尾里定点取原句，异常和非收尾不�
   assert.deepEqual(seen, [expected]);
   assert.equal(classifyDegradeText(text, { onMatch() { throw new Error('展示受阻'); } }), 'missing_entry');
 });
+
+test('交付后的具体指正保留，正常询问、模板、假设和已解决的问题不记纠正', () => {
+  for (const [text, expected] of [
+    ['仅凭编译通过并不能说明结果正确。', 'verification_doubt'],
+    ['你又犯了同样的错误。', 'still_wrong'],
+    ['刚才提到的问题都还在。', 'still_wrong'],
+    ['校验结果有问题，请排查。', 'still_wrong'],
+    ['上一版的安排我还是很不满意。', 'misunderstood'],
+    ['之前的思路不太周全。', 'misunderstood'],
+    ['这几项都不合理，关键是主次颠倒了。', 'misunderstood'],
+    ['你又有先入为主的偏见。', 'misunderstood'],
+    ['切换后过渡效果不见了。', 'ui_regression'],
+    ['界面上的图标变得模糊了。', 'ui_regression'],
+    ['滚动时特别卡顿。', 'ui_regression']
+  ]) {
+    assert.ok(detectCorrections(text, { isFollowUp: true }).includes(expected), text);
+    assert.deepEqual(detectCorrections(text, { isFollowUp: false }), [], text);
+  }
+  for (const text of [
+    '请核对是否应该先撤回？', '模板示例：物体挡住了探头。', '避免字体变得模糊了。',
+    '如果动画消失了就切换到备用效果。', '之前的问题都有了答案。', '文字不模糊了。',
+    '有累计汇总吗？', '请先到浏览器验证一下。'
+  ]) assert.deepEqual(detectCorrections(text), [], text);
+  assert.deepEqual(detectCorrections('是不是要回滚？但你还没给结果。'), ['missing_conclusion', 'still_wrong']);
+});
+
+test('收尾中途披露未验事实，排除复盘他人、验证无异常及否定用法', () => {
+  const text = '基础检查通过。'.repeat(100) + '\n仅审查了入口，尚未在配置完整的真机环境中实测。';
+  let evidence = '';
+  assert.equal(classifyDegradeText(text, { onMatch: s => { evidence = s; } }), 'missing_device');
+  assert.match(evidence, /尚未在/);
+  for (const report of [
+    '本地通过，未在其他系统实机验证。', '未验证项：外接显示，留待发布前真机测试。',
+    '还有一个目前无法确认的核验项。'
+  ]) assert.ok(classifyDegradeText(report), report);
+  for (const report of [
+    '漏检案例：上轮只查代码，未在浏览器实机验证。', '未在远程真机测试中发现异常。',
+    '现已没有任何还无法排除的校验点。', '未验证边界：无。', '计划下周在实机测试。'
+  ]) assert.equal(classifyDegradeText(report), '', report);
+});

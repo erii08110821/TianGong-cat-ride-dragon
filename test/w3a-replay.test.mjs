@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { guardCalibration, guardModeAllowed, verifyGuardReplay } from '../src/core/guard-calibration.mjs';
 import { learnGuardPatterns, matchGuardPatterns } from '../src/core/command-guard.mjs';
-import { replayGuardCommands } from '../scripts/replay-command-guard.mjs';
+import { auditCurrentGuardWindow, replayGuardCommands } from '../scripts/replay-command-guard.mjs';
 
 const safe = 'git && :assign';
 const risky = 'rg :escaped_quote';
@@ -57,6 +57,26 @@ test('七天全量含首毫秒、同毫秒多工具、未知回执与 worker；�
   assert.equal(ledger[1].baselineFirst, true);
   assert.equal(ledger[0].baseline, false);
   assert.equal(replayGuardCommands(sample(), [risky]).ledger[1].warn, true);
+});
+
+test('新窗逐笔合并全局与项目的独立首拦，缺原件对账或没见过的模式不作为启用依据', () => {
+  const projection = sample();
+  assert.throws(() => auditCurrentGuardWindow(projection), /原始请求/);
+  projection.index = { requests: 5, matched: 5, unreadable: 0, mismatched: 0 };
+  for (const prop of ['requests', 'matched', 'unreadable', 'mismatched']) {
+    const index = { ...projection.index, [prop]: projection.index[prop] + 1 };
+    assert.throws(() => auditCurrentGuardWindow({ ...projection, index }), /原始请求/);
+  }
+  const result = auditCurrentGuardWindow(projection);
+  assert.equal(result.conservative, false);
+  assert.equal(result.subsets.unobserved.length, 7);
+  assert.equal(result.subsets.pairs.checked, 6);
+  assert.equal(result.subsets.pairs.aboveLimit, 6);
+  assert.equal(result.subsets.pairs.unsafeAllowed, 6);
+  assert.equal(result.warn, false);
+  assert.equal(result.deny, false);
+  assert.doesNotMatch(JSON.stringify(result), /--show-current|role=|git status/);
+  assert.equal(guardModeAllowed([safe], 'deny'), true, '离线诊断不更改批准依据');
 });
 
 test('一个调用即使匹配两个模板也只拦一次，两种模板共用首次额度；立即重发只计 deny', () => {
