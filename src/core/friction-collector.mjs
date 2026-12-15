@@ -7,6 +7,7 @@
  * - 全链路 Fail-Open、零第三方依赖、UTF-8 无 BOM、遇 CLI 独占锁自动跳过
  */
 
+import { readVerificationScope } from './verification-scope.mjs';
 import { createHash } from 'node:crypto';
 import {
   closeSync,
@@ -338,7 +339,7 @@ function readCheckpoint(file, offset) {
 }
 
 // 仅在增量页含全文调用时按索引点读。原始载荷、调用标识和记忆正文都不写入状态。
-function readEvidenceFor(appDataDir, conversationId, path) {
+export function readEvidenceFor(appDataDir, conversationId, path) {
   const root = getAntigravityRoot(appDataDir);
   let full, lastIndex, lastStep;
   return {
@@ -426,7 +427,7 @@ function decodeReadCall(bytes) {
   return { callKey, ids: parseMemoryGetIds(parseToolArgs(stringField(fields, 3))) };
 }
 
-function sameClock(raw, ms) {
+export function sameClock(raw, ms) {
   if (!raw) return true;
   const timestamp = Date.parse(raw);
   return /T\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)$/.test(raw)
@@ -2693,6 +2694,14 @@ function relatedFallbacks(signals, dataDir, nowMs) {
 export function createFallbackMemoryProposals(signals, { dataDir, skipIfLocked = true, now = Date.now(), resolveWorkspaceRoot = null } = {}) {
   const out = { created: 0, merged: 0, rejected: 0 };
   let knownWorkspaces = null;
+  if (!Array.isArray(signals) || !signals.some(s => ['memory_intent', 'user_feedback'].includes(s?.signalType))) return out;
+  const reader = openEvolutionDb({ dataDir, readOnly: true });
+  try {
+    if (reader) {
+      const scope = readVerificationScope(reader);
+      signals = signals.filter(s => !scope.excludes(s?.workspaceHash, s?.conversationId));
+    }
+  } finally { reader?.close(); }
   const covered = relatedFallbacks(signals, dataDir, now);
   for (const sig of Array.isArray(signals) ? signals : []) {
     const type = String(sig?.signalType || '');

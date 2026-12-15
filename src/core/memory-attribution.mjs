@@ -2,7 +2,10 @@
  * §7.1、§8.1 采集后的逐条归因。只读快照阶段取证，短写事务提交账本及处理标志。
  * processed=2 表示已有证据，不冒充人工审阅。晚到的旧编号、送达、父关系每轮同样参与核对。
  */
-import { recoveryJournal } from './correction-journal.mjs';
+import {
+  finishDerivedRecoveryInTx, needsDerivedRecovery, recordDerivedRemovalInTx, recoveryJournal
+} from './correction-journal.mjs';
+import { readVerificationScope } from './verification-scope.mjs';
 import { correctionFor } from './memory-correction.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
@@ -164,6 +167,7 @@ function observeCorrections(db, nowMs, plan) {
       continue;
     }
     const cid = parse(r.evidence_json).conversationId;
+    if (plan.verification.excludes(r.workspace, cid)) continue;
     if (safeId(cid)) {
       const pair = keyOf(r.memory_id, cid);
       corrections.set(pair, Math.max(corrections.get(pair) || 0, r.ts));
@@ -224,8 +228,8 @@ function commitPlan(db, plan) {
       if (update.run(event.eventType, event.ts, event.channel, event.conversationId, event.parentConversationId,
         Number(event.isSubsession), event.workspaceHash, json, prior.id, event.memoryId, prior.event_type,
         prior.detail_json).changes !== 1) throw new Error('归因原件已变化');
-      if (correction) recordRecovery(prior.id);
-      else if (event.detail.deliveryId) recordRecovery(prior.id, event.detail.deliveryId);
+      const proofId = event.detail.deliveryId || event.detail.receiptId || prior.detail.deliveryId || prior.detail.receiptId;
+      recordRecovery(prior.id, correction ? null : proofId || null, prior);
       updated++;
     } else {
       const id = insertMemoryEventInTx(db, event);
@@ -236,9 +240,13 @@ function commitPlan(db, plan) {
     }
   }
   const drop = db.prepare('DELETE FROM memory_events WHERE id=?');
-  for (const id of plan.remove) drop.run(id);
+  for (const id of plan.remove) {
+    recordDerivedRemovalInTx(db, id);
+    if (drop.run(id).changes !== 1) throw new Error('归因撤回原件已变化');
+  }
   const mark = db.prepare('UPDATE friction_signals SET processed=2 WHERE id=? AND processed=0');
   for (const id of plan.mark) mark.run(id);
+  finishDerivedRecoveryInTx(db);
   return { ok: true, inserted, updated, removed: plan.remove.size, attributed: plan.mark.size };
 }
 
@@ -280,6 +288,10 @@ function attributeWorkspace(db, group, opts, plan) {
   const { root, dataDir, nowMs, snapshots, summaries: allSummaries, workspaceRoots, corrections } = opts;
   const { wsHash, rows, ids } = group;
   const memories = readScanMemories(db, { dataDir, wsHash, nowMs, snapshots });
+  // 验收工程仍要验证本项目的真实送达和操作。不得用其任务为全局或其他作用域生成新结论。
+  if (plan.verification.hashes.has(wsHash)) {
+    for (const [id, memory] of memories) if (memory.scope !== 'project_private') memories.delete(id);
+  }
   if (!memories.size) return;
   const inputs = rows.map(source => ({ ...prepareEvolutionSignal(source), processed: source.processed }));
   restrictBlueprintContext(inputs, wsHash, root);
@@ -403,9 +415,9 @@ function attributeWorkspace(db, group, opts, plan) {
         });
       }
       const heldKey = 'held/' + digest(cid);
-      // 补齐的全文回执说明实际取到，不能单凭回填把整场历史会话新增为守住。
-      const onlyBackfill = uses.length && uses.every(u => u.delivery?.recoveredRead);
-      const uncertain = part.pendingReview || facts?.uncertain.has(id) || onlyBackfill;
+      // 全文回读、关键词、引用只能证明接触了这条记忆。守住还需要独立、成功的相关操作。
+      const applied = uses.some(u => ['command', 'path', 'behavior'].includes(u.relation));
+      const uncertain = part.pendingReview || facts?.uncertain.has(id) || !applied;
       if (facts?.ended && uses.length && !contrary.length && !uncertain && uses.every(u => u.ts <= facts.last)) {
         plan.set(base, 'held', facts.last, heldKey, { ...deliveryRef(first), relation: 'session_end' });
       } else if (contrary.length || summary?.isRunning || (facts && (!facts.ended || uncertain))) {
@@ -439,6 +451,7 @@ function attributeWorkspace(db, group, opts, plan) {
 function collectPlan(db, opts) {
   const { nowMs, workspaceRoots } = opts;
   const plan = planChanges(db, nowMs);
+  plan.verification = readVerificationScope(db);
   const corrections = observeCorrections(db, nowMs, plan);
   const start = db.prepare("SELECT MIN(created_ms) AS t FROM project_memories WHERE status='active' AND created_ms<=?").get(nowMs).t;
   if (start == null) return plan;
@@ -487,8 +500,10 @@ function collectPlan(db, opts) {
   for (const cid of stable) if (verdicts.get(cid) === true) plan.exclude.add(cid);
   for (const cid of confirmed) verdicts.set(cid, true);
   for (const g of groups.values()) {
-    for (const cid of g.ids) if (verdicts.get(cid) !== false) g.ids.delete(cid);
-    g.rows = g.rows.filter(row => !row.conversation_id || verdicts.get(row.conversation_id) === false);
+    const allowed = cid => verdicts.get(cid) === false &&
+      (plan.verification.hashes.has(g.wsHash) || !plan.verification.conversations.has(cid));
+    for (const cid of g.ids) if (!allowed(cid)) g.ids.delete(cid);
+    g.rows = g.rows.filter(row => !row.conversation_id || allowed(row.conversation_id));
   }
   // 摘要晚于送达时可能已有归因。仅在确认提炼后撤回派生结论，保留送达原件及独立修订。
   for (const e of plan.previous.values()) {
@@ -532,7 +547,7 @@ export function runMemoryAttribution({ dataDir, appDataDir, now = Date.now(), sk
     reader.exec('BEGIN');
     const plan = collectPlan(reader, { root: getAntigravityRoot(appDataDir), dataDir, nowMs, workspaceRoots });
     reader.exec('COMMIT');
-    if (!plan.pending.size && !plan.remove.size && !plan.mark.size && !plan.exclude.size) return { ...empty, ok: true };
+    if (!plan.pending.size && !plan.remove.size && !plan.mark.size && !plan.exclude.size && !needsDerivedRecovery(reader)) return { ...empty, ok: true };
     const result = withEvolutionWriteTransaction(db => {
       // 读转录时不占写锁。并发提交后原快照可能不再有效，放弃整批，下一次重新归因。
       if (version() !== initial) return { ...empty, ok: false, skipped: true, reason: 'snapshot_changed' };

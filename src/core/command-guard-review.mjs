@@ -18,6 +18,7 @@ import {
 import { safeSignalIdentifier } from './friction-log.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
 import { assertManagedFile } from './tiangong-home.mjs';
+import { readVerificationScope } from './verification-scope.mjs';
 
 const PASS_TTL_MS = 10 * 60_000;
 const validId = id => isSafeConversationId(id) && safeSignalIdentifier(id) === id;
@@ -47,8 +48,16 @@ function matchingBlock(db) {
     row.ts - PASS_TTL_MS, row.ts, row.id, detail.guardId, detail.permitHash, detail.commandHash, detail.mode)?.id;
 }
 
-function pendingPasses(db, now) {
+// 获取转录前与写入事务中分别取当前范围，登记可能发生在两次核对之间。
+function excludedPass(db) {
   const excluded = readEvolveDeliveryConversationsInTx(db);
+  const verification = readVerificationScope(db);
+  return row => excluded.has(row.conversation_id) || excluded.has(row.parent_conversation_id) ||
+    verification.excludes(row.workspace_hash, row.conversation_id) || verification.conversations.has(row.parent_conversation_id);
+}
+
+function pendingPasses(db, now) {
+  const excluded = excludedPass(db);
   const rows = db.prepare(
     "SELECT * FROM memory_events WHERE channel='guard' AND event_type='guard_pass' AND ts BETWEEN ? AND ? ORDER BY id"
   ).all(now - SIGNAL_RETENTION_DAYS * 86_400_000, now);
@@ -61,7 +70,7 @@ function pendingPasses(db, now) {
   const findBlock = matchingBlock(db);
   for (const row of rows) {
     const cid = row.conversation_id;
-    if (done.has(row.id) || !validId(cid) || excluded.has(cid) || excluded.has(row.parent_conversation_id)) continue;
+    if (done.has(row.id) || !validId(cid) || excluded(row)) continue;
     const detail = safePass(row.detail_json);
     if (!detail) continue;
     const blockEventId = findBlock(row, detail);
@@ -158,7 +167,7 @@ function confirmedPasses(pending, ctx) {
 }
 
 function commitConfirmed(db, confirmed) {
-  const excluded = readEvolveDeliveryConversationsInTx(db);
+  const excluded = excludedPass(db);
   const findBlock = matchingBlock(db);
   const get = db.prepare("SELECT * FROM memory_events WHERE id=? AND event_type='guard_pass' AND channel='guard'");
   const duplicate = db.prepare(
@@ -168,7 +177,7 @@ function commitConfirmed(db, confirmed) {
   let inserted = 0;
   for (const { row, detail, blockEventId, receiptHash, time, root, path, stamp } of confirmed) {
     const { conversation_id: conversationId, parent_conversation_id: parentConversationId, memory_id: memoryId } = row;
-    if (excluded.has(conversationId) || excluded.has(parentConversationId) ||
+    if (excluded(row) ||
         duplicate.get(conversationId, memoryId, row.id) || JSON.stringify(get.get(row.id)) !== JSON.stringify(row) ||
         findBlock(row, detail) !== blockEventId || transcriptStamp(root, path) !== stamp) continue;
     if (insertMemoryEventInTx(db, {

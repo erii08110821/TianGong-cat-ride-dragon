@@ -19,6 +19,8 @@ import {
 } from './error-fingerprint.mjs';
 import { EVOLVE_SIGNAL_TYPES } from './evolution-contract.mjs';
 import { automaticScope } from './evolution-scheduler-scope.mjs';
+import { readVerificationScope, verificationSql } from './verification-scope.mjs';
+import { verificationEvidenceFilter } from './evolution-policy.mjs';
 import { annotateRecurrences, readScanMemories } from './evolution-attribution.mjs';
 import { correctionLabel, degradeReasonLabel } from './evolution-feedback.mjs';
 import { noiseEditSql } from './evolution-noise.mjs';
@@ -320,18 +322,19 @@ export function restrictBlueprintContext(inputs, wsHash, appDataDir) {
 
 // 同一批只核验一次会话角色。只取编号和已采集的父关系，不打开跨项目转录。
 // 用查询内的同名视图同时约束主行和 noiseEditSql 的关联行，不改原件及 processed。
-function scanSignalView(db, { dataDir, appDataDir, wsHash, cutoffTs, nowMs, untilId, scope }, mode) {
+function scanSignalView(db, { dataDir, appDataDir, wsHash, cutoffTs, nowMs, untilId, scope, verification = readVerificationScope(db) }, mode) {
   const types = [...EVOLVE_SIGNAL_TYPES, 'cmd_fail_then_fix'];
   const ids = new Set(), parents = new Map(), unassigned = new Set();
   const local = mode === 'scan' ? '' : 'AND workspace_hash = ?';
   const since = mode === 'evidence' ? 'ts >= ?' : '(ts >= ? OR (workspace_hash = ? AND processed = 0))';
-  const disabled = new Set();
+  const disabled = new Set(verification.hashes);
   const rows = db.prepare(`SELECT DISTINCT conversation_id, workspace_hash,
       CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.parentConversationId') END AS parent
     FROM friction_signals WHERE ${scope ? '' : "conversation_id <> '' AND"} id <= ? AND ts <= ? ${local} AND ${since}
       AND signal_type IN (${types.map(() => '?').join(',')})`);
   for (const row of rows.iterate(untilId, nowMs, ...(local ? [wsHash] : []), cutoffTs,
     ...(mode === 'evidence' ? [] : [wsHash]), ...types)) {
+    if (verification.excludes(row.workspace_hash, row.conversation_id)) continue;
     if (scope && !scope.allows(row.workspace_hash)) {
       disabled.add(row.workspace_hash);
       continue;
@@ -342,7 +345,7 @@ function scanSignalView(db, { dataDir, appDataDir, wsHash, cutoffTs, nowMs, unti
     if (isSafeConversationId(row.parent)) parents.set(row.conversation_id, row.parent);
   }
   const { verdicts, unresolved } = readEvolveSignalScope([...ids], { dataDir, appDataDir, parents, unassigned });
-  const excluded = [...ids].filter(cid => verdicts.get(cid) !== false);
+  const excluded = [...verification.conversations, ...[...ids].filter(cid => verdicts.get(cid) !== false)];
   if (!excluded.length && !unresolved.size && !disabled.size) return { sql: '', args: [] };
   return {
     sql: `WITH friction_signals AS NOT MATERIALIZED (
@@ -360,7 +363,7 @@ function loadEvolveSelection(db, { view, wsHash, appDataDir, cutoffTs, untilId, 
   // 2 表示归因回路已处理，1 保留人工审阅事实。已审行后来也可能被归因。
   const processedClause = attributed ? `AND (processed = 2 OR (processed = 1 AND id IN (
     SELECT CASE WHEN json_valid(detail_json) THEN json_extract(detail_json,'$.signalId') END
-      FROM memory_events WHERE workspace_hash = ? AND ts BETWEEN ? AND ?
+      FROM memory_events WHERE workspace_hash = ? AND ts BETWEEN ? AND ? AND NOT ${verificationSql()}
         AND event_type IN ('failed','missed','related') AND json_valid(detail_json)
         AND CASE WHEN json_valid(detail_json) THEN json_extract(detail_json,'$.source') = 'attribution' END
   )))` : includeProcessed ? '' : 'AND processed = 0';
@@ -617,18 +620,25 @@ function annotateTopics(db, presented, attributed, memories, opts) {
   for (const c of presented) c.relatedMemories = topics.get(c.key).relatedMemories;
 }
 
-function loadCoverage(db, wsHash, memories, scope) {
+function loadCoverage(db, wsHash, memories, scope, verification) {
   const seen = new Set();
   const out = [];
   try {
-    const inboxRows = db.prepare(`
-      SELECT title, target_kind, status FROM evolution_inbox
+    const excluded = verificationEvidenceFilter(db, verification);
+    const inboxRows = [];
+    const localRows = db.prepare(`
+      SELECT workspace_hash, evidence_json, title, target_kind, status FROM evolution_inbox
       WHERE workspace_hash = ? AND status IN ('pending', 'approved')
-      ORDER BY created_ms DESC LIMIT ?
-    `).all(wsHash, MAX_COVERAGE_INBOX);
+      ORDER BY created_ms DESC
+    `).iterate(wsHash);
+    for (const row of localRows) {
+      if (excluded(row)) continue;
+      inboxRows.push(row);
+      if (inboxRows.length >= MAX_COVERAGE_INBOX) break;
+    }
     // 其他项目仅提供全局待审标题。单独限量，避免被本项目较新的记录挤掉。
     const globalRows = db.prepare(`
-      SELECT workspace_hash, title, target_kind, status FROM evolution_inbox
+      SELECT workspace_hash, evidence_json, title, target_kind, status FROM evolution_inbox
       WHERE workspace_hash <> ? AND status = 'pending' AND (
         target_kind IN ('memory_global', 'skill_draft', 'tiangong_calibration') OR
         (target_kind = 'memory_update' AND CASE WHEN json_valid(draft_payload_json) THEN
@@ -639,7 +649,7 @@ function loadCoverage(db, wsHash, memories, scope) {
     `).iterate(wsHash);
     let added = 0;
     for (const row of globalRows) {
-      if (scope && !scope.allows(row.workspace_hash)) continue;
+      if (excluded(row) || (scope && !scope.allows(row.workspace_hash))) continue;
       inboxRows.push(row);
       if (++added >= MAX_COVERAGE_INBOX) break;
     }
@@ -842,7 +852,9 @@ export function scanWorkspaceEvolution({
 
     db.exec('BEGIN');
     const untilId = Number(db.prepare('SELECT MAX(id) AS m FROM friction_signals').get()?.m || 0);
-    const opts = { dataDir: resolvedDataDir, appDataDir, wsHash, normRoot, cutoffTs, untilId, nowMs, scope };
+    const verification = readVerificationScope(db);
+    if (verification.excludes(wsHash)) return redactCredentialsDeep(result).value;
+    const opts = { dataDir: resolvedDataDir, appDataDir, wsHash, normRoot, cutoffTs, untilId, nowMs, scope, verification };
     opts.view = scanSignalView(db, opts, 'scan');
     const selection = loadEvolveSelection(db, opts);
     const presented = selection.clusters.slice(0, SCAN_MAX_CLUSTERS);
@@ -881,7 +893,7 @@ export function scanWorkspaceEvolution({
       const hint = topicHint(c);
       if (hint && !result.hints[c.category]) result.hints[c.category] = hint;
     }
-    result.coverage = loadCoverage(db, wsHash, memories, scope);
+    result.coverage = loadCoverage(db, wsHash, memories, scope, verification);
     db.exec('COMMIT');
     if (issueTicket) {
       const ticket = reviewTicket(wsHash, untilId, cutoffTs, nowMs, selection, expiredIds);
@@ -948,16 +960,22 @@ export function scanGlobalEvolution({
     db.exec('BEGIN');
     result.dbExists = true;
     const untilId = Number(db.prepare('SELECT MAX(id) AS m FROM friction_signals').get()?.m || 0);
-    const view = scanSignalView(db, { ...opts, untilId, scope }, 'scan');
-    const reviewed = new Set(db.prepare(`
-      SELECT DISTINCT j.value AS id FROM evolve_decisions d
-      JOIN evolve_runs r ON d.run_id = r.id, json_each(d.evidence_json, '$.topic.signalIds') j
-      WHERE r.kind = 'global' AND r.status = 'completed' AND d.created_ms >= ?
-        AND json_valid(d.evidence_json) AND j.type = 'integer'
-    `).all(cutoffTs).map(r => r.id));
+    const verification = readVerificationScope(db);
+    const view = scanSignalView(db, { ...opts, untilId, scope, verification }, 'scan');
+    const excluded = verificationEvidenceFilter(db, verification);
+    const reviewed = new Set();
+    for (const row of db.prepare(`
+      SELECT r.workspace_hash, r.conversation_id, d.evidence_json FROM evolve_decisions d
+      JOIN evolve_runs r ON d.run_id = r.id
+      WHERE r.kind = 'global' AND r.status = 'completed' AND d.created_ms >= ? AND json_valid(d.evidence_json)
+    `).iterate(cutoffTs)) {
+      if (excluded(row)) continue;
+      const ids = JSON.parse(row.evidence_json)?.topic?.signalIds;
+      if (Array.isArray(ids)) for (const id of ids) if (Number.isSafeInteger(id)) reviewed.add(id);
+    }
     for (const event of db.prepare(`
       SELECT json_extract(detail_json, '$.signalId') AS id FROM memory_events
-      WHERE event_type IN ('failed','missed','related') AND ts BETWEEN ? AND ?
+      WHERE event_type IN ('failed','missed','related') AND ts BETWEEN ? AND ? AND NOT ${verificationSql()}
         AND CASE WHEN json_valid(detail_json) THEN json_extract(detail_json, '$.source') = 'attribution' END
     `).iterate(cutoffTs, nowMs)) reviewed.add(event.id);
     const rows = db.prepare(view.sql + `
@@ -988,7 +1006,7 @@ export function scanGlobalEvolution({
     const { clusters } = groupEvolveInputs(rows, inputs);
     result.sessions = sessions.size;
     result.workspaceCount = workspaces.size;
-    result.coverage = loadCoverage(db, '', readScanMemories(db, opts), scope);
+    result.coverage = loadCoverage(db, '', readScanMemories(db, opts), scope, verification);
     db.exec('COMMIT');
     for (const cluster of clusters.slice(0, SCAN_MAX_CLUSTERS)) {
       const summary = renderCluster(cluster, new Map(), '');
@@ -1075,8 +1093,13 @@ export function markWorkspaceEvolveReviewed({
             summary.source = 'replay';
             return;
           }
+          const verification = readVerificationScope(db);
+          if (verification.excludes(wsHash)) {
+            db.exec('COMMIT;');
+            return;
+          }
           ticket = readReviewTicket(resolvedDataDir, wsHash, safeUntilId, safeCutoffTs, batchId);
-          const opts = { dataDir: resolvedDataDir, appDataDir, wsHash, cutoffTs: safeCutoffTs,
+          const opts = { dataDir: resolvedDataDir, appDataDir, wsHash, cutoffTs: safeCutoffTs, verification,
             untilId: safeUntilId, nowMs: scannedMs || nowMs };
           // 除原水位内的行，也要核对扫描后新增、会改变编辑噪声判定的会话。
           const view = scanSignalView(db, { ...opts, untilId: Number.MAX_SAFE_INTEGER, nowMs: Math.max(opts.nowMs, nowMs) }, 'mark');
@@ -1139,7 +1162,7 @@ export function markWorkspaceEvolveReviewed({
     } finally {
       db.close();
     }
-    if (summary.source === 'replay') return summary;
+    if (summary.source === 'replay' || summary.source === 'none') return summary;
     if (ticket) {
       try { unlinkSync(ticket.path); } catch { /* 票据清理失败不影响结果，过期后由 scan 清理 */ }
     }

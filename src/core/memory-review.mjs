@@ -13,14 +13,16 @@ import { activeGuardIssuedMsInTx } from './memory-tier-change.mjs';
 import { redactCredentialsDeep, redactCredentialText, redactSensitiveText } from './privacy-redact.mjs';
 import { validateRulePatchDraft } from './rule-patch-files.mjs';
 import { readImportEnabledForDelivery } from './tiangong-home.mjs';
+import { readVerificationScope } from './verification-scope.mjs';
 
 const MONTH = 30 * 86_400_000;
 const validId = id => Number.isSafeInteger(id) && id > 0;
 const project = hash => typeof hash === 'string' && /^[a-f0-9]{16}$/.test(hash);
 const soft = m => ['T0', 'T1', 'T2'].includes(m.tier);
-const active = (m, now) => m?.status === 'active' && m.createdMs > 0 && m.createdMs <= now &&
+const active = (m, now, verification) => m?.status === 'active' && m.createdMs > 0 && m.createdMs <= now &&
+  !verification.excludes(m.workspaceHash, m.sourceEvidence?.conversationId) &&
   (m.scope === 'global' && !m.workspaceHash || m.scope === 'project_private' && project(m.workspaceHash));
-const native = (m, now) => active(m, now) && m.sourceType === 'native';
+const native = (m, now, verification) => active(m, now, verification) && m.sourceType === 'native';
 const normalized = s => String(s || '').replace(/\r\n?/g, '\n').trim();
 const clean = (value, max) => redactSensitiveText(redactCredentialText(String(value || ''))).slice(0, max).replace(/[\uD800-\uDBFF]$/, '');
 const json = text => JSON.parse(text || 'null') || {};
@@ -30,13 +32,13 @@ const appliedAt = e => validId(e.detail.actionMs) ? Math.min(e.ts, e.detail.acti
 const sameScope = (a, b) => a.scope === b.scope && a.workspaceHash === b.workspaceHash;
 const applicable = (e, memory) => memory.scope === 'global' || e.workspaceHash === memory.workspaceHash;
 
-function projections(db, now, policy, scope) {
+function projections(db, now, verification, policy, scope) {
   const excluded = readEvolveDeliveryConversationsInTx(db);
   const source = db.prepare(`SELECT payload_json FROM friction_signals
     WHERE id=? AND ts=? AND workspace_hash=? AND conversation_id=? AND signal_type='cmd_fail'`);
   const eventRows = db.prepare(`
     SELECT id, ts, event_type AS eventType, conversation_id AS conversationId, channel,
-           is_subsession AS child, workspace_hash AS workspaceHash, detail_json
+           parent_conversation_id AS parentConversationId, is_subsession AS child, workspace_hash AS workspaceHash, detail_json
     FROM memory_events WHERE memory_id = ? AND ts BETWEEN ? AND ? AND event_type IN
       ('failed','missed','misdelivered','corrected','anchor_broken','anchor_verified',
        'held','used','delivered','guard_block','guard_pass','guard_false_block')
@@ -47,7 +49,8 @@ function projections(db, now, policy, scope) {
     const window = readMemoryHealthWindow(db, memory, now);
     const events = [];
     for (const { detail_json, ...row } of eventRows.iterate(memory.id, window.contentMs, now)) {
-      if (excluded.has(row.conversationId) || scope && !scope.allows(row.workspaceHash)) continue;
+      if (excluded.has(row.conversationId) || scope && !scope.allows(row.workspaceHash) ||
+          verification.excludes(row.workspaceHash, row.conversationId) || verification.conversations.has(row.parentConversationId)) continue;
       const e = { ...row, detail: json(detail_json) };
       if (window.isDismissed(e) || e.eventType === 'corrected' && window.undone.has(e.detail.revisionId)) continue;
       if (counter(e)) {
@@ -73,16 +76,17 @@ function projections(db, now, policy, scope) {
     }
     const local = events.filter(e => applicable(e, memory));
     const decision = evaluateMemoryHealth(memory, local, { now, policy, contentMs: window.contentMs });
-    const context = { ...window, events, local, decision };
+    const context = { ...window, events, local, decision, verification };
     seen.set(memory.id, context);
     return context;
   };
 }
 
-function promotionFor(m, { revisions, undone, contentMs, local, decision }) {
+function promotionFor(m, { revisions, undone, contentMs, local, decision, verification }) {
   const revision = revisions.findLast(r => {
     if (undone.has(r.id) || r.ts !== contentMs || !['update', 'review'].includes(r.action)) return false;
-    if (r.action === 'review' && json(r.evidence_json).operation !== 'rewrite') return false;
+    const proof = json(r.evidence_json);
+    if (verification.excludes(proof.workspaceHash, proof.conversationId) || r.action === 'review' && proof.operation !== 'rewrite') return false;
     const before = json(r.before_json), after = json(r.after_json);
     return before.id === m.id && after.id === m.id && normalized(before.body) && normalized(after.body) &&
       ['body', 'howToApply'].some(k => normalized(before[k]) !== normalized(after[k])) &&
@@ -107,7 +111,8 @@ function promotionFor(m, { revisions, undone, contentMs, local, decision }) {
 export function checkReviewPromotionInTx(db, memoryId, { now = Date.now() } = {}) {
   try {
     const m = validId(memoryId) && readMemorySnapshotInTx(db, memoryId);
-    if (native(m, now)) return promotionFor(m, projections(db, now)(m));
+    const verification = readVerificationScope(db);
+    if (native(m, now, verification)) return promotionFor(m, projections(db, now, verification)(m));
   } catch { /* 无法证明时不升档 */ }
   return { eligible: false, reason: '复审记忆或证据不可核对。', revisionId: 0, rewrittenMs: 0, failedSessions: 0, eventIds: [] };
 }
@@ -124,7 +129,8 @@ export function checkReviewDuplicateInTx(db, memoryId, externalId, { dataDir, no
     if (!validId(memoryId) || !validId(externalId) || !externalEnabled(db, externalId, dataDir, now)) return false;
     const m = readMemorySnapshotInTx(db, memoryId);
     const other = readMemorySnapshotInTx(db, externalId);
-    return Boolean(native(m, now) && soft(m) && active(other, now) && sameScope(m, other) &&
+    const verification = readVerificationScope(db);
+    return Boolean(native(m, now, verification) && soft(m) && active(other, now, verification) && sameScope(m, other) &&
       normalized(m.body) && normalized(m.body) === normalized(other.body));
   } catch { return false; }
 }
@@ -165,10 +171,11 @@ export function checkReviewExpansionInTx(db, memoryId, eventIds, { now = Date.no
     if (!validId(memoryId) || !Array.isArray(eventIds) || !eventIds.length || eventIds.length > 4096 ||
         new Set(eventIds).size !== eventIds.length || !eventIds.every(validId)) return denied;
     const m = readMemorySnapshotInTx(db, memoryId);
-    if (!native(m, now)) return denied;
+    const verification = readVerificationScope(db);
+    if (!native(m, now, verification)) return denied;
     const peers = db.prepare('SELECT DISTINCT memory_id AS id FROM memory_events WHERE id IN (SELECT value FROM json_each(?))')
-      .all(JSON.stringify(eventIds)).map(({ id }) => readMemorySnapshotInTx(db, id)).filter(p => native(p, now));
-    const context = projections(db, now);
+      .all(JSON.stringify(eventIds)).map(({ id }) => readMemorySnapshotInTx(db, id)).filter(p => native(p, now, verification));
+    const context = projections(db, now, verification);
     const wanted = new Set(eventIds);
     const proof = expansionFor(m, peers, context).filter(e => wanted.has(e.id));
     if (proof.length !== wanted.size) return denied;
@@ -299,12 +306,13 @@ export function canRetireInTx(db, memoryId, snapshot, { dataDir, now }) {
       !Array.isArray(guardingRevisionIds) || guardingIds.length !== guardingRevisionIds.length ||
       !guardingRevisionIds.every(validId)) return false;
   const current = readMemorySnapshotInTx(db, memoryId);
-  if (!native(current, now) || !soft(current)) return false;
-  const context = projections(db, now);
+  const verification = readVerificationScope(db);
+  if (!native(current, now, verification) || !soft(current)) return false;
+  const context = projections(db, now, verification);
   if (context(current).local.some(e => counter(e) && e.ts >= now - MONTH)) return false;
   return guardingIds.some((id, i) => {
     const guard = readMemorySnapshotInTx(db, id);
-    return native(guard, now) && sameScope(guard, current) && cause(guard) === cause(current) &&
+    return native(guard, now, verification) && sameScope(guard, current) && cause(guard) === cause(current) &&
       establishedGuard(db, guard, current, context, { dataDir, now }) === guardingRevisionIds[i];
   });
 }
@@ -351,10 +359,26 @@ function reviewTopic(m, peers, duplicates, context, now, guardRevision) {
 }
 
 // 出题即固定原件，避免登记回合时把迟到的改判误认作当时依据。升档和扩域另有不在本地事件页内的反例。
-export function reviewEvidenceDigestInTx(db, { eventIds, snapshot }) {
+export function reviewEvidenceDigestInTx(db, { eventIds, snapshot, workspaceHash }, verification = readVerificationScope(db)) {
   const { revisionIds = [], promotion, expansion } = snapshot;
   const events = new Set([...eventIds, ...(promotion?.eventIds || []), ...(expansion?.eventIds || [])]);
   const revisions = new Set([...revisionIds, promotion?.revisionId].filter(validId));
+  // 出题后才登记的验收证据，原件摘要仍完全相同。导入和审批时须同时复核页外证据。
+  if (verification.hashes.size) {
+    if (verification.hashes.has(workspaceHash)) throw new Error('验收工作区不参与复审');
+    if (validId(promotion?.revisionId)) {
+      const revision = db.prepare('SELECT evidence_json FROM memory_revisions WHERE id=?').get(promotion.revisionId);
+      const proof = json(revision?.evidence_json);
+      if (verification.excludes(proof.workspaceHash, proof.conversationId)) throw new Error('验收改写不作为升档依据');
+    }
+    const rows = db.prepare(`SELECT workspace_hash, conversation_id, parent_conversation_id FROM memory_events
+      WHERE id IN (SELECT value FROM json_each(?))`).iterate(JSON.stringify([...events]));
+    for (const row of rows) {
+      if (verification.excludes(row.workspace_hash, row.conversation_id) || verification.conversations.has(row.parent_conversation_id)) {
+        throw new Error('验收记录不作为复审依据');
+      }
+    }
+  }
   return memoryEvidenceDigestInTx(db, [...events], [...revisions]);
 }
 
@@ -370,19 +394,23 @@ export function reviewMemories({
     db.exec('BEGIN');
     const activeIds = db.prepare(`SELECT id,source_type,workspace_hash FROM project_memories
       WHERE status='active' AND created_ms <= ? AND scope IN ('global','project_private') ORDER BY id`).all(now);
-    const contexts = projections(db, now, policy ?? readEvolutionPolicyInTx(db), scope);
+    const verification = readVerificationScope(db);
+    const contexts = projections(db, now, verification, policy ?? readEvolutionPolicyInTx(db), scope);
     const groups = new Map();
     const visible = [];
     const external = [];
     for (const row of activeIds) {
       // 先滤项目再分同源组，避免停用项目凭合并、扩域、外部重复或全局反例进入导出。
-      if (scope && !scope.allows(row.workspace_hash)) continue;
+      if (verification.hashes.has(row.workspace_hash) || scope && !scope.allows(row.workspace_hash)) continue;
       if (row.source_type === 'external') {
-        if (externalEnabled(db, row.id, dataDir, now)) external.push(readMemorySnapshotInTx(db, row.id));
+        if (externalEnabled(db, row.id, dataDir, now)) {
+          const other = readMemorySnapshotInTx(db, row.id);
+          if (active(other, now, verification)) external.push(other);
+        }
         continue;
       }
       const m = readMemorySnapshotInTx(db, row.id);
-      if (!native(m, now)) continue;
+      if (!native(m, now, verification)) continue;
       const key = cause(m);
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(m);
@@ -397,7 +425,7 @@ export function reviewMemories({
       const topic = reviewTopic(m, groups.get(cause(m)), duplicates, contexts, now, guardRevision);
       if (topic) {
         topic.snapshot.revisionIds = topic.memoryIds.map(id => version.get(id).id);
-        topic.snapshot.evidenceDigest = reviewEvidenceDigestInTx(db, topic);
+        topic.snapshot.evidenceDigest = reviewEvidenceDigestInTx(db, topic, verification);
         topics.push(topic);
       }
     }

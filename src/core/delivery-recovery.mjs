@@ -30,7 +30,8 @@ export function prepareDeliveryRecovery(opts) {
       const snapshot = legacy && ensureCorrectionBackup(opts);
       if (legacy && !snapshot?.ok) return { ok: false, reason: snapshot?.reason || 'backup_failed' };
       verified = Boolean(snapshot?.ok);
-      const mark = legacy ? { since, until: opts.now, end, cursor: 0, backup: basename(dirname(snapshot.path)), digest: snapshot.digest }
+      const mark = legacy ? { since, until: opts.now, end, cursor: 0, backup: basename(dirname(snapshot.path)), digest: snapshot.digest,
+        journalVersion: 2 }
         : { done: true, end };
       const result = withEvolutionWriteTransaction(db => {
         if (version() !== initial) return null;
@@ -56,7 +57,9 @@ export function prepareDeliveryRecovery(opts) {
         AND channel='memory_get' AND event_type='related' AND json_extract(detail_json,'$.source')='memory_get_receipt'
         AND json_extract(detail_json,'$.confirmed')=0 AND json_extract(detail_json,'$.receiptSource') IS NULL ORDER BY id`)
       .all(JSON.stringify(rows.map(r => r.cid)), mark.end, mark.since, mark.until) : [];
-    return { ok: true, raw, calls, next: { ...mark, cursor: rows.at(-1)?.last ?? mark.end, done: rows.length < PAGE } };
+    // 末页只表示送达回填结束。最后一轮派生归因仍属于本批，提交成功（包括空计划）才封账。
+    const done = rows.length < PAGE;
+    return { ok: true, raw, calls, next: { ...mark, cursor: rows.at(-1)?.last ?? mark.end, done, attributionPending: done } };
   } finally { reader.close(); }
 }
 

@@ -10,7 +10,10 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { ensureCorrectionBackup, verifyCorrectionBackup } from '../src/core/correction-backup.mjs';
-import { recoveryJournal, restoreDerivedBatch } from '../src/core/correction-journal.mjs';
+import {
+  finishDerivedRecoveryInTx, needsDerivedRecovery, recordDerivedRemovalInTx, recoveryJournal, restoreDerivedBatch
+} from '../src/core/correction-journal.mjs';
+import { prepareDeliveryRecovery, finishDeliveryRecovery } from '../src/core/delivery-recovery.mjs';
 import { pathToFileURL } from 'node:url';
 import { getHomeEvolutionDbPath } from '../src/core/evolution-db-location.mjs';
 import { openEvolutionDb } from '../src/core/evolution-store.mjs';
@@ -109,6 +112,166 @@ test('纠偏按批恢复：不跨越行变更或后续修订，重复恢复无�
   assert.equal(restoreDerivedBatch(db, snapshot, digest), 0);
   db.exec('COMMIT');
   assert.deepEqual(db.prepare('SELECT event_type FROM memory_events ORDER BY id').all().map(x => x.event_type), ['injected', 'updated']);
+});
+
+function removalFixture(t) {
+  let snapshot;
+  t.after(() => snapshot?.close());
+  const { dataDir, db, root } = fixture(t);
+  db.exec(`UPDATE memory_events SET channel='context_reminder',event_type='delivered',conversation_id='a' WHERE id=1;
+    INSERT INTO memory_events(memory_id,ts,event_type,channel,conversation_id,detail_json) VALUES
+    (17,110,'misdelivered','context_reminder','a','{"source":"attribution","key":"misdelivery/event/1","deliveryId":1,"relation":"session_end"}'),
+    (17,120,'held','context_reminder','b','{"source":"attribution","key":"held/b"}'),
+    (17,130,'delivered','dispatch_brief','','{}');`);
+  const opts = { dataDir, now: 200 };
+  const page = prepareDeliveryRecovery(opts);
+  assert.equal(page.ok, true);
+  finishDeliveryRecovery(page, opts);
+  const { digest, backup: dir } = page.next;
+  snapshot = new DatabaseSync(pathToFileURL(join(root, dir, 'evolution.db')).href + '?immutable=1', { readOnly: true });
+  snapshot.exec('PRAGMA query_only=ON');
+  const event = id => db.prepare('SELECT * FROM memory_events WHERE id=?').get(id);
+  const remove = id => {
+    recordDerivedRemovalInTx(db, id);
+    db.prepare('DELETE FROM memory_events WHERE id=?').run(id);
+  };
+  db.exec('BEGIN IMMEDIATE');
+  return { db, digest, event, remove, snapshot, dataDir };
+}
+
+test('回填末页后的归因撤回可整批还原原件，之后的普通删除不跟入批次', t => {
+  const { db, digest, event, remove, snapshot } = removalFixture(t);
+  const original = event(2);
+  remove(2);
+  assert.equal(needsDerivedRecovery(db), true);
+  assert.throws(() => restoreDerivedBatch(db, snapshot, digest), /尚未完成/);
+  finishDerivedRecoveryInTx(db);
+  assert.equal(needsDerivedRecovery(db), false);
+  remove(3);
+  assert.equal(restoreDerivedBatch(db, snapshot, digest), 1);
+  assert.deepEqual(event(2), original);
+  assert.equal(event(3), undefined);
+  assert.equal(restoreDerivedBatch(db, snapshot, digest), 0);
+  db.exec('COMMIT');
+});
+
+test('恢复前核验原件、行号、同键新决定、修订与整批原子性', t => {
+  const { db, digest, event, remove, snapshot, dataDir } = removalFixture(t);
+  remove(2);
+  remove(3);
+  finishDerivedRecoveryInTx(db);
+  const wrong = backup(dataDir);
+  const other = new DatabaseSync(pathToFileURL(wrong.path).href + '?immutable=1', { readOnly: true });
+  try {
+    other.exec('PRAGMA query_only=ON');
+    assert.throws(() => restoreDerivedBatch(db, other, digest), /原件/);
+  } finally { other.close(); }
+  for (const conflict of [
+    "INSERT INTO memory_events(id,memory_id,ts,event_type) VALUES(3,18,301,'updated')",
+    `INSERT INTO memory_events(memory_id,ts,event_type,detail_json) VALUES(17,301,'used','{"source":"attribution","key":"held/b"}')`,
+    "INSERT INTO memory_revisions(memory_id,ts,action) VALUES(17,301,'update')",
+    'UPDATE memory_revisions SET rolled_back_ms=301 WHERE memory_id=17',
+    "CREATE TRIGGER reject_restore BEFORE INSERT ON memory_events WHEN NEW.id=3 BEGIN SELECT RAISE(ABORT,'不覆盖'); END"
+  ]) {
+    db.exec('SAVEPOINT variant; ' + conflict);
+    assert.throws(() => restoreDerivedBatch(db, snapshot, digest), /不覆盖/);
+    assert.equal(event(2), undefined);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM schema_meta WHERE key GLOB 'delivery_recovery_row:*'").get().n, 2);
+    db.exec('ROLLBACK TO variant; RELEASE variant');
+  }
+  assert.equal(restoreDerivedBatch(db, snapshot, digest), 2);
+  db.exec('COMMIT');
+});
+
+test('已记账的旧版再修订与撤回按写前摘要衔接，不吸收无关删除或篡改', t => {
+  const { db, digest, event, remove, snapshot } = removalFixture(t);
+  const old = event(2);
+  db.exec(`UPDATE schema_meta SET value=json_remove(value,'$.journalVersion','$.attributionPending') WHERE key='delivery_recovery_v1';
+    UPDATE memory_events SET event_type='related' WHERE id=2`);
+  const log = recoveryJournal(db);
+  log(2);
+  const prior = { ...event(2), detail: JSON.parse(event(2).detail_json) };
+  db.exec('SAVEPOINT changed; UPDATE memory_events SET ts=121 WHERE id=2');
+  const changed = event(2);
+  db.exec('UPDATE memory_events SET ts=122 WHERE id=2');
+  log(2, null, changed);
+  remove(2);
+  assert.throws(() => restoreDerivedBatch(db, snapshot, digest), /不覆盖/);
+  db.exec('ROLLBACK TO changed; RELEASE changed; UPDATE memory_events SET ts=115 WHERE id=2');
+  log(2, null, prior);
+  remove(2);
+  remove(3);
+  assert.equal(restoreDerivedBatch(db, snapshot, digest), 1);
+  assert.deepEqual(event(2), old);
+  assert.equal(event(3), undefined);
+  db.exec('COMMIT');
+});
+
+test('同批新增再撤回没有原件，不误插或占用其它行号', t => {
+  const { db, digest, event, remove, snapshot } = removalFixture(t);
+  db.exec(`UPDATE memory_events SET conversation_id='c' WHERE id=4;
+    INSERT INTO memory_events(memory_id,ts,event_type,detail_json) VALUES(17,130,'used','{"source":"attribution","key":"use/c"}')`);
+  const log = recoveryJournal(db);
+  log(4);
+  log(5, 4);
+  remove(5);
+  finishDerivedRecoveryInTx(db);
+  assert.equal(restoreDerivedBatch(db, snapshot, digest), 1);
+  assert.equal(event(4).conversation_id, '');
+  assert.equal(event(5), undefined);
+  db.exec('COMMIT');
+});
+
+test('旧版遗漏只认显式误送、原件、修订和对应反证，成功后留可查审核摘要', t => {
+  const { db, digest, event, remove, snapshot } = removalFixture(t);
+  const old = event(2);
+  db.exec(`UPDATE schema_meta SET value=json_remove(value,'$.journalVersion','$.attributionPending') WHERE key='delivery_recovery_v1';
+    INSERT INTO memory_events(memory_id,ts,event_type,conversation_id,detail_json)
+    VALUES(17,109,'used','a','{"source":"attribution","key":"use/a","deliveryId":1}')`);
+  remove(2);
+  remove(3);
+  assert.throws(() => restoreDerivedBatch(db, snapshot, digest), /需同批反证/);
+  const request = { id: 2, revisionId: 1, proofId: 5 };
+  const restore = patch => restoreDerivedBatch(db, snapshot, digest, { legacyRemovals: [{ ...request, ...patch }] });
+  for (const wrong of [{ id: 3 }, { id: 1 }, { revisionId: 2 }, { proofId: 4 }]) {
+    assert.throws(() => restore(wrong), /不覆盖/);
+    assert.equal(event(2), undefined);
+  }
+  db.exec("SAVEPOINT wrong; UPDATE memory_events SET conversation_id='c' WHERE id=5");
+  assert.throws(() => restore(), /不覆盖/);
+  db.exec('ROLLBACK TO wrong; RELEASE wrong');
+  assert.equal(restore(), 1);
+  assert.deepEqual(event(2), old);
+  assert.equal(event(3), undefined);
+  const audit = JSON.parse(db.prepare("SELECT value FROM schema_meta WHERE key='delivery_recovery_restored:2'").get().value);
+  assert.equal(audit.legacyProofId, 5);
+  assert.equal(audit.batch, digest);
+  assert.equal(audit.beforeHash, createHash('sha256').update(JSON.stringify(old)).digest('hex'));
+  db.exec('COMMIT');
+});
+
+test('旧版无事件反证时须在同一原件的独立重放中核实撤回，缺行和未封账均不足为证', t => {
+  const { db: replay, event, digest, remove, snapshot, dataDir } = removalFixture(t);
+  const path = join(dataDir, 'legacy.db');
+  const old = event(2);
+  copyFileSync(snapshot.prepare('PRAGMA database_list').get().file, path);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec('BEGIN IMMEDIATE; DELETE FROM memory_events WHERE id=2');
+    const raw = replay.prepare("SELECT value FROM schema_meta WHERE key='delivery_recovery_v1'").get().value;
+    db.prepare(`INSERT INTO schema_meta VALUES('delivery_recovery_v1',json_remove(?,'$.journalVersion','$.attributionPending'))`).run(raw);
+    const restore = replay => restoreDerivedBatch(db, snapshot, digest, { legacyRemovals: [{ id: 2, revisionId: 1, replay }] });
+    assert.throws(() => restore(snapshot), /不覆盖/);
+    remove(2);
+    replay.exec('COMMIT; PRAGMA query_only=ON');
+    assert.throws(() => restore(replay), /不覆盖/);
+    replay.exec('PRAGMA query_only=OFF; BEGIN IMMEDIATE');
+    finishDerivedRecoveryInTx(replay);
+    replay.exec('COMMIT; PRAGMA query_only=ON');
+    assert.equal(restore(replay), 1);
+    assert.deepEqual(db.prepare('SELECT * FROM memory_events WHERE id=2').get(), old);
+    db.exec('COMMIT');
+  } finally { db.close(); }
 });
 
 test('相同时间多轮生成不覆盖，跨轮校验不依赖源库存在', t => {

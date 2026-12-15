@@ -4,6 +4,31 @@
  * schema_meta 每周一条，只存计数、决策和数值，不存记忆、命令、会话或项目路径。
  */
 import { openEvolutionDb, withEvolutionWriteTransaction } from './evolution-store.mjs';
+import { readVerificationScope } from './verification-scope.mjs';
+
+// 全局提案和复审判断可能没有工作区。按原件编号核对，不依赖标题、理由或会话样本是否被截断。
+export function verificationEvidenceFilter(db, verification = readVerificationScope(db)) {
+  if (!verification.hashes.size) return () => false;
+  const lookup = (table, columns) => db.prepare(`SELECT ${columns} FROM ${table} WHERE id IN (SELECT value FROM json_each(?))`);
+  const signals = lookup('friction_signals', 'workspace_hash, conversation_id');
+  const events = lookup('memory_events', 'workspace_hash, conversation_id');
+  const memories = lookup('project_memories', 'workspace_hash');
+  const excluded = row => verification.excludes(row.workspace_hash, row.conversation_id);
+  const matches = (stmt, ids) => Array.isArray(ids) && ids.length > 0 && stmt.all(JSON.stringify(ids)).some(excluded);
+  const single = (stmt, id) => Number.isSafeInteger(id) && matches(stmt, [id]);
+  const sessions = ids => Array.isArray(ids) && ids.some(cid => verification.conversations.has(cid));
+  return row => {
+    if (excluded(row)) return true;
+    let proof;
+    try { proof = JSON.parse(row.evidence_json) || {}; } catch { proof = {}; }
+    const topic = proof.topic || proof;
+    return verification.excludes(topic.workspaceHash, topic.conversationId) || sessions(proof.sessions) ||
+      sessions(proof.conversationIds) || matches(signals, topic.signalIds) || single(signals, topic.signalId) ||
+      matches(events, topic.eventIds) || single(events, topic.eventId) || matches(events, proof.expansionEventIds) ||
+      matches(events, topic.snapshot?.promotion?.eventIds) || matches(events, topic.snapshot?.expansion?.eventIds) ||
+      matches(memories, topic.memoryIds) || single(memories, row.memory_id || topic.memoryId);
+  };
+}
 
 const WEEK = 7 * 86_400_000;
 const PREFIX = 'evolution_policy_v1:';
@@ -79,44 +104,57 @@ export function readEvolutionPolicy({ dataDir } = {}) {
 
 function signals(db, since, now) {
   // 只计本窗口内用户实际作出的决定，不能用模型自报采纳代替批准。
-  const inbox = db.prepare(
-    "SELECT status,target_kind,COUNT(*) AS n FROM evolution_inbox WHERE status IN ('approved','rejected') " +
-    'AND decided_ms > ? AND decided_ms <= ? GROUP BY status,target_kind'
-  ).all(since, now);
+  const excluded = verificationEvidenceFilter(db);
+  const inbox = db.prepare(`SELECT status,target_kind,workspace_hash,evidence_json FROM evolution_inbox
+    WHERE status IN ('approved','rejected') AND decided_ms > ? AND decided_ms <= ?`);
   const all = { approved: 0, rejected: 0, undone: 0 };
   const health = { ...all };
-  for (const row of inbox) {
-    all[row.status] += row.n;
-    if (['memory_update', 'tier_change', 'stale_cleanup'].includes(row.target_kind)) health[row.status] += row.n;
+  for (const row of inbox.iterate(since, now)) {
+    if (excluded(row)) continue;
+    all[row.status]++;
+    if (['memory_update', 'tier_change', 'stale_cleanup'].includes(row.target_kind)) health[row.status]++;
   }
-  // 合并、拆分等一次复审审批会对应多条修订，整组撤销只是一笔用户反馈。
-  const undos = db.prepare(
-    "SELECT action,COUNT(DISTINCT CASE WHEN action='review' AND json_valid(evidence_json) " +
-    "THEN COALESCE('proposal:'||json_extract(evidence_json,'$.proposalId'),id) ELSE id END) AS n " +
-    'FROM memory_revisions WHERE rolled_back_ms > ? AND rolled_back_ms <= ? GROUP BY action'
-  ).all(since, now);
-  for (const row of undos) {
-    all.undone += row.n;
-    if (['health_adjust', 'tier_change', 'review'].includes(row.action)) health.undone += row.n;
+  // 撤销可能跨周，回查原审批依据；合并、拆分等一次复审审批只计一次。
+  const proposal = db.prepare('SELECT workspace_hash,evidence_json FROM evolution_inbox WHERE id=?');
+  const excludedProposal = id => id && excluded(proposal.get(id) || {});
+  const reviews = new Set();
+  const undos = db.prepare(`SELECT action,memory_id,evidence_json,
+    CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json,'$.proposalId') END AS proposal_id
+    FROM memory_revisions WHERE rolled_back_ms > ? AND rolled_back_ms <= ?`);
+  for (const row of undos.iterate(since, now)) {
+    if (excluded(row) || excludedProposal(row.proposal_id)) continue;
+    if (row.action === 'review' && row.proposal_id) {
+      if (reviews.has(row.proposal_id)) continue;
+      reviews.add(row.proposal_id);
+    }
+    all.undone++;
+    if (['health_adjust', 'tier_change', 'review'].includes(row.action)) health.undone++;
   }
   const exists = name => db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
   if (exists('setting_calibrations')) {
-    all.undone += db.prepare('SELECT COUNT(*) AS n FROM setting_calibrations WHERE undone_ms > ? AND undone_ms <= ?')
-      .get(since, now).n;
+    const settings = db.prepare('SELECT proposal_id FROM setting_calibrations WHERE undone_ms > ? AND undone_ms <= ?');
+    for (const row of settings.iterate(since, now)) if (!excludedProposal(row.proposal_id)) all.undone++;
   }
   if (exists('rule_patch_events')) {
     // 关联记忆的规则回滚已记入 memory_revisions，此处补无记忆的回滚及取消排队。
-    all.undone += db.prepare(
-      "SELECT COUNT(DISTINCT e.proposal_id) AS n FROM rule_patch_events e JOIN rule_patch_jobs j ON j.proposal_id=e.proposal_id " +
+    const patches = db.prepare(
+      "SELECT DISTINCT e.proposal_id FROM rule_patch_events e JOIN rule_patch_jobs j ON j.proposal_id=e.proposal_id " +
       "WHERE e.ts > ? AND e.ts <= ? AND (e.status='cancelled' OR (e.status='undone' AND COALESCE(j.revision_id,0)=0))"
-    ).get(since, now).n;
+    );
+    for (const row of patches.iterate(since, now)) if (!excludedProposal(row.proposal_id)) all.undone++;
   }
   // 分母是本周剔除及本周才改判的往周剔除的并集。避免漏掉跨周改判或将同一次改判反复计入。
-  Object.assign(all, db.prepare(
-    'SELECT COUNT(*) AS discarded, COUNT(CASE WHEN d.overturned_ms > ? AND d.overturned_ms <= ? THEN 1 END) AS overturned ' +
-    "FROM evolve_decisions d JOIN evolve_runs r ON r.id=d.run_id WHERE r.status='completed' AND r.kind<>'reconsider' " +
+  const discarded = db.prepare(
+    'SELECT r.workspace_hash,r.conversation_id,d.evidence_json,d.overturned_ms FROM evolve_decisions d ' +
+    "JOIN evolve_runs r ON r.id=d.run_id WHERE r.status='completed' AND r.kind<>'reconsider' " +
     "AND d.verdict='discarded' AND d.created_ms <= ? AND (d.created_ms > ? OR (d.overturned_ms > ? AND d.overturned_ms <= ?))"
-  ).get(since, now, now, since, since, now));
+  );
+  all.discarded = all.overturned = 0;
+  for (const row of discarded.iterate(now, since, since, now)) {
+    if (excluded(row)) continue;
+    all.discarded++;
+    if (row.overturned_ms > since && row.overturned_ms <= now) all.overturned++;
+  }
   return { feedback: feedback(all), healthFeedback: feedback(health) };
 }
 

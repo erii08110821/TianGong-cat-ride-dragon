@@ -8,6 +8,7 @@
  * - 全链路 Fail-Open、UTF-8 无 BOM、所有函数内连接均在 finally 释放，不泄漏句柄
  */
 
+import { readVerificationScope, verificationSql } from './verification-scope.mjs';
 import { recoveryJournal } from './correction-journal.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { sharedMemoryTitle } from './repo-memory-key.mjs';
@@ -1702,21 +1703,21 @@ export function excludeEvolveDeliveriesInTx(db, cids) {
 
 // 旧版没有用到事件，保留最后一次历史命中作为排序依据。即使提醒来自提炼会话，
 // last_hit_ms 也可能已经被它刷新，仍须按送达原件阻止命中时间冒充使用。
-const LAST_USED_SQL = `COALESCE(
+const lastUsedSql = () => `COALESCE(
   (SELECT MAX(ts) FROM memory_events WHERE memory_id = project_memories.id AND
     (event_type = 'used' OR (event_type = 'delivered' AND channel = 'memory_get'))
-    AND NOT (${EVOLVE_MEMORY_EVENT_SQL})),
+    AND NOT ((${EVOLVE_MEMORY_EVENT_SQL} OR ${verificationSql()}))),
   CASE WHEN NOT EXISTS (SELECT 1 FROM memory_events WHERE memory_id = project_memories.id
     AND event_type = 'delivered' AND channel IN ('context_reminder', 'guard'))
     THEN last_hit_ms END, 0) AS last_used_ms`;
 
 // 情境提醒同分时按最近命中排序。面板仍展示全部命中，只有索引排除已确认提炼会话的命中。
 // 无原件的历史时间保留。最近命中确定来自提炼时，只回退到有账本依据的普通命中。
-const INDEX_LAST_HIT_SQL = `CASE WHEN EXISTS (
+const indexLastHitSql = () => `CASE WHEN EXISTS (
     SELECT 1 FROM memory_events WHERE memory_id = project_memories.id AND ts = project_memories.last_hit_ms
-      AND event_type = 'delivered' AND channel IN ('context_reminder', 'guard') AND ${EVOLVE_MEMORY_EVENT_SQL})
+      AND event_type = 'delivered' AND channel IN ('context_reminder', 'guard') AND (${EVOLVE_MEMORY_EVENT_SQL} OR ${verificationSql()}))
   THEN (SELECT MAX(ts) FROM memory_events WHERE memory_id = project_memories.id
-    AND event_type = 'delivered' AND channel IN ('context_reminder', 'guard') AND NOT (${EVOLVE_MEMORY_EVENT_SQL}))
+    AND event_type = 'delivered' AND channel IN ('context_reminder', 'guard') AND NOT ((${EVOLVE_MEMORY_EVENT_SQL} OR ${verificationSql()})))
   ELSE last_hit_ms END AS last_hit_ms`;
 
 function mapMemoryRow(row, triggers = []) {
@@ -2313,7 +2314,7 @@ export function listProjectMemories({
       params.push(...cleanIds);
     }
 
-    let sql = `SELECT *, ${LAST_USED_SQL} FROM project_memories`;
+    let sql = `SELECT *, ${lastUsedSql()} FROM project_memories`;
     if (clauses.length > 0) {
       sql += ` WHERE ${clauses.join(' AND ')}`;
     }
@@ -2420,6 +2421,11 @@ function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLoc
     const nowMs = normalizeNowMs(now);
 
     const write = (db) => {
+      const verification = readVerificationScope(db);
+      const sources = [inEvidence.conversationId, ...(Array.isArray(inEvidence.conversationIds) ? inEvidence.conversationIds : [])];
+      if (verification.hashes.has(workspaceHash) || sources.some(cid => verification.conversations.has(cid))) {
+        return { skipped: false, rejected: true, reason: 'verification_only' };
+      }
       const existing = db.prepare(
         "SELECT * FROM evolution_inbox WHERE dedupe_key = ? AND status = 'pending'"
       ).get(dedupeKey);
@@ -2739,6 +2745,7 @@ export function consumeMemoryFeedbackSignals({
         };
       }
 
+      const verification = readVerificationScope(db);
       const stmtHitMem = db.prepare(`
         UPDATE project_memories
         SET hit_count = hit_count + 1,
@@ -2794,6 +2801,14 @@ export function consumeMemoryFeedbackSignals({
         const payload = safeParseJsonObject(row.payload_json);
         const signalType = String(row.signal_type || '');
         const sigTs = Number(row.ts) > 0 ? Number(row.ts) : nowMs;
+        const testOnly = verification.excludes(row.workspace_hash, row.conversation_id);
+        // 验收保留命中线索和送达原件，但不得改写正式排序、停用记忆或成为治理依据。
+        if (testOnly && (signalType === 'memory_hit' || signalType === 'user_correction')) {
+          stmtMarkProcessed.run(row.id);
+          if (signalType === 'memory_hit') processedHits++;
+          else processedCorrections++;
+          continue;
+        }
 
         if (signalType === 'memory_hit') {
           const ids = extractIds(payload);
@@ -2854,7 +2869,7 @@ export function consumeMemoryFeedbackSignals({
                 detail: { ...detail, deliveryId: inserted }
               }, { now: nowMs });
             }
-            if (isHit) {
+            if (isHit && !testOnly) {
               const uRes = stmtHitMem.run(sigTs, sigTs, null, memId);
               hitUpdates += Number(uRes?.changes || 0);
             }
@@ -3353,8 +3368,8 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
       pending = Boolean(db.prepare('SELECT 1 FROM schema_meta WHERE key = ?').get(EXTERNAL_PENDING_PREFIX + wsHash));
       rows = db.prepare(`
         SELECT id, scope, workspace_hash, stack_tag, source_type, memory_type, category, tier, pinned, title,
-               description, guidance, how_to_apply, hosts_json, file_path, external_ref, source_evidence_json, ${INDEX_LAST_HIT_SQL}, updated_ms,
-               health, rank_score, ${LAST_USED_SQL}
+               description, guidance, how_to_apply, hosts_json, file_path, external_ref, source_evidence_json, ${indexLastHitSql()}, updated_ms,
+               health, rank_score, ${lastUsedSql()}
         FROM project_memories
         WHERE status = 'active'
           AND tier <> 'T0'
@@ -3945,7 +3960,7 @@ export function listMemoryEvents(memoryId, { dataDir, limit = 100 } = {}) {
     db = openEvolutionDb({ dataDir, readOnly: true });
     if (!db) return [];
     const safeLimit = Math.max(1, Math.min(1000, Math.trunc(Number(limit) || 100)));
-    return db.prepare(`SELECT *, ${EVOLVE_MEMORY_EVENT_SQL} AS evolve_excluded
+    return db.prepare(`SELECT *, ${EVOLVE_MEMORY_EVENT_SQL} AS evolve_excluded, ${verificationSql()} AS verification_only
       FROM memory_events WHERE memory_id = ? ORDER BY ts DESC, id DESC LIMIT ?`)
       .all(Math.trunc(Number(memoryId)), safeLimit)
       .map((r) => ({
@@ -3954,6 +3969,7 @@ export function listMemoryEvents(memoryId, { dataDir, limit = 100 } = {}) {
         ts: Number(r.ts || 0),
         eventType: String(r.event_type || ''),
         ...(r.evolve_excluded ? { evolveExcluded: true } : {}),
+        ...(r.verification_only ? { verificationOnly: true } : {}),
         conversationId: String(r.conversation_id || ''),
         parentConversationId: String(r.parent_conversation_id || ''),
         isSubsession: Number(r.is_subsession || 0) === 1,
@@ -4111,7 +4127,7 @@ export function backfillDispatchBriefConversations({
         WHERE event_type='delivered' AND channel='dispatch_brief' AND conversation_id IN (SELECT value FROM json_each(?))`)
         .all(JSON.stringify(candidates)).map(row => row.conversation_id));
       const rows = db.prepare(`
-        SELECT id, memory_id, workspace_hash, ts, parent_conversation_id, conversation_id, detail_json FROM memory_events
+        SELECT * FROM memory_events
         WHERE event_type = 'delivered' AND channel = 'dispatch_brief' AND ts >= ?
           AND parent_conversation_id IN (SELECT value FROM json_each(?))
         ORDER BY ts, id
@@ -4156,7 +4172,7 @@ export function backfillDispatchBriefConversations({
           if (stmt.run(target, JSON.stringify(patch), row.id, row.conversation_id).changes !== 1) {
             throw new Error('派工补注回填不完整');
           }
-          recordRecovery(row.id);
+          recordRecovery(row.id, null, row);
           if (changed) n++;
         }
       }
@@ -4244,7 +4260,8 @@ export function backfillMemoryGetConversations(calls, {
           AND MIN(workspace_hash='' OR workspace_hash=?) AND MIN(memory_id IN (SELECT value FROM json_each(?)))
         LIMIT 257
       `);
-      const previous = db.prepare(`SELECT id,memory_id,event_type,detail_json FROM memory_events
+      const rawDelivery = db.prepare('SELECT * FROM memory_events WHERE id=?');
+      const previous = db.prepare(`SELECT * FROM memory_events
         WHERE conversation_id=? AND channel='memory_get' AND event_type IN ('delivered','related')
         AND (json_extract(detail_json,'$.receiptUid') IN (?,?) OR json_extract(detail_json,'$.requestRef')=?)`);
       const conflict = db.prepare(`UPDATE memory_events SET detail_json=json_set(detail_json,'$.receiptConflict',?)
@@ -4292,7 +4309,7 @@ export function backfillMemoryGetConversations(calls, {
         for (const memoryId of call.ids) {
           const candidates = rows.filter(([, id]) => id === memoryId).map(([id]) => id).sort((a, b) => a - b);
           const priorId = existing.find(r => r.memory_id === memoryId)?.id;
-          const proof = { memoryId, call, candidates, priorId, historical };
+          const proof = { memoryId, call, candidates, priorId, historical, priorRow: existing.find(r => r.id === priorId) };
           // 竞争可沿原件跨窗传递。每个编号只取一次已确认的候选图，再由连通组做一对一核验。
           if (!loaded.has(memoryId)) {
             loaded.add(memoryId);
@@ -4307,12 +4324,13 @@ export function backfillMemoryGetConversations(calls, {
       }
       verifyReceiptGroups([...proofs.values()]);
       let updated = 0;
-      for (const { memoryId, call, candidates, unique, priorId, historical } of proofs.values()) {
+      for (const { memoryId, call, candidates, unique, priorId, historical, priorRow } of proofs.values()) {
         if (!call) continue;
         const confirmed = call.ids.every(id => proofs.get(key(id, call.uid))?.confirmed);
         const receipt = { ...(historical ? { recoveredRead: true } : {}), requestedMs: call.ts, receiptMs: call.receiptTs, receiptUid: call.uid,
           toolStartedMs: call.toolStartedMs, receiptSource: call.receiptSource, requestRef: call.requestRef };
         if (unique && call.ids.every(id => proofs.get(key(id, call.uid))?.unique)) {
+          const priorDelivery = historical && rawDelivery.get(candidates[0]);
           const changes = update.run(safeIdentifier(call.conversationId), safeIdentifier(call.parentConversationId),
             call.isSubsession ? 1 : 0, JSON.stringify(receipt), safeIdentifier(call.workspaceHash), candidates[0]).changes;
           if (changes !== 1) throw new Error('全文送达回填不完整');
@@ -4320,8 +4338,8 @@ export function backfillMemoryGetConversations(calls, {
             // 旧账保留原时间和回执编号供审计，不再作为第二份送达或竞争候选。
             db.prepare(`UPDATE memory_events SET detail_json=json_set(detail_json,
               '$.source','receipt_history','$.recoveredDelivery',?) WHERE id=?`).run(candidates[0], priorId);
-            recordRecovery(candidates[0]);
-            recordRecovery(priorId);
+            recordRecovery(candidates[0], null, priorDelivery);
+            recordRecovery(priorId, null, priorRow);
           } else if (priorId) removeProof.run(priorId);
           updated++;
           continue;
@@ -4331,7 +4349,7 @@ export function backfillMemoryGetConversations(calls, {
           match: confirmed ? 'covered' : candidates.length ? 'ambiguous' : 'unmatched' };
         if (priorId) {
           const json = JSON.stringify(detail);
-          if (setProof.run(call.receiptTs, json, priorId, json).changes && historical) recordRecovery(priorId);
+          if (setProof.run(call.receiptTs, json, priorId, json).changes && historical) recordRecovery(priorId, null, priorRow);
         } else {
           insertMemoryEventInTx(db, {
             memoryId, ts: call.receiptTs, eventType: 'related', channel: 'memory_get', detail,

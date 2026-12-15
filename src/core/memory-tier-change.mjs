@@ -2,6 +2,7 @@
  * 档位变化只在收件箱批准后生效。T3 的运行许可独立于可短暂滞后的送达索引。
  * 先使旧许可失效，提交成功后才发布新许可。若中途退出，下次维护以库内的决定为准。
  */
+import { verificationSql, VERIFICATION_HASHES_SQL } from './verification-scope.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -369,7 +370,8 @@ export function rollbackTierChange(rev, ctx, isCurrent) {
 export function applyGuardCorrections({ dataDir, now = Date.now(), skipIfLocked = true } = {}) {
   return change({ dataDir, now, skipIfLocked }, (db, io) => {
     const result = [];
-    const ids = db.prepare("SELECT id FROM project_memories WHERE tier='T3' AND status='active' AND source_type='native'").all();
+    const ids = db.prepare(`SELECT id FROM project_memories WHERE tier='T3' AND status='active' AND source_type='native'
+      AND workspace_hash NOT IN (${VERIFICATION_HASHES_SQL})`).all();
     for (const { id } of ids) {
       const m = readMemorySnapshotInTx(db, id);
       const guard = readGuard(db, id);
@@ -377,7 +379,7 @@ export function applyGuardCorrections({ dataDir, now = Date.now(), skipIfLocked 
       const at = Number(db.prepare('SELECT value FROM schema_meta WHERE key=?').get(SEEN + id)?.value || 0);
       const events = db.prepare(`SELECT id, detail_json FROM memory_events
         WHERE memory_id=? AND event_type='guard_false_block' AND channel='guard'
-        AND id>? AND ts<=? ORDER BY id LIMIT 256`).all(id, at, now);
+        AND id>? AND ts<=? AND NOT ${verificationSql()} ORDER BY id LIMIT 256`).all(id, at, now);
       if (!events.length) continue;
       // 复核回执后可能刚好撤销、恢复或补签。持写锁时以收窄前的许可核对整批证据。
       const permitHash = guardPermitHash(guardPermitBatch(id, guard, { dataDir }));

@@ -145,7 +145,7 @@ for (const route of ['首次确认', '迟到确认', '普通', '手动']) {
         assert.equal(f.get(id).lastUsedMs, time(29, 4));
         f.put('reader', project);
         assert.equal(f.collect(), 0);
-        assert.equal(f.attribute().removed, 2);
+        assert.equal(f.attribute().removed, 1, '纯回读仅撤回使用记录，不应产生守住');
       }
     }
     const excluded = route.endsWith('确认');
@@ -155,6 +155,7 @@ for (const route of ['首次确认', '迟到确认', '普通', '手动']) {
     assert.equal(deliveries.length, 1);
     assert.equal(deliveries[0].conversationId, route === '手动' ? '' : 'reader');
     assert.equal(events.filter(e => e.eventType === 'used').length, Number(route === '普通'));
+    assert.equal(events.filter(e => e.eventType === 'held').length, 0, '只读全文没有独立执行证据');
     const run = f.daily(31);
     assert.equal(run.proposals.length, Number(excluded));
     for (const m of [f.get(id), f.index(id), f.index(id, GLOBAL_MEMORY_INDEX_KEY)]) assert.equal(m.lastUsedMs, expected);
@@ -207,7 +208,7 @@ test('迟到确认使已发布使用时间失效，事务失败后可重试，�
     assert.equal(f.get(id).lastUsedMs, time(29, 4));
     db.exec('DROP TRIGGER refuse');
   } finally { db.close(); }
-  assert.equal(f.attribute().removed, 2);
+  assert.equal(f.attribute().removed, 1, '纯回读仅撤回使用记录，不应产生守住');
   assert.equal(f.daily(29, 3601).reason, 'daily_limit');
   assert.equal(f.get(id).lastUsedMs, time(1));
   assert.deepEqual(indexed(), [[other, id], [other, id]]);

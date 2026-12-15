@@ -8,6 +8,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { INBOX_TARGET_KINDS, NEW_TRIGGER_GUIDE, REVIEW_TRIGGER_GUIDE } from './evolution-contract.mjs';
 import { validateProposalInput } from './evolution-engine.mjs';
 import { deriveSignalCluster } from './evolution-scan.mjs';
+import { readVerificationScope } from './verification-scope.mjs';
+import { verificationEvidenceFilter } from './evolution-policy.mjs';
 import { canRetireInTx, reviewEvidenceDigestInTx } from './memory-review.mjs';
 import {
   reminderPatchIssue, createInboxProposalInTx, findMemoryUniqueKeyOwnerInTx, openEvolutionDb,
@@ -112,8 +114,9 @@ function normalizeTopic(input, kind, workspaceHash) {
 }
 
 // 只比较影响判断或授权的内容。审阅位、命中次数等运行统计变化不应使同一份真实证据失效。
-function liveEvidence(db, topic, kind) {
+function liveEvidence(db, topic, kind, verification) {
   const { workspaceHash, signalIds, memoryIds, eventIds } = topic;
+  evidence(!verification.excludes(workspaceHash));
   const signals = db.prepare('SELECT id,uid,ts,workspace_hash,conversation_id,signal_type,target,fingerprint,payload_json ' +
     'FROM friction_signals WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id').all(JSON.stringify(signalIds));
   const events = db.prepare('SELECT * FROM memory_events WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id')
@@ -124,8 +127,10 @@ function liveEvidence(db, topic, kind) {
     .all(JSON.stringify(memoryIds));
   evidence(signals.length === signalIds.length && events.length === eventIds.length && memories.length === memoryIds.length);
   const basis = [signals, events, memories];
+  // 全局回合也须核对每件原始证据。补登记不改变原件摘要，却会使旧许可失效。
+  evidence(!basis.some(rows => rows.some(row => verification.excludes(row.workspace_hash, row.conversation_id))));
   if (kind === 'review' && topic.snapshot.evidenceDigest !== undefined) {
-    evidence(reviewEvidenceDigestInTx(db, topic) === topic.snapshot.evidenceDigest);
+    evidence(reviewEvidenceDigestInTx(db, topic, verification) === topic.snapshot.evidenceDigest);
     basis.push(topic.snapshot.evidenceDigest);
   }
   if (kind === 'review' && topic.snapshot.revisionIds !== undefined) {
@@ -169,14 +174,14 @@ function originalDecision(db, decisionId) {
   return { row, run: loadRun(db, row.run_id), record: JSON.parse(row.evidence_json) };
 }
 
-function reconsiderable(db, { row, run, record }) {
+function reconsiderable(db, { row, run, record }, verification) {
   check(row.verdict === 'discarded' && !row.overturned_ms && run.status === 'completed' && run.kind !== 'reconsider',
     'not_discarded', '只能对原回合中尚未改判的剔除项发起定点提炼。');
   check(!db.prepare("SELECT 1 FROM evolve_runs WHERE kind='reconsider' AND status IN ('running','completed') " +
     "AND json_extract(summary_json,'$.decisionId')=?").get(row.id),
   'already_reconsidered', '该剔除项已发起过定点提炼，请查看对应回合。');
-  evidence(record.topic && row.topic_key === record.topic.topicKey &&
-    record.digest === liveEvidence(db, record.topic, run.kind).digest);
+  evidence(!verification.excludes(run.workspace_hash, run.conversation_id) && record.topic && row.topic_key === record.topic.topicKey &&
+    record.digest === liveEvidence(db, record.topic, run.kind, verification).digest);
 }
 
 export function startEvolutionRun(opts = {}) {
@@ -197,12 +202,14 @@ export function startEvolutionRun(opts = {}) {
     const dir = directory(opts);
     check(!db.prepare("SELECT 1 FROM evolve_runs WHERE json_extract(summary_json,'$.directory.name')=?").get(dir.name),
       'directory_reused', '本轮目录已被使用，请重新导出。');
+    const verification = readVerificationScope(db);
+    evidence(!verification.excludes(workspaceHash));
     let sourceKind = kind;
     let topics;
     if (kind === 'reconsider') {
       scope(!automatic);
       const prev = originalDecision(db, decisionId);
-      reconsiderable(db, prev);
+      reconsiderable(db, prev, verification);
       sourceKind = prev.run.kind;
       const topic = prev.record.topic;
       scope(workspaceHash === topic.workspaceHash);
@@ -217,7 +224,7 @@ export function startEvolutionRun(opts = {}) {
       topics = opts.topics.map(t => normalizeTopic(t, kind, workspaceHash));
       evidence(new Set(topics.map(t => t.topicKey)).size === topics.length);
     }
-    const grants = topics.map(topic => ({ topic, digest: liveEvidence(db, topic, sourceKind).digest }));
+    const grants = topics.map(topic => ({ topic, digest: liveEvidence(db, topic, sourceKind, verification).digest }));
     const summary = { directory: dir, automatic, sourceKind, decisionId, topicCount: grants.length, grants };
     if (opts.projectId) summary.projectId = opts.projectId;
     if (opts.agentApi) summary.agentApi = true;
@@ -275,6 +282,8 @@ function readResultFile(opts, dir) {
 
 function bindDecisions(db, run, input) {
   const { grants, sourceKind } = run.summary;
+  const verification = readVerificationScope(db);
+  evidence(!verification.excludes(run.workspace_hash, run.conversation_id));
   decision(only(input, ['runId', 'decisions', 'proposals']) && input.runId === run.id &&
     Array.isArray(input.decisions) && Array.isArray(input.proposals) && input.decisions.length === grants.length &&
     grants.length && input.proposals.length <= 1024);
@@ -294,7 +303,7 @@ function bindDecisions(db, run, input) {
     if (verdict === 'discarded') decision(!memoryId && !proposalIndexes.length);
     if (verdict === 'accepted') decision(proposalIndexes.length);
     if (verdict === 'merged') decision(memoryId || proposalIndexes.length);
-    const live = liveEvidence(db, topic, sourceKind);
+    const live = liveEvidence(db, topic, sourceKind, verification);
     evidence(live.digest === digest);
     const row = { topic, digest, live, verdict, reason: reason.trim(), memoryId, proposalIndexes };
     for (const i of proposalIndexes) owners[i].push(row);
@@ -441,6 +450,10 @@ export function checkProposalEvidenceInTx(db, proposalId, {
     evidence(db?.isTransaction && validId(proposalId) && ['pending', 'approved'].includes(status));
     const item = db.prepare('SELECT * FROM evolution_inbox WHERE id=? AND status=?').get(proposalId, status);
     evidence(item);
+    const verification = readVerificationScope(db);
+    if (verificationEvidenceFilter(db, verification)(item)) {
+      return { ok: false, reason: 'insufficient_evidence', error: '提案包含验收工作区的证据，不能批准。请驳回后重新提炼。' };
+    }
     const proof = JSON.parse(item.evidence_json);
     const rows = db.prepare(`SELECT run_id,topic_key,proposal_id,verdict,overturned_ms,evidence_json
       FROM evolve_decisions WHERE proposal_id=? OR EXISTS (
@@ -464,10 +477,11 @@ export function checkProposalEvidenceInTx(db, proposalId, {
         ids(proposalIds).includes(proposalId) && proposalIds[0] === row.proposal_id);
       if (!runs.has(row.run_id)) {
         const run = loadRun(db, row.run_id);
-        evidence(run.status === 'completed' && run.model === MODEL && run.summary.sourceKind === kind);
+        evidence(run.status === 'completed' && run.model === MODEL && run.summary.sourceKind === kind &&
+          !verification.excludes(run.workspace_hash, run.conversation_id));
         runs.set(run.id, { run, refs: [] });
       }
-      const live = liveEvidence(db, topic, kind);
+      const live = liveEvidence(db, topic, kind, verification);
       evidence(live.digest === digest);
       // 后来出现的失守可供下轮复审，不能补签本轮原本不具备升档条件的建议。
       if (kind === 'review' && (targetKind === 'tier_change' && draftPayload.guard || targetKind === 'rule_patch')) {
@@ -600,7 +614,7 @@ function reportView(row) {
   };
 }
 
-function decisionView(db, original) {
+function decisionView(db, original, verification = readVerificationScope(db)) {
   const { row, run, record } = original;
   const { topic, proposalIds, sessions } = record;
   const proposals = db.prepare(`SELECT id, status, title FROM evolution_inbox
@@ -613,7 +627,7 @@ function decisionView(db, original) {
   let reconsiderReason = '';
   if (canReconsider) {
     try {
-      reconsiderable(db, original);
+      reconsiderable(db, original, verification);
     } catch (err) {
       canReconsider = false;
       reconsiderReason = failure(err).reason;
@@ -662,8 +676,9 @@ export function listEvolutionReports({ dataDir, workspaceHash, beforeId, limit =
 export function getEvolutionReport(opts = {}) {
   return read(opts, db => {
     const run = loadRun(db, opts.runId);
+    const verification = readVerificationScope(db);
     const decisions = db.prepare('SELECT * FROM evolve_decisions WHERE run_id=? ORDER BY id').all(run.id)
-      .map(row => decisionView(db, { row, run, record: JSON.parse(row.evidence_json) }));
+      .map(row => decisionView(db, { row, run, record: JSON.parse(row.evidence_json) }, verification));
     return redactCredentialsDeep({ ok: true, report: reportView(run), decisions }).value;
   });
 }

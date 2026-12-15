@@ -8,6 +8,7 @@
  * - 退出码：0=成功 | 1=致命错误或全量拒绝 | 2=部分接受（既有成功也有被拒提案）
  */
 
+import { registerVerificationWorkspace } from '../core/verification-scope.mjs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSyncWithRetry } from '../core/atomic-fs.mjs';
@@ -259,6 +260,7 @@ function emitUsage(writeOut) {
     '                    verdict 为 accepted、merged 或 discarded。提案下标从 0 开始，证据由天工核对并补入。',
     '  report            [--workspace <abs>] [--before-id <回合编号>] [--limit 30] [--data-dir <dir>] [--json]',
     '  report            (--run-id <回合编号> | --decision-id <判断编号>) [--data-dir <dir>] [--json]',
+    '  isolate-verification --workspace <abs> --yes [--data-dir <dir>] [--json] 将独立验收工程的历史及后续证据排除出正式学习，保留审计',
     '  review-memories   [--workspace <abs>] [--data-dir <dir>] [--json]  只读复审线索与建议，不发起会话或写入提案',
     '  mark-reviewed     --workspace <abs> --until-id <n> --cutoff-ts <ms> [--batch-id <批次编号>] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
     '  list              --workspace <abs> [--status pending] [--data-dir <dir>] [--json]',
@@ -488,6 +490,13 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
       return EVOLUTION_CLI_EXIT_CODES.OK;
     }
 
+    if (command === 'isolate-verification') {
+      if (!flags.yes) throw new Error('仅限独立验收工程；将排除该工作区历史及后续学习证据，确认后加 --yes');
+      resolveRequiredWorkspace(flags);
+      const result = registerVerificationWorkspace(flags.workspace.trim(), { dataDir, now: nowMs });
+      emitJson(writeOut, result);
+      return result.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
+    }
     if (command === 'review-memories') {
       const result = reviewMemories({
         dataDir, now: nowMs, policy: readEvolutionPolicy({ dataDir }),

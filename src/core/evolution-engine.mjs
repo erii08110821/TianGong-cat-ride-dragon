@@ -19,6 +19,7 @@ import {
 } from './atomic-fs.mjs';
 import { getAntigravityRoot, readQuotaSamples } from './antigravity-db.mjs';
 import { appendEvent } from './events.mjs';
+import { verificationSql, VERIFICATION_HASHES_SQL } from './verification-scope.mjs';
 import { applyMemoryHealthProposal } from './memory-health.mjs';
 import { draftSkillName, installSkillFromDraft } from './skill-library.mjs';
 import {
@@ -1009,16 +1010,9 @@ function runD6InjectOutcomeCollection(db, {
   readTranscriptEntries,
   nowMs
 }) {
-  const querySql = workspaceHash
-    ? `SELECT * FROM friction_signals WHERE signal_type = 'inject' AND processed = 0 AND workspace_hash = ? ORDER BY ts ASC, id ASC LIMIT ${D6_BATCH_LIMIT}`
-    : `SELECT * FROM friction_signals WHERE signal_type = 'inject' AND processed = 0 ORDER BY ts ASC, id ASC LIMIT ${D6_BATCH_LIMIT}`;
-  const injectRows = workspaceHash
-    ? db.prepare(querySql).all(workspaceHash)
-    : db.prepare(querySql).all();
-
-  if (injectRows.length === 0) {
-    return { processedInjects: 0, edited: 0, noEdit: 0, deferred: 0 };
-  }
+  const injects = db.prepare(`SELECT * FROM friction_signals WHERE signal_type = 'inject' AND processed = 0
+    ${workspaceHash ? 'AND workspace_hash = ?' : ''} AND NOT ${verificationSql()}
+    ORDER BY ts ASC, id ASC LIMIT ${D6_BATCH_LIMIT}`);
 
   const stmtConvSignals = db.prepare(`
     SELECT id, ts, signal_type, target, payload_json
@@ -1064,6 +1058,8 @@ function runD6InjectOutcomeCollection(db, {
     deferredCount = 0;
     db.exec('BEGIN IMMEDIATE;');
     try {
+      // 登记、取样和回写不能交错；同一会话的所有行共享验收归属。
+      const injectRows = workspaceHash ? injects.all(workspaceHash) : injects.all();
       for (const row of injectRows) {
         const injectTs = Number(row.ts || 0);
         const windowEnd = injectTs + INJECT_OUTCOME_WINDOW_MS;
@@ -1164,14 +1160,11 @@ function markSignalIdsProcessed(dataDir, ids) {
     return runBusyRetry(() => {
       db.exec('BEGIN IMMEDIATE;');
       try {
-        const stmt = db.prepare('UPDATE friction_signals SET processed = 1 WHERE id = ?');
-        let changed = 0;
-        for (const id of ids) {
-          const res = stmt.run(id);
-          changed += Number(res?.changes || 0);
-        }
+        const result = db.prepare(`UPDATE friction_signals SET processed = 1
+          WHERE id IN (SELECT value FROM json_each(?)) AND processed = 0 AND NOT ${verificationSql()}`)
+          .run(JSON.stringify(ids));
         db.exec('COMMIT;');
-        return changed;
+        return Number(result.changes);
       } catch (err) {
         try { db.exec('ROLLBACK;'); } catch { /* noop */ }
         throw err;
@@ -1346,17 +1339,13 @@ export function runDeterministicMining({
     const dbRead = openEvolutionDb({ dataDir: resolvedDataDir, readOnly: true });
     try {
       if (dbRead) {
-        cmdPairRows = wsFilter
-          ? dbRead.prepare("SELECT * FROM friction_signals WHERE signal_type = 'cmd_fail_then_fix' AND processed = 0 AND workspace_hash = ? ORDER BY ts ASC, id ASC").all(wsFilter)
-          : dbRead.prepare("SELECT * FROM friction_signals WHERE signal_type = 'cmd_fail_then_fix' AND processed = 0 ORDER BY ts ASC, id ASC").all();
-
-        injectOutcomeRows = wsFilter
-          ? dbRead.prepare("SELECT * FROM friction_signals WHERE signal_type = 'inject_outcome' AND processed = 0 AND workspace_hash = ? ORDER BY ts ASC, id ASC").all(wsFilter)
-          : dbRead.prepare("SELECT * FROM friction_signals WHERE signal_type = 'inject_outcome' AND processed = 0 ORDER BY ts ASC, id ASC").all();
-
-        escapeRows = wsFilter
-          ? dbRead.prepare("SELECT * FROM friction_signals WHERE signal_type = 'escape_hatch' AND processed = 0 AND workspace_hash = ? ORDER BY ts ASC, id ASC").all(wsFilter)
-          : dbRead.prepare("SELECT * FROM friction_signals WHERE signal_type = 'escape_hatch' AND processed = 0 ORDER BY ts ASC, id ASC").all();
+        dbRead.exec('BEGIN');
+        const pending = dbRead.prepare(`SELECT * FROM friction_signals WHERE signal_type = ? AND processed = 0
+          ${wsFilter ? 'AND workspace_hash = ?' : ''} AND NOT ${verificationSql()} ORDER BY ts ASC, id ASC`);
+        const rows = type => wsFilter ? pending.all(type, wsFilter) : pending.all(type);
+        cmdPairRows = rows('cmd_fail_then_fix');
+        injectOutcomeRows = rows('inject_outcome');
+        escapeRows = rows('escape_hatch');
       }
     } finally {
       try { dbRead?.close(); } catch { /* noop */ }
@@ -1448,8 +1437,7 @@ export function runDeterministicMining({
       if (shouldYieldForLock()) {
         return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats };
       }
-      markSignalIdsProcessed(resolvedDataDir, r1ConsumedIds);
-      r1Stats.consumedSignals = r1ConsumedIds.length;
+      r1Stats.consumedSignals = markSignalIdsProcessed(resolvedDataDir, r1ConsumedIds);
     }
 
     // 4) R2 门禁校准（仅生成提案，绝不自动改配置）
@@ -1569,9 +1557,9 @@ export function runDeterministicMining({
       const dbDefect = openEvolutionDb({ dataDir: resolvedDataDir, readOnly: true });
       try {
         if (dbDefect) {
-          const rowCnt = ws
-            ? dbDefect.prepare("SELECT COUNT(*) AS c FROM friction_signals WHERE signal_type = 'review_defect' AND workspace_hash = ? AND ts >= ?").get(ws, sevenDaysAgo)
-            : dbDefect.prepare("SELECT COUNT(*) AS c FROM friction_signals WHERE signal_type = 'review_defect' AND ts >= ?").get(sevenDaysAgo);
+          const rowCnt = dbDefect.prepare(`SELECT COUNT(*) AS c FROM friction_signals
+            WHERE signal_type = 'review_defect' AND (? = '' OR workspace_hash = ?) AND ts >= ? AND NOT ${verificationSql()}`)
+            .get(ws, ws, sevenDaysAgo);
           recentDefectCount = Number(rowCnt?.c || 0);
         }
       } finally {
@@ -1622,8 +1610,7 @@ export function runDeterministicMining({
       if (shouldYieldForLock()) {
         return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats, r2: r2Stats };
       }
-      markSignalIdsProcessed(resolvedDataDir, r2ConsumedIds);
-      r2Stats.consumedSignals = r2ConsumedIds.length;
+      r2Stats.consumedSignals = markSignalIdsProcessed(resolvedDataDir, r2ConsumedIds);
     }
 
     return {
@@ -1985,6 +1972,12 @@ export function auditMemoryAnchors({
       return { ...empty, workspaceHash: wsHash };
     }
 
+    const check = openEvolutionDb({ dataDir: resolvedDataDir, readOnly: true });
+    try {
+      if (check?.prepare(`SELECT 1 WHERE ? IN (${VERIFICATION_HASHES_SQL})`).get(wsHash)) {
+        return { ...empty, skipped: true, reason: 'verification_workspace', workspaceHash: wsHash };
+      }
+    } finally { check?.close(); }
     const activeMemories = listProjectMemories({
       dataDir: resolvedDataDir,
       workspaceHash: wsHash,
@@ -2018,7 +2011,8 @@ export function auditMemoryAnchors({
             ORDER BY ts DESC, id DESC LIMIT 1`);
           const current = db.prepare(`
             SELECT code_anchors_json, updated_ms FROM project_memories
-            WHERE id=? AND status='active' AND workspace_hash=? AND source_type <> 'external'`);
+            WHERE id=? AND status='active' AND workspace_hash=? AND source_type <> 'external'
+              AND workspace_hash NOT IN (${VERIFICATION_HASHES_SQL})`);
           const shift = db.prepare('UPDATE project_memories SET code_anchors_json=? WHERE id=?');
           for (const { mem, result } of checked) {
             const row = current.get(mem.id, wsHash);
@@ -2089,7 +2083,7 @@ export function recentlyChangedMemoryIds(dataDir, sinceMs) {
       SELECT DISTINCT memory_id FROM memory_revisions WHERE ts >= ? OR rolled_back_ms >= ?
       UNION SELECT memory_id FROM memory_events WHERE ts >= ?
         AND (event_type='used' OR (event_type='delivered' AND channel='memory_get'))
-        AND NOT (${EVOLVE_MEMORY_EVENT_SQL})
+        AND NOT (${EVOLVE_MEMORY_EVENT_SQL} OR ${verificationSql()})
     `).iterate(sinceMs, sinceMs, sinceMs)) ids.add(row.memory_id);
   } catch { /* 不可读时仍按正文时间和原命中时间筛选 */ }
   finally { db?.close(); }
@@ -2814,7 +2808,7 @@ export function applyInboxProposalDecision({
   // 具名复审在各自的审批写事务内核对。其余入口也要防止丢失来源后退回普通手工路径。
   const reviewInTx = effectiveKind === 'tier_change' || effectiveKind === 'rule_patch' ||
     (fromReport && proposal.evidence.sourceKind === 'review' && effectiveKind === 'memory_update' && draft.operation);
-  if (!reviewInTx && (fromReport || effectiveKind === 'memory_update')) {
+  if (!reviewInTx) {
     const grant = checkProposalEvidence({ dataDir: resolvedDataDir, proposalId: proposal.id, now: nowMs });
     if (!grant.ok) return grant;
   }

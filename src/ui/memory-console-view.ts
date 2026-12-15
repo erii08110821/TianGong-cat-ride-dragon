@@ -122,6 +122,7 @@ interface DetailEvent {
   ts: number;
   eventType: string;
   evolveExcluded?: boolean;
+  verificationOnly?: boolean;
   channel: string;
   conversationId: string;
   isSubsession: boolean;
@@ -1328,6 +1329,8 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
           ev.channel ? CHANNEL_LABELS[ev.channel] || ev.channel : '',
           ev.isSubsession ? '子会话' : '',
           ev.eventType === 'delivered' && ev.evolveExcluded ? '提炼会话，不计入健康统计' : '',
+          ev.verificationOnly ? '验收工程，仅供核对，不参与学习' : '',
+          ev.eventType === 'used' && ['memory_get', 'memory_file'].includes(String(detail.relation)) ? '已读取，尚不能证明遵守' : '',
           detail.mode === 'warn' ? '警告' : detail.mode === 'deny' ? '严格' : '',
           detail.passKind === 'once' ? '单次放行' : detail.passKind === 'retry' ? '重试放行' : '',
           Array.isArray(detail.patterns) ? detail.patterns.join('、') : '',

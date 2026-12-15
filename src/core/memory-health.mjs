@@ -2,6 +2,7 @@
  * §8.2 每日确定性调整。只读已经归因的账本，绝不从送达次数猜测使用或从记忆文本猜测冲突。
  * 状态、触发器、修订、账本、提案与节流标记共用一个 BEGIN IMMEDIATE 事务。
  */
+import { verificationSql, VERIFICATION_HASHES_SQL } from './verification-scope.mjs';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isNoiseErrorCategory } from './error-fingerprint.mjs';
@@ -120,6 +121,7 @@ export function evaluateMemoryHealth(memory, evidence, {
   const events = evidence.filter(e => e.ts >= created && e.ts <= now && (!e.memoryId || e.memoryId === memory.id))
     .sort((a, b) => a.ts - b.ts || a.id - b.id);
   const used = new Set(), held = new Set(), failed = new Set(), missed = new Set(), wrong = new Set();
+  const assessed = new Set();
   const anchors = new Map(), reminders = new Map();
   const missing = [], eventIds = [];
   let corrected = false, lastUsedMs = 0;
@@ -127,7 +129,7 @@ export function evaluateMemoryHealth(memory, evidence, {
     const cid = e.conversationId;
     const type = e.eventType;
     // 提炼会话的送达原件留在时间线，但不参与使用、闲置和误送样本。独立的修订仍按原规则复核。
-    if (e.channel === 'memory_get' && e.detail?.receiptConflict) continue;
+    if (e.verificationOnly || e.channel === 'memory_get' && e.detail?.receiptConflict) continue;
     if (e.evolveExcluded && ['delivered', 'used', 'held', 'missed', 'failed', 'misdelivered'].includes(type)) continue;
     if (type === 'used' || type === 'held' || (type === 'delivered' && e.channel === 'memory_get')) lastUsedMs = e.ts;
     if (e.ts < since || isDismissed?.(e)) continue;
@@ -139,15 +141,18 @@ export function evaluateMemoryHealth(memory, evidence, {
     } else if (!cid) continue;
     else if (type === 'failed') {
       failed.add(cid);
-      if (recent) used.add(cid);
+      if (recent) { used.add(cid); assessed.add(cid); }
     } else if (type === 'missed' && recent) {
       missed.add(cid);
       missing.push(e);
     } else if (type === 'held' && recent) {
       held.add(cid);
+      assessed.add(cid);
       used.add(cid);
     } else if (type === 'used' && recent) {
       used.add(cid);
+      // 仅取阅或提及不参与守住率分母；仍更新实际使用次数与时间。
+      if (!['memory_get', 'memory_file', 'keyword', 'citation'].includes(e.detail?.relation)) assessed.add(cid);
     } else if (type === 'delivered' && e.channel === 'context_reminder') {
       reminders.set(e.id, e);
     } else if (type === 'misdelivered') {
@@ -177,7 +182,7 @@ export function evaluateMemoryHealth(memory, evidence, {
   if (under) conditions.push('under_delivered');
   if (over) conditions.push('over_delivered');
   if (idle) conditions.push('idle');
-  if (used.size >= 3 && !missed.size && held.size * 5 >= used.size * 4) conditions.push('effective');
+  if (assessed.size >= 3 && !missed.size && held.size * 5 >= assessed.size * 4) conditions.push('effective');
   if (!conditions.length) conditions.push('observing');
   const health = conditions[0];
   let tier = memory.tier, status = memory.status, proposal = '';
@@ -227,7 +232,7 @@ function readContext(db, memory, now, excluded = readEvolveDeliveryConversations
   const { revisions, undone, adoptedMs, contentMs, idleStartMs, idleSinceMs, isDismissed } = readMemoryHealthWindow(db, memory, now);
   const events = db.prepare(`
     SELECT id, ts, event_type AS eventType, conversation_id AS conversationId, channel, detail_json
-    FROM memory_events WHERE memory_id = ? AND ts >= ? AND ts <= ?
+    FROM memory_events WHERE memory_id = ? AND ts >= ? AND ts <= ? AND NOT ${verificationSql()}
       AND event_type IN ('created','used','held','missed','failed','delivered','misdelivered','corrected','anchor_broken','anchor_verified')
     ORDER BY ts, id
   `).all(memory.id, adoptedMs, now).map(e => ({ ...e, detail: json(e.detail_json), evolveExcluded: excluded.has(e.conversationId) }))
@@ -256,6 +261,7 @@ export function readHealthIssuesInTx(db, { now, policy, workspaceHash }) {
   const rows = db.prepare(`
     SELECT e.memory_id FROM memory_events e JOIN project_memories m ON m.id=e.memory_id
     WHERE m.status='active' AND m.source_type='native' AND (? IS NULL OR m.workspace_hash=?)
+      AND NOT ${verificationSql('e')} AND m.workspace_hash NOT IN (${VERIFICATION_HASHES_SQL})
       AND e.ts <= ? AND (e.event_type='failed' OR (e.event_type='missed' AND e.ts >= ?))
     GROUP BY e.memory_id,e.event_type
     HAVING COUNT(DISTINCT e.conversation_id) >= CASE WHEN e.event_type='failed' THEN 2 ELSE ? END
@@ -363,7 +369,8 @@ function daily(db, ctx) {
   const policy = readEvolutionPolicyInTx(db);
   const memories = db.prepare(`
     SELECT id FROM project_memories
-    WHERE status = 'active' AND source_type = 'native' AND created_ms <= ? ORDER BY id
+    WHERE status = 'active' AND source_type = 'native' AND created_ms <= ?
+      AND workspace_hash NOT IN (${VERIFICATION_HASHES_SQL}) ORDER BY id
   `).all(now);
   for (const { id } of memories) {
     if (hasPendingCorrectionInTx(db, id)) {
@@ -438,6 +445,7 @@ export function applyMemoryHealthProposal(draft, { proposalId, dataDir, now = Da
       const memory = readMemorySnapshotInTx(db, draft.memoryIds[0]);
       if (!memory || memory.sourceType !== 'native' || memory.status !== 'active' || memory.pinned ||
           memory.workspaceHash !== item.workspace_hash || !SOFT_TIERS.has(memory.tier)) return invalid;
+      if (db.prepare(`SELECT 1 FROM (${VERIFICATION_HASHES_SQL}) WHERE workspace_hash=?`).get(memory.workspaceHash)) return invalid;
       const { decision, latestRevisionId, automatic, events } = readContext(db, memory, ctx.now);
       if (automatic || !decision.proposal || !isDeepStrictEqual(evidence.eventIds, decision.eventIds) ||
           !isDeepStrictEqual(draftFor(db, memory, decision, latestRevisionId), draft) ||

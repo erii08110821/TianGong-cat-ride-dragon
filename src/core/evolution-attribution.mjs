@@ -251,7 +251,8 @@ export function readSignalHistory(db, memories, conversationIds, { untilId, nowM
       if (ts > nowMs || detail.receiptConflict || (receipt && detail.confirmed !== true)) continue;
       remember(cid, e.memory_id, ts, e.channel, {
         ...(receipt ? { receiptId: e.id } : { deliveryId: e.id }),
-        ...(detail.recoveredRead ? { recoveredRead: true } : {}), parent: e.parent_conversation_id, trigger: detail.trigger
+        ...(detail.recoveredRead ? { recoveredRead: true } : {}),
+        ...(e.channel === 'context_reminder' && detail.mode === 'block' ? { blocked: true } : {}), parent: e.parent_conversation_id, trigger: detail.trigger
       });
     }
     // v0.22 的命中只有原线索，没有 delivered 事件。新版尚未归并的送达也有明确的会话编号。

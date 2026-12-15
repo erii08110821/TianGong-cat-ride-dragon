@@ -170,8 +170,8 @@ test('会话有真实操作才记用到，未结束不记守住，晚到失败�
   assert.deepEqual(states().busy.map(e => e.eventType), ['used']);
   assert.deepEqual(states().ignored.map(e => e.eventType), ['misdelivered']);
   assert.equal(states().ignored[0].detail.trigger.value, 'python -c');
-  assert.deepEqual(states().quote.map(e => e.eventType), ['used', 'held']);
-  assert.deepEqual(states().get.map(e => e.eventType), ['used', 'held']);
+  assert.deepEqual(states().quote.map(e => e.eventType), ['used']);
+  assert.deepEqual(states().get.map(e => e.eventType), ['used']);
   assert.equal(states().empty, undefined);
   assert.equal(states()['no-result'], undefined);
   assert.deepEqual(states().fail.map(e => e.eventType), ['failed']);
@@ -323,16 +323,17 @@ test('命令结果按调用编号配对，跟踪编辑与全文读取，失败�
     JSON.stringify(finish) + '\n', { flag: 'a' });
   assert.equal((await f.attribute()).ok, true);
   const events = f.events(id);
-  assert.deepEqual(events.filter(e => e.eventType === 'held').map(e => e.conversationId).sort(), ['edit', 'ok', 'read']);
+  assert.deepEqual(events.filter(e => e.eventType === 'held').map(e => e.conversationId).sort(), ['edit', 'ok']);
   assert.deepEqual(events.filter(e => e.eventType === 'used').map(e => e.conversationId).sort(), ['edit', 'ok', 'read', 'wait']);
 });
 
 test('本会话纠正修订排除守住，撤销修订后重算，否定词和人工修订不算纠正', async t => {
   const f = await fixture(t);
-  const id = f.memory();
+  const id = f.memory({ commands: ['node -e'] });
+  assert.ok(updateMemoryContent(id, { body: '独立验证的初始版本' }, { ...f.ctx, now: at(0.5), actor: 'panel', reason: '登记原始条件' }).ok);
   f.summary('update');
-  f.deliver(id, 'update', 1, 'memory_get');
-  f.transcript('update', [user(2, '核对配置'), response(3, '已核对')]);
+  f.deliver(id, 'update', 1, 'session_start');
+  f.transcript('update', [user(2, '核对配置'), response(2, '', [run('node -e 1')]), result(3, 'Command exited with code 0'), response(3, '已核对')]);
   assert.equal((await f.attribute()).ok, true);
   assert.deepEqual(f.events(id).map(e => e.eventType), ['used', 'held']);
   function revision(actor, reason, n) {
@@ -393,6 +394,31 @@ test('只有升级时迁入的旧指纹可回溯，普通新增及自动补充�
 });
 
 
+test('执行前提醒不是实际命令失败，需本条提醒、同一轮和同一命令的独立成功回执', async t => {
+  const f = await fixture(t), id = f.memory({ commands: ['node acceptance.mjs'] });
+  const task = run('node acceptance.mjs');
+  const denied = { ...result(3, `Encountered error in step execution: tool call denied by pre-tool hook: 【天工记忆提醒·执行前】本条命令命中以下记忆，已暂缓执行：\n#${id} [lesson] 验收`), status: 'ERROR' };
+  const ok = result(6, 'Command exited with code 0');
+  for (const cid of ['retried', 'no-log', 'cancelled', 'failed', 'other', 'later', 'third-party', 'missing', 'wrong-id']) {
+    f.summary(cid);
+    f.deliver(id, cid);
+    if (cid !== 'no-log') f.deliver(id, cid, 3, 'context_reminder', {
+      mode: 'block', trigger: { kind: 'command', value: 'node acceptance.mjs' }
+    });
+    const first = cid === 'cancelled' ? { ...denied, status: 'CANCELLED' } :
+      cid === 'failed' ? result(3, 'Command exited with code 1') :
+      cid === 'third-party' ? result(3, 'Tool call denied') :
+      cid === 'wrong-id' ? { ...denied, content: denied.content.replace(`#${id}`, `#${id}0`) } : denied;
+    const retry = cid === 'other' ? run('node acceptance.mjs extra') : task;
+    f.transcript(cid, [response(2, '', [task]), first, ...(cid === 'later' ? [user(4, '继续')] : []),
+      ...(cid === 'missing' ? [] : [response(5, '', [retry]), ok]), response(7, '完成')]);
+  }
+  assert.ok((await f.attribute()).ok);
+  assert.deepEqual(f.events(id).filter(e => e.eventType === 'held').map(e => e.conversationId), ['retried']);
+  assert.equal(f.events(id).filter(e => e.eventType === 'used' && e.conversationId === 'retried').length, 1);
+  assert.equal((await f.attribute()).updated, 0);
+});
+
 test('A4 迟到实送只证伪漏送，宽类别不能直接判为失守，后续人工修订原样保留', async t => {
   const f = await fixture(t);
   const id = f.memory({ errorCategories: ['regex_parse_error'] });
@@ -435,4 +461,23 @@ test('A4 历史修订：旧触发器后来被替换，前后操作分别按当�
   }
   assert.ok((await f.attribute()).ok);
   assert.deepEqual(f.events(id).map(e => e.conversationId), ['run-2', 'run-7']);
+});
+
+
+test('全文回读、部分返回和关键词不证明守住，独立成功操作可证明，旧守住可撤回', async t => {
+  const f = await fixture(t), id = f.memory({ commands: ['node -e'], keywords: ['核实题目'] });
+  const done = response(9, '完成');
+  const checked = [response(4, '', [run('node -e 1')]), result(6, 'Command exited with code 0'), done];
+  for (const cid of ['read-only', 'keyword', 'correct', 'withdrawn']) {
+    f.summary(cid);
+    f.deliver(id, cid, 1, 'memory_get');
+    f.transcript(cid, cid === 'read-only' ? [user(2, '只核对返回'), done] : cid === 'keyword' ? [user(2, '核实题目'), done] : checked);
+  }
+  assert.ok((await f.attribute()).ok);
+  const held = () => f.events(id).filter(e => e.eventType === 'held').map(e => e.conversationId).sort();
+  assert.deepEqual(held(), ['correct', 'withdrawn']);
+  f.transcript('withdrawn', [user(2, '只核对返回'), done]);
+  assert.ok((await f.attribute()).ok);
+  assert.deepEqual(held(), ['correct']);
+  assert.equal((await f.attribute()).removed, 0);
 });
