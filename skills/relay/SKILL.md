@@ -55,8 +55,8 @@ node "<RELAY_CLI>" complete-stage --workspace "<项目绝对路径>" --stage "<�
 
 确认满足以下 4 项安全门：
 1. 工作区已提交基线 commit（`git status` 干净，除 `.tiangong/` 蓝图与交接文件外无未提交代码改动）；
-2. 当前全部业务 Swarm worker 与非必要后台任务均已结束并 `kill` 退役（无并发写冲突）；
-3. `.tiangong/execution-board.md`（与 `.tiangong/swarm-blueprint.json`，如有）已更新为最新基线、已完成清单、未决风险与精确下一步入口；
+2. 全图无任何 `in_progress` 切片或未关闭的可写派工租约，全部业务工程师已收口退役（无并发写冲突；`monitor`/`narrator` 发 `[done]` 休眠）；
+3. `.tiangong/execution-board.md`（与 `.tiangong/swarm-blueprint.json`，如有）已同步最新基线、已冻结契约与可恢复工作集；
 4. 未触达低配额软冻结 / 强收尾线，未命中项目硬停止条件。
 
 执行拉起命令：
@@ -65,7 +65,7 @@ node "<RELAY_CLI>" complete-stage --workspace "<项目绝对路径>" --stage "<�
 node "<RELAY_CLI>" handoff --workspace "<项目绝对路径>"
 ```
 
-- 命令内部会自动校验单调防重锁（同一源会话绝不重复拉起两个新会话）、`maxHops` 防死循环上限、配额与工作区状态，调用原生 `CreateConversation` 创建同项目同模型新会话（首条 prompt 自动带固定宪章清单、蓝图/交接板路径，以及 `mode: "swarm"` 时的官方 `native_swarm/SKILL.md` 与 `swarm_pane/SKILL.md` 必读路径），并轮询 `GetConversation` 确认进入 `RUN_STATE_RUNNING`。
+- 命令内部自动校验单调防重锁、`maxHops` 上限、配额、工作树与 v2 全图安全边界，递增 `generation` 冻结旧根只读权并保持主规划者代码写锁，随后调用原生 `CreateConversation` 创建同项目同模型新会话（v2 蓝图首条 Prompt 自动附带**可恢复工作集**：审批指纹、已冻结契约、已验收切片、待复核/阻塞项、下一批全图就绪候选及原生 `native_swarm/SKILL.md` / `swarm_pane/SKILL.md` 路径），并轮询 `GetConversation` 确认进入 `RUN_STATE_RUNNING`。
 - 核对命令输出 `ok: true` 及 `conversationId` 与 `runState` 后，向用户简要回报本棒成果与下一棒会话 ID，当前旧会话即可干净结束。
 - `LOW_QUOTA` 按 `/handoff` 安全停机。`CREATE_FAILED`、`HANDOFF_PENDING` 或超时不是未启动证明：先查原会话、阶段和登记，原参数再次调用只回查已投递的请求；不得重建计划、手动新开同一任务或强制重发。`HANDOFF_BINDING_INCOMPLETE` 表示已有新会话，须核对交接板和绑定，不得再创下一棒。只有明确确认新会话身份、项目及状态才按已交棒处理，空闲不是任务交付证据。
 

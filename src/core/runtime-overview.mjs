@@ -21,9 +21,9 @@ import { formatCapabilitiesInjectPreview, getSculta3dMode, getUiCraftMode } from
 const MAX_DOC_PREVIEW_CHARS = 48_000;
 
 const HOOK_DESCRIPTIONS = Object.freeze({
-  PreToolUse: '拦截 swarm / invoke_subagent / run_workflow 误切 3P、低配额新派、未声明模型、Swarm 蓝图前置/Wave 0/写范围冲突与老会话越线开下阶段，并在 git commit 前优先拦截高置信仓库卫生硬伤与校验非 Swarm 中大型改动独立审查（自动并轨前端与仓库卫生静态线索）',
-  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、按需注入 Swarm 配表与次级施工手册（含压缩重注）、UI Craft 前端工艺与 Sculta 3D 建模双信号自触发、非默认开关覆写、计划漂移与阶段接力提醒',
-  Stop: '检查活跃 Swarm 蓝图五段闭环、实施波次或日常非 Swarm 中大型改动是否遗漏独立审查（涉前端改动附带静态扫描线索）、源码改动是否遗漏实机流程验证，以及阶段接力会话是否遗漏拉起下一棒'
+  PreToolUse: '拦截误切 3P、低配额新派、未声明模型、工程蓝图前置与全图依赖/资源冲突、主规划者直写业务代码与老会话越线开下阶段，并在 git commit 前拦截仓库卫生硬伤与校验独立审查',
+  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、按需注入工程配表与施工手册（子成员仅注入精简边界、含压缩重注）、UI Craft 与 Sculta 3D 自触发、非默认开关覆写、计划漂移与跨根接力提醒',
+  Stop: '检查多活跃阶段蓝图闭环、独立审改与当前快照验证回执、源码改动实机流程验证以及接力防忘拉兜底'
 });
 
 const MCP_DEV_SERVER_TOOLS = Object.freeze([
@@ -35,11 +35,11 @@ const MCP_DEV_SERVER_TOOLS = Object.freeze([
 ]);
 
 const ROLE_META = Object.freeze([
-  { key: 'l1Core', label: 'L1 攻坚' },
-  { key: 'codeReviewer', label: '代码审查员' },
-  { key: 'visualReviewer', label: '视觉审查员' },
-  { key: 'l2Worker', label: 'L2 实施' },
-  { key: 'fixer', label: '修复员（Fixer）' },
+  { key: 'l1Core', label: 'L1 攻坚工程师' },
+  { key: 'codeReviewer', label: '独立代码复核' },
+  { key: 'visualReviewer', label: '独立视觉审查' },
+  { key: 'l2Worker', label: 'L2 实施工程师' },
+  { key: 'fixer', label: '替补接管（Fixer）' },
   { key: 'monitor', label: '看门狗（monitor）' }
 ]);
 

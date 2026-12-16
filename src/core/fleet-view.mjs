@@ -34,10 +34,13 @@ import {
   checkBlueprintWorkspaceScope,
   checkBlueprintWorkspaceScopeAsync,
   getActiveBlueprintPhase,
+  getActiveBlueprintPhases,
+  getBlueprintSchedule,
   getIncompleteBlueprintGates,
   readBlueprint,
   resolveBlueprintPath
 } from './blueprint.mjs';
+import { isV2Blueprint } from './blueprint-graph.mjs';
 import {
   estimateUsageCostUsd,
   formatModelLabel,
@@ -1674,24 +1677,70 @@ function enforceFleetResponseBudget(payload, maxResponseBytes) {
 
 const blueprintScopeMetaBySnapshot = new WeakMap();
 
-// 复用编队现有成员快照。静默等待、长命令和未确认的缺失均不是卡死证据。
+// 复用编队现有成员快照。静默等待、长命令和未确认的缺失均不是卡死证据（v2 覆盖全部活跃阶段）。
 export function observeBlueprintFleet(bp, members) {
-  const phase = getActiveBlueprintPhase(bp);
+  const activePhases = getActiveBlueprintPhases(bp);
+  const phasesToScan = activePhases.length > 0 ? activePhases : (getActiveBlueprintPhase(bp) ? [getActiveBlueprintPhase(bp)] : []);
   const waiting = bp.paused || bp.status === 'needs_confirmation';
   const observations = [];
-  for (const wave of phase?.stages.build.waves || []) {
-    for (const slice of wave.slices) {
-      if (slice.status !== 'in_progress') continue;
-      const matches = members.filter(m => !m.isRoot && m.depth === 1 && m.agentName === slice.owner);
-      const live = matches.filter(m => !m.killed);
-      const state = waiting ? 'paused' : live.length > 1 ? 'duplicate' : !matches.length ? 'unconfirmed'
-        : !live.length ? 'retired_before_merge' : live[0].isRunning ? 'running' : 'waiting';
-      observations.push({ slice: slice.id, state, needsReconciliation: ['duplicate', 'retired_before_merge'].includes(state) });
+  for (const phase of phasesToScan) {
+    for (const wave of phase?.stages?.build?.waves || []) {
+      for (const slice of wave.slices) {
+        if (slice.status !== 'in_progress') continue;
+        const matches = members.filter(m => !m.isRoot && m.depth === 1 && m.agentName === slice.owner);
+        const live = matches.filter(m => !m.killed);
+        const state = waiting ? 'paused' : live.length > 1 ? 'duplicate' : !matches.length ? 'unconfirmed'
+          : !live.length ? 'retired_before_merge' : live[0].isRunning ? 'running' : 'waiting';
+        observations.push({
+          slice: slice.id,
+          phaseId: phase.id,
+          owner: slice.owner,
+          state,
+          needsReconciliation: ['duplicate', 'retired_before_merge'].includes(state)
+        });
+      }
     }
   }
-  return { mode: bp.orchestration, paused: Boolean(bp.paused), observations,
-    verifiedAuthors: phase?.checkpoint?.authors?.length || 0, verifiedReviewers: phase?.checkpoint?.reviewers?.length || 0,
-    repairs: phase?.checkpoint?.repairs || 0 };
+  const primary = phasesToScan[0];
+  let verifiedAuthors = primary?.checkpoint?.authors?.length || 0;
+  let verifiedReviewers = primary?.checkpoint?.reviewers?.length || 0;
+  let repairs = primary?.checkpoint?.repairs || 0;
+  if (isV2Blueprint(bp) && bp.runtime?.sliceEvidence) {
+    const authorSet = new Set();
+    const reviewerSet = new Set();
+    let totalRepairs = 0;
+    for (const ev of Object.values(bp.runtime.sliceEvidence)) {
+      for (const a of (ev?.authors || [])) authorSet.add(a);
+      for (const r of (ev?.reviewers || [])) reviewerSet.add(r);
+      totalRepairs += Number(ev?.repairs || 0);
+    }
+    if (authorSet.size > verifiedAuthors) verifiedAuthors = authorSet.size;
+    if (reviewerSet.size > verifiedReviewers) verifiedReviewers = reviewerSet.size;
+    if (totalRepairs > repairs) repairs = totalRepairs;
+  }
+  const v2Meta = isV2Blueprint(bp)
+    ? (() => {
+        const sch = getBlueprintSchedule(bp);
+        return {
+          activePhaseIds: activePhases.map(p => p.id),
+          coordinatorWriteLocked: Boolean(bp.runtime?.coordinatorWriteLocked),
+          generation: bp.runtime?.generation || 1,
+          readyCount: sch.ready.length,
+          inProgressCount: sch.inProgress.length,
+          inReviewCount: sch.inReview.length,
+          blockedCount: sch.blocked.length
+        };
+      })()
+    : {};
+  return {
+    mode: bp.orchestration,
+    paused: Boolean(bp.paused),
+    observations,
+    verifiedAuthors,
+    verifiedReviewers,
+    repairs,
+    ...v2Meta
+  };
 }
 
 function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, members, skipSyncGitScope = false }) {
@@ -1710,11 +1759,14 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, members, s
     const bp = readBlueprint(bpPath);
     if (!bp || (bp.orchestration && bp.activeConversationId !== rootId)) return null;
 
+    const isV2 = isV2Blueprint(bp);
     const activePhase = getActiveBlueprintPhase(bp);
-    const incompleteGates = getIncompleteBlueprintGates(bp).map((g) => g.stage);
+    const activePhases = getActiveBlueprintPhases(bp);
+    const incompleteGates = getIncompleteBlueprintGates(bp).map((g) => (activePhases.length > 1 ? `${g.phaseId}.${g.stage}` : g.stage));
     const shouldAuditScope = Boolean(
       bp.kind === 'engineering' && activePhase && bp.status !== 'completed' && bp.status !== 'abandoned'
     );
+    const scopePhaseId = isV2 ? '' : (activePhase?.id || '');
 
     let scopeAudit = null;
     if (shouldAuditScope && !skipSyncGitScope) {
@@ -1723,7 +1775,7 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, members, s
           workspaceRoot: bp.workspaceRoot || workspaceRoot,
           blueprintPath: bpPath,
           conversationId: rootId,
-          phaseId: activePhase.id,
+          phaseId: scopePhaseId,
           baseCommit: activePhase.baselineCommit || '',
           dataDir,
           now
@@ -1744,7 +1796,8 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, members, s
 
     const phases = bp.phases.map((p) => {
       const allSlices = (p.stages?.build?.waves || []).flatMap((w) => w.slices || []);
-      const completedSlices = allSlices.filter((s) => s.status === 'completed' || s.status === 'skipped').length;
+      const completedSlices = allSlices.filter((s) => s.status === 'accepted' || s.status === 'completed' || s.status === 'skipped').length;
+      const inReviewSlices = allSlices.filter((s) => s.status === 'in_review').length;
       const stagesMap = {};
       for (const key of BLUEPRINT_STAGES) {
         stagesMap[key] = p.stages?.[key]?.status || 'pending';
@@ -1756,6 +1809,7 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, members, s
         baselineCommit: p.baselineCommit || p.stages?.land?.commitHash || '',
         sliceCount: allSlices.length,
         completedSliceCount: completedSlices,
+        inReviewSliceCount: inReviewSlices,
         reviewRounds: Number(p.stages?.review?.rounds || 0),
         reviewCleanZero: Boolean(p.stages?.review?.cleanZero),
         verifyMode: p.stages?.verify?.mode || 'live',
@@ -1763,7 +1817,32 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, members, s
       };
     });
 
+    let scheduleSummary = null;
+    if (isV2) {
+      const sch = getBlueprintSchedule(bp);
+      const frozenContracts = Object.entries(bp.runtime?.contracts || {})
+        .filter(([, c]) => c?.status === 'frozen' && !c?.invalidated)
+        .map(([cid]) => cid);
+      scheduleSummary = {
+        ready: sch.ready.slice(0, 8).map(s => ({ id: s.id, phaseId: s.phaseId, owner: s.owner, kind: s.kind })),
+        inProgress: sch.inProgress.slice(0, 8).map(s => ({ id: s.id, phaseId: s.phaseId, owner: s.owner })),
+        inReview: sch.inReview.slice(0, 8).map(s => ({ id: s.id, phaseId: s.phaseId, owner: s.owner })),
+        blocked: sch.blocked.slice(0, 6).map(b => ({
+          id: b.id,
+          phaseId: b.phaseId,
+          reason: (b.blockedBy || [])[0]?.reason || '等待前置依赖或资源'
+        })),
+        activeResources: Object.entries(sch.activeResources || {}).slice(0, 8).map(([res, h]) => ({
+          resource: res,
+          holderId: h?.holderId || '',
+          owner: h?.owner || ''
+        })),
+        frozenContracts: frozenContracts.slice(0, 8)
+      };
+    }
+
     const snapshot = {
+      version: bp.version || 1,
       id: bp.id,
       kind: bp.kind,
       status: bp.status,
@@ -1771,10 +1850,14 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, members, s
       goal: truncateText(bp.goal, 220),
       workspaceMode: bp.workspaceMode,
       relayLinked: Boolean(bp.relay?.linked),
+      coordinatorWriteLocked: Boolean(bp.runtime?.coordinatorWriteLocked),
+      generation: bp.runtime?.generation || 1,
       confirmationReasons: (bp.confirmationReasons || []).slice(0, 5),
       envGaps: (bp.envCheck?.gaps || []).slice(0, 5),
       activePhaseId: activePhase?.id || '',
+      activePhaseIds: activePhases.map(p => p.id),
       incompleteGates,
+      ...(scheduleSummary ? { scheduleSummary } : {}),
       ...(bp.orchestration ? { coordination: observeBlueprintFleet(bp, members) } : {}),
       scopeAudit,
       phases
@@ -1784,7 +1867,7 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, members, s
         workspaceRoot: bp.workspaceRoot || workspaceRoot,
         blueprintPath: bpPath,
         conversationId: rootId,
-        phaseId: activePhase.id,
+        phaseId: scopePhaseId,
         baseCommit: activePhase.baselineCommit || ''
       });
     }

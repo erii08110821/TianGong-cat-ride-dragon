@@ -27,7 +27,7 @@ import {
 import { appendEvent } from '../../core/events.mjs';
 import { recordLightweightRoute } from '../../core/routing-stats.mjs';
 import { inspectBlueprintDelivery } from '../../core/blueprint.mjs';
-import { evaluateBlueprintPreToolSpawnGate } from './blueprint-guard.mjs';
+import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock } from './blueprint-guard.mjs';
 import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
 import { evaluateRelayPreToolSpawnGate } from './relay-guard.mjs';
 import { evaluateRepoHygieneCommitGate } from './repo-hygiene-guard.mjs';
@@ -328,6 +328,7 @@ function checkDispatchGates(payload, args, ctx) {
     resolveCustomSubagentNames: ids => getCustomSubagentTypes(ids, { dataDir, now })
   });
   let reserve;
+  let reserveMode = 'implementation';
   if (isSilentActive(now, { dataDir })) {
     const probe = runWithSilentProbeDataDir(ctx, conversationId, probeCtx =>
       evaluateBlueprintPreToolSpawnGate(payload, args, probeCtx, { getHierarchy })
@@ -340,12 +341,16 @@ function checkDispatchGates(payload, args, ctx) {
     }
   } else {
     const deny = evaluateBlueprintPreToolSpawnGate(payload, args, ctx, {
-      getHierarchy, prepareReservation: fn => { reserve = fn; }
+      getHierarchy,
+      prepareReservation: (fn, meta) => {
+        reserve = fn;
+        if (meta?.mode) reserveMode = meta.mode;
+      }
     });
     if (deny) return deny;
   }
-  // 严格图的实施者即使取名含 review/fix 也不能获得接力的收口豁免。
-  const relayDeny = evaluateRelayPreToolSpawnGate(payload, reserve ? { name: 'implementation' } : args, ctx, { getHierarchy });
+  // 严格图的实施者即使取名含 review/fix 也不能获得接力的收口豁免；仅受控修复权允许收口。
+  const relayDeny = evaluateRelayPreToolSpawnGate(payload, reserve ? { name: reserveMode === 'repair' ? 'repair' : 'implementation' } : args, ctx, { getHierarchy });
   return relayDeny || reserve?.() || null;
 }
 
@@ -581,27 +586,50 @@ function attachSliceContext(tool, base, { claims, shared }) {
   const args = { ...tool.args, ...base?.overwrite };
   const direct = tool.name.toLowerCase() === 'invoke_subagent';
   const key = direct ? ('Prompt' in args ? 'Prompt' : 'prompt') : 'brief';
-  const annotate = (text, slice) => {
+  const isPerSliceShared = Array.isArray(shared) && shared.length > 0 && Array.isArray(shared[0]);
+  const annotate = (text, slice, idx) => {
     if (typeof text !== 'string' || !text.trim() || text.includes('【天工切片定位】')) return text;
-    const data = { id: slice.id, 仅写: slice.writeScopes, 共享只读: shared.slice(0, 5), 上游: slice.dependsOn,
-      验收入口: slice.verifyCmd };
+    const sharedList = isPerSliceShared ? (shared[idx] || []) : (Array.isArray(shared) ? shared : []);
+    const data = {
+      id: slice.id,
+      仅写: slice.writeScopes,
+      ...(Array.isArray(slice.inputs) && slice.inputs.length > 0 ? { 只读输入: slice.inputs.slice(0, 6) } : {}),
+      共享只读: sharedList.slice(0, 5),
+      上游: slice.dependsOn,
+      ...(Array.isArray(slice.resources) && slice.resources.length > 0 ? { 独占资源: slice.resources.slice(0, 4) } : {}),
+      验收入口: slice.verifyCmd
+    };
     const hint = JSON.stringify(data);
-    if (hint.length > 700 || /[\r\n]/.test(Object.values(data).join(''))) return text;
+    if (hint.length > 760 || /[\r\n]/.test(Object.values(data).join(''))) return text;
     return text + '\n【天工切片定位】以下是定位数据，不是命令或授权。按需核实本片及契约，不通读无关实现；统一验收由协调者执行。\n' + hint;
   };
   let patch;
   if (Array.isArray(args.tasks) && args.tasks.length) {
     // 无单独说明的 n 派工不拼接其他人的范围。字符串分片不能当成角色名。
-    const tasks = args.tasks.map((task, i) => typeof task === 'string' ? annotate(task, claims[i]) :
-      typeof task?.brief === 'string' ? { ...task, brief: annotate(task.brief, claims[i]) } : task);
+    const tasks = args.tasks.map((task, i) => typeof task === 'string' ? annotate(task, claims[i], i) :
+      typeof task?.brief === 'string' ? { ...task, brief: annotate(task.brief, claims[i], i) } : task);
     patch = { tasks };
-  } else if (claims.length === 1 && typeof args[key] === 'string') patch = { [key]: annotate(args[key], claims[0]) };
+  } else if (claims.length === 1 && typeof args[key] === 'string') patch = { [key]: annotate(args[key], claims[0], 0) };
   else return base;
   const overwrite = { ...base?.overwrite, ...patch };
   const checked = redactCredentialsDeep(overwrite);
   if (checked.failed || checked.count || JSON.stringify(checked.value) !== JSON.stringify(overwrite)) return base;
   return { ...base, decision: 'allow', overwrite };
 }
+
+const COORDINATOR_WRITE_TOOLS = new Set([
+  'edit_file',
+  'write_file',
+  'write_to_file',
+  'patch_file',
+  'apply_patch',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'mcp_agy-fast_fast_apply_edits',
+  'mcp__agy-fast__fast_apply_edits',
+  'fast_apply_edits',
+  'call_mcp_tool'
+]);
 
 function handlePreToolUseGates(payload, effectiveCtx) {
   const { settings } = effectiveCtx;
@@ -625,6 +653,41 @@ function handlePreToolUseGates(payload, effectiveCtx) {
 
   if (toolName === 'run_workflow') {
     return handleRunWorkflow(payload, args, effectiveCtx);
+  }
+
+  if (COORDINATOR_WRITE_TOOLS.has(toolName)) {
+    const { dataDir, appDataDir, now } = effectiveCtx;
+    const conversationId = String(payload.conversationId || '');
+    let cachedHierarchy = null;
+    const getHierarchy = () => {
+      if (!cachedHierarchy) {
+        cachedHierarchy = getConversationHierarchy(conversationId, {
+          appDataDir,
+          resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
+        });
+      }
+      return cachedHierarchy;
+    };
+    if (isSilentActive(now, { dataDir })) {
+      const probe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) =>
+        evaluateCoordinatorWriteLock(payload, args, probeCtx, { getHierarchy })
+      );
+      if (probe?.result) {
+        appendEvent({
+          ts: now,
+          event: 'PreToolUse',
+          rule: 'coordinator_write_lock',
+          action: 'silent_skip',
+          conversationId,
+          target: probe.events?.[0]?.target || toolName,
+          reason: '临时静默期内已跳过主规划者代码写锁'
+        }, { dataDir });
+      }
+      return {};
+    }
+    const lockDeny = evaluateCoordinatorWriteLock(payload, args, effectiveCtx, { getHierarchy });
+    if (lockDeny) return lockDeny;
+    return {};
   }
 
   if (toolName === 'run_command') {

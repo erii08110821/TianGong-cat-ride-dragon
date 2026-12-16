@@ -14,7 +14,7 @@ description: >-
 1. **零废话直奔下一步**：
    - **严禁**重新全仓盘点或复述暂停前的长段历史进度；
    - 直接定位上一轮 `/pause` 停手前写明的「下一步起点」立即开工；
-   - 仅当期间经历过自动压缩或客户端重启导致上下文缺失时，才快速点读 `.tiangong/pause-checkpoint.md`（或 `.tiangong/execution-board.md`）找回精确起点与分支状态。
+   - 仅当期间经历过自动压缩或客户端重启导致上下文缺失时，才快速点读 `.tiangong/pause-checkpoint.md`（或 `.tiangong/execution-board.md`）找回精确起点与分支状态；若绑定工程蓝图，先运行 `blueprint-cli resume` 与 `status` 核对在途租约与工作树后再续派。
 2. **按需恢复休眠断开的本地服务**：
    - 若当前任务依赖本地开发服务器或后台进程，先用天工 `dev_server_list` 核查状态，休眠断开的通过 `dev_server_start` 按需拉起，不要盲目另起无托管野进程；
    - 若此前保留了 `share` / `branch` 工作区或待验证命令，先核对一次最小状态再续跑。

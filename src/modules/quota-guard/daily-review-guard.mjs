@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { getAntigravityRoot, isAutomationHookPayload, readQuotaSamples } from '../../core/antigravity-db.mjs';
 import {
   computeBlueprintHash,
-  getActiveBlueprintPhase,
+  getActiveBlueprintPhases,
   resolveWorkspaceHintFromPayload,
   validateBlueprint
 } from '../../core/blueprint.mjs';
@@ -788,7 +788,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
 function isSwarmManagedSession(payload, ctx) {
   const bp = resolveBoundActiveBlueprint(payload.conversationId, payload, ctx);
   if (bp?.kind !== 'engineering' || bp.paused || !['ready', 'executing'].includes(bp.status)) return false;
-  if (!['pending', 'in_progress'].includes(getActiveBlueprintPhase(bp)?.status)) return false;
+  if (!getActiveBlueprintPhases(bp).some((p) => ['pending', 'in_progress'].includes(p.status))) return false;
   if ((bp.orchestration || bp.approvalHash) && bp.approvalHash !== computeBlueprintHash(bp)) return false;
   return validateBlueprint(bp).ok;
 }

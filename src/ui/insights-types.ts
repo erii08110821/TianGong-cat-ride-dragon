@@ -907,6 +907,7 @@ export interface FleetBlueprintPhaseSummary {
   baselineCommit: string;
   sliceCount: number;
   completedSliceCount: number;
+  inReviewSliceCount?: number;
   reviewRounds: number;
   reviewCleanZero: boolean;
   verifyMode: string;
@@ -919,7 +920,17 @@ export interface FleetBlueprintPhaseSummary {
   };
 }
 
+export interface FleetBlueprintScheduleSummary {
+  ready: Array<{ id: string; phaseId: string; owner: string; kind?: string }>;
+  inProgress: Array<{ id: string; phaseId: string; owner: string }>;
+  inReview: Array<{ id: string; phaseId: string; owner: string }>;
+  blocked: Array<{ id: string; phaseId: string; reason: string }>;
+  activeResources: Array<{ resource: string; holderId: string; owner: string }>;
+  frozenContracts: string[];
+}
+
 export interface FleetBlueprintSummary {
+  version?: number;
   id: string;
   kind: 'engineering' | 'research';
   status: string;
@@ -927,10 +938,14 @@ export interface FleetBlueprintSummary {
   goal: string;
   workspaceMode: string;
   relayLinked: boolean;
+  coordinatorWriteLocked?: boolean;
+  generation?: number;
   confirmationReasons: string[];
   envGaps: string[];
   activePhaseId: string;
+  activePhaseIds?: string[];
   incompleteGates: string[];
+  scheduleSummary?: FleetBlueprintScheduleSummary | null;
   scopeAudit: FleetBlueprintScopeAudit | null;
   phases: FleetBlueprintPhaseSummary[];
 }

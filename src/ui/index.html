@@ -1247,23 +1247,23 @@
                         </div>
                       </fieldset>
 
-                      <!-- Swarm 全链路蓝图与自动审改 LOOP -->
+                      <!-- 工程编排蓝图与独立审改闭环 -->
                       <fieldset class="card card-wide" id="fs-workflow">
-                        <legend>Swarm 全链路蓝图与自动审改 LOOP</legend>
+                        <legend>工程编排蓝图与独立审改闭环</legend>
 
                         <div class="workflow-grid">
                         <div class="field-row switch-row">
                             <div class="field-meta">
-                              <label for="require-blueprint-gate">使用 <code>/swarm</code> 默认启用 5 段全链路施工蓝图门禁</label>
-                              <span class="hint">派工前须完成只读摸底与实机环境核查并落盘通过体检的 <code>.tiangong/swarm-blueprint.json</code>（无歧义且环境就绪自动开干，有分叉或环境缺口停下确认；逃生口 <code>#skip-plan</code>）</span>
+                              <label for="require-blueprint-gate">启用依赖驱动工程蓝图门禁与主规划者代码写锁</label>
+                              <span class="hint">进入多人工程编排前须校验落盘 <code>.tiangong/swarm-blueprint.json</code>，按全图依赖与资源互斥调度（支持跨阶段并行），主规划者禁写业务代码；有歧义或环境缺口停下确认，逃生口 <code>#skip-plan</code></span>
                             </div>
                             <input id="require-blueprint-gate" name="swarmWorkflow.requireBlueprintGate" type="checkbox" switch>
                           </div>
 
                         <div class="field-row switch-row">
                             <div class="field-meta">
-                              <label for="auto-review-loop">使用 <code>/swarm</code> 默认启用独立审改闭环</label>
-                              <span class="hint">不设硬轮次上限，须 <code>0 Critical / 0 Major / 0 Minor</code> 清零退出（大波次或 ≥2 轮修复后追加干净 L1 终审），逃生口 <code>#skip-review</code></span>
+                              <label for="auto-review-loop">启用独立审改清零闭环（改过代码不得自证）</label>
+                              <span class="hint">不设硬轮次上限，须当前快照独立复核 <code>0 Critical / 0 Major / 0 Minor</code> 且通过机检验收才放行（大波次或 ≥2 轮修复保留全新独立终审），逃生口 <code>#skip-review</code></span>
                             </div>
                             <input id="auto-review-loop" name="swarmWorkflow.autoReviewLoopEnabled" type="checkbox" switch>
                           </div>

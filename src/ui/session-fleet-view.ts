@@ -2277,6 +2277,9 @@ export function mountSessionFleetView(
     if (bp.relayLinked) {
       badges.appendChild(makeEl(doc, 'span', 'tg-fleet-badge tg-ctx-badge-violet', '自动接力已联动'));
     }
+    if (bp.coordinatorWriteLocked) {
+      badges.appendChild(makeEl(doc, 'span', 'tg-fleet-badge tg-ctx-badge-primary', '主规划写锁生效'));
+    }
     head.appendChild(badges);
     card.appendChild(head);
 
@@ -2284,20 +2287,57 @@ export function mountSessionFleetView(
       card.appendChild(makeEl(doc, 'div', 'tg-fleet-bp-goal', bp.goal));
     }
 
+    const activePhaseIds = new Set(
+      Array.isArray(bp.activePhaseIds) && bp.activePhaseIds.length > 0
+        ? bp.activePhaseIds
+        : (bp.activePhaseId ? [bp.activePhaseId] : [])
+    );
     const activePhase = bp.phases.find((p) => p.id === bp.activePhaseId) || bp.phases[0];
 
     if (bp.phases.length > 1) {
       const phaseRow = makeEl(doc, 'div', 'tg-fleet-bp-phases');
       for (const p of bp.phases) {
+        const isActive = activePhaseIds.has(p.id);
+        const reviewHint = p.inReviewSliceCount && p.inReviewSliceCount > 0 ? ` · ${p.inReviewSliceCount}待审` : '';
         const pill = makeEl(
           doc,
           'span',
-          `tg-fleet-bp-phase-pill is-${p.status}${p.id === activePhase?.id ? ' is-active' : ''}`,
-          `${p.id} ${p.title}${p.sliceCount > 0 ? ` (${p.completedSliceCount}/${p.sliceCount})` : ''}`
+          `tg-fleet-bp-phase-pill is-${p.status}${isActive ? ' is-active' : ''}`,
+          `${p.id} ${p.title}${p.sliceCount > 0 ? ` (${p.completedSliceCount}/${p.sliceCount}${reviewHint})` : ''}`
         );
         phaseRow.appendChild(pill);
       }
       card.appendChild(phaseRow);
+    }
+
+    const sch = bp.scheduleSummary;
+    if (sch) {
+      const summaryParts: string[] = [];
+      if (sch.inProgress.length > 0) {
+        summaryParts.push(`在途 ${sch.inProgress.length}：${sch.inProgress.slice(0, 4).map((s) => `${s.id}(${s.owner})`).join('、')}`);
+      }
+      if (sch.ready.length > 0) {
+        summaryParts.push(`可派就绪 ${sch.ready.length}：${sch.ready.slice(0, 4).map((s) => `${s.id}[${s.phaseId}]`).join('、')}`);
+      }
+      if (sch.inReview.length > 0) {
+        summaryParts.push(`待独立复核 ${sch.inReview.length}：${sch.inReview.slice(0, 4).map((s) => s.id).join('、')}`);
+      }
+      if (sch.frozenContracts.length > 0) {
+        summaryParts.push(`已冻结契约：${sch.frozenContracts.slice(0, 4).join('、')}`);
+      }
+      if (sch.activeResources.length > 0) {
+        summaryParts.push(`资源锁：${sch.activeResources.slice(0, 3).map((r) => `${r.resource}@${r.holderId}`).join('、')}`);
+      }
+      if (summaryParts.length > 0) {
+        card.appendChild(makeEl(doc, 'div', 'tg-fleet-bp-goal', summaryParts.join(' | ')));
+      }
+      if (sch.blocked.length > 0) {
+        const blockedText = sch.blocked
+          .slice(0, 3)
+          .map((b) => `${b.id}[${b.phaseId}]: ${b.reason}`)
+          .join('；');
+        card.appendChild(makeEl(doc, 'div', 'tg-fleet-bp-goal', `当前阻塞（${sch.blocked.length}）：${blockedText}`));
+      }
     }
 
     if (activePhase) {

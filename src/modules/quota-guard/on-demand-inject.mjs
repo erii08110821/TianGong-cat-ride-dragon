@@ -26,11 +26,14 @@ import {
   BLUEPRINT_STAGES,
   computeBlueprintHash,
   getActiveBlueprintPhase,
+  getActiveBlueprintPhases,
   getBlueprintDispatchWindow,
   getBlueprintBinding,
+  getBlueprintSchedule,
   readBlueprint,
   resolveWorkspaceHintFromPayload
 } from '../../core/blueprint.mjs';
+import { isV2Blueprint } from '../../core/blueprint-graph.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
 import { countTranscriptCompactions, getRelayBinding, getTargetNextStage, readRelayState } from '../../core/relay.mjs';
 import { hasUserDirective } from './escape-hatch.mjs';
@@ -825,19 +828,44 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
     const shouldInject = isChild ? treeHasActiveSwarm && activeBp : triggeredByCommand || treeHasActiveSwarm || activeBp || relay;
     if (shouldInject) {
       const tableText = formatSwarmRoleTableText(settings);
+      const isV2 = Boolean(activeBp && isV2Blueprint(activeBp));
       const phase = getActiveBlueprintPhase(activeBp);
-      const role = isChild ? `蜂群成员 ${hierarchy.self.agentName || ''}（仅按分工执行，不接管主会话）` : '主协调者';
-      // 不使用 updatedAt、活跃人数等易变噪声。只存摘要，不持久化阶段、模型输入或成员名。
-      const fingerprint = hashText(JSON.stringify([
-        rootId, role, tableText, qg.swarmWorkflow, relay,
-        activeBp && [activeBp.workspaceRoot, activeBp.id, computeBlueprintHash(activeBp), activeBp.paused,
-          activeBp.status, activeBp.relay.linked, phase?.id, phase?.status, BLUEPRINT_STAGES.map(key => phase?.stages[key]?.status),
-          !isChild && getBlueprintDispatchWindow(activeBp).map(s => s.id)]
-      ]));
+      const activePhases = activeBp ? getActiveBlueprintPhases(activeBp) : [];
+      const schedule = activeBp && isV2 ? getBlueprintSchedule(activeBp) : null;
+      const role = isChild ? `工程成员 ${hierarchy.self.agentName || ''}（仅按分工执行，不接管主会话）` : '主规划者';
+      // 不使用 updatedAt、活跃人数等易变噪声。子成员仅按本会话归属与代际去重，不注入全图与完整角色表。
+      const fingerprint = isChild
+        ? hashText(JSON.stringify([
+            rootId,
+            role,
+            activeBp && [activeBp.workspaceRoot, activeBp.id, activeBp.paused, activeBp.status, activeBp.runtime?.generation || 1]
+          ]))
+        : hashText(JSON.stringify([
+            rootId, role, tableText, qg.swarmWorkflow, relay,
+            activeBp && [
+              activeBp.workspaceRoot,
+              activeBp.id,
+              computeBlueprintHash(activeBp),
+              activeBp.paused,
+              activeBp.status,
+              activeBp.relay.linked,
+              isV2 ? (activeBp.runtime?.generation || 1) : 1,
+              isV2 ? Boolean(activeBp.runtime?.coordinatorWriteLocked) : false,
+              isV2
+                ? activePhases.map(p => [p.id, p.status, BLUEPRINT_STAGES.map(k => p.stages[k]?.status)])
+                : [phase?.id, phase?.status, BLUEPRINT_STAGES.map(key => phase?.stages[key]?.status)],
+              isV2
+                ? [schedule.ready.map(s => s.id), schedule.inProgress.map(s => s.id), schedule.inReview.map(s => s.id), schedule.blocked.map(b => b.id)]
+                : getBlueprintDispatchWindow(activeBp).map(s => s.id)
+            ]
+          ]));
       const compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
       const compactedSinceLastInject = Boolean(prev) && compactionCount > Number(prev.compactionCount || 0);
       if (!prev || prev.fingerprint !== fingerprint || compactedSinceLastInject) {
-        const playbookAnchor = buildSwarmPlaybookAnchor(payload, ctx, activeBp);
+        const playbookAnchor = buildSwarmPlaybookAnchor(payload, ctx, activeBp, {
+          isChild,
+          agentName: hierarchy?.self?.agentName || ''
+        });
         const roleLine = `- 当前角色：${role}${relay ? ` | 接力阶段：${relay.id} (${relay.status})` : ''}`;
         let uiHintLine = '';
         if (
@@ -860,10 +888,12 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
             markStateKey(uiKey, { preset, signal: 'swarm_blueprint', compactionCount, injectedAt: now }, { dataDir, now });
           }
         }
-        const combinedText = `${tableText}\n${roleLine}\n\n${playbookAnchor}${uiHintLine}`;
+        const combinedText = isChild
+          ? playbookAnchor
+          : `${tableText}\n${roleLine}\n\n${playbookAnchor}${uiHintLine}`;
         markStateKey(stateKey, { fingerprint, compactionCount }, { dataDir, now });
         const prefixNotice = compactedSinceLastInject
-          ? `【天工压缩后锚点重注】检测到本会话已触发第 ${compactionCount} 次上下文压缩，重新注入 Swarm 配表、施工手册与蓝图路径：\n`
+          ? `【天工压缩后锚点重注】检测到本会话已触发第 ${compactionCount} 次上下文压缩，重新注入${isChild ? '工程成员执行边界' : '编排配表、施工手册与蓝图路径'}：\n`
           : '';
         injectSteps.push({
           systemMessage: {

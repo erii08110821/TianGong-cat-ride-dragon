@@ -33,7 +33,7 @@ const SIDECAR_ID = 'tiangong-bridge';
 const MAX_BODY_BYTES = 512 * 1024;
 const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.28.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.29.0';
 
 function createCodedError(message, code, status = 400, extra = {}) {
   const err = new Error(message);

@@ -12,6 +12,7 @@ import { existsSync } from 'node:fs';
 import { getConversationHierarchy, getSwarmChildren, readQuotaSamples } from '../../core/antigravity-db.mjs';
 import {
   getActiveBlueprintPhase,
+  getActiveBlueprintPhases,
   inspectBlueprintDelivery,
   getBlueprintBinding,
   readBlueprint,
@@ -148,8 +149,12 @@ export function handleStop(payload, ctx) {
     }
   }
 
-  const delivery = !silentActive && blueprintGateEnabled && !hasEscapeHatch(lastUserInput, '#skip-plan')
-    ? inspectBlueprintDelivery(payload, effectiveCtx, 'land') : null;
+  const delivery = !silentActive && blueprintGateEnabled &&
+    !hasEscapeHatch(lastUserInput, '#skip-plan') &&
+    !hasEscapeHatch(lastUserInput, '#skip-review') &&
+    !hasEscapeHatch(lastUserInput, '#skip-verify') &&
+    (getChildren().runningNonMonitorWorkers || []).length === 0
+    ? inspectBlueprintDelivery(payload, effectiveCtx, 'stop') : null;
   if (delivery && !delivery.ok) {
     const key = conversationId + '::blueprintUnverified::' + delivery.message;
     if (!hasStateKey(key, { dataDir, now })) {
@@ -198,9 +203,22 @@ export function handleStop(payload, ctx) {
               exemptedByBlueprint = true;
             }
           } else {
-            const activePhase = getActiveBlueprintPhase(bp);
-            const revStatus = activePhase?.stages?.review?.status;
-            if (revStatus === 'completed' || revStatus === 'skipped') {
+            const activePhases = getActiveBlueprintPhases(bp);
+            const startedPhases = activePhases.filter((p) => {
+              const st = p?.stages;
+              const anySliceStarted = (st?.build?.waves || []).some((w) =>
+                (w?.slices || []).some((s) => s.status !== 'pending')
+              );
+              return p.status === 'in_progress' || anySliceStarted || st?.build?.status !== 'pending' || st?.freeze?.status === 'completed';
+            });
+            const phasesToCheck = startedPhases.length > 0 ? startedPhases : (activePhases.length > 0 ? [activePhases[0]] : []);
+            if (
+              phasesToCheck.length > 0 &&
+              phasesToCheck.every((p) => {
+                const revStatus = p?.stages?.review?.status;
+                return revStatus === 'completed' || revStatus === 'skipped';
+              })
+            ) {
               exemptedByBlueprint = true;
             }
           }

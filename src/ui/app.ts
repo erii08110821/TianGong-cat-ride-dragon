@@ -472,16 +472,16 @@ interface RoleDef {
 }
 
 const ROLE_DEFS: RoleDef[] = [
-  { key: 'l1Core', title: 'L1 攻坚', hint: '复杂架构/无契约难点' },
-  { key: 'codeReviewer', title: '代码审查员', hint: '只读综合代码审查' },
-  { key: 'visualReviewer', title: '视觉审查员', hint: '截图与控制台审查' },
-  { key: 'l2Worker', title: 'L2 实施', hint: '契约冻结后的并行切片' },
-  { key: 'fixer', title: '修复员（Fixer）', hint: '审改闭环热缓存修复' },
-  { key: 'monitor', title: '看门狗（monitor）', hint: '定时巡检防死锁（硬锁定）' }
+  { key: 'l1Core', title: 'L1 攻坚工程师', hint: '复杂架构、核心契约与高难攻坚' },
+  { key: 'codeReviewer', title: '独立代码复核', hint: '独立只读审查或受控审改复核' },
+  { key: 'visualReviewer', title: '独立视觉审查', hint: '多断点截图与控制台审查' },
+  { key: 'l2Worker', title: 'L2 实施工程师', hint: '契约冻结后的独立切片实施' },
+  { key: 'fixer', title: '替补接管（Fixer）', hint: '失联或反复不收敛时接替修复（实验验证前保留）' },
+  { key: 'monitor', title: '看门狗（monitor）', hint: '按需防死锁巡检（硬锁定轻量模型）' }
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.28.0';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.29.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -505,10 +505,11 @@ const RULE_LABELS: Record<string, string> = {
   repo_hygiene_before_commit: '提交前仓库卫生防泄露门禁',
   stop_require_daily_review: '日常中大型改动审查兜底',
   stop_require_live_verification: '实机验证防偷懒门禁',
-  require_swarm_blueprint: 'Swarm 蓝图前置门禁',
-  block_blueprint_wave0_unfrozen: 'Wave 0 未冻结拦截',
-  block_blueprint_scope_conflict: '写范围重叠前移拦截',
-  stop_blueprint_incomplete: '蓝图五段闭环兜底',
+  require_swarm_blueprint: '工程蓝图前置与全图依赖门禁',
+  coordinator_write_lock: '主规划者代码写锁',
+  block_blueprint_wave0_unfrozen: '契约基线未冻结拦截',
+  block_blueprint_scope_conflict: '写范围与资源冲突拦截',
+  stop_blueprint_incomplete: '蓝图多阶段闭环兜底',
   swarm_plan_drift_remind: 'Swarm 蜂巢计划漂移提醒',
   relay_should_handoff: '阶段接力换棒提醒',
   relay_block_next_phase_in_old_session: '老会话越线开下阶段拦截',

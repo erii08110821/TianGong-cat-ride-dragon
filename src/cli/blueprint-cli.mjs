@@ -20,17 +20,24 @@ import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-red
 import { decodeUtf8Text } from '../core/text-file-encoding.mjs';
 import {
   advanceBlueprintStage,
-  setBlueprintPaused,
-  reassignBlueprintSlice,
   approveBlueprint,
   checkBlueprintWorkspaceScope,
   closeBlueprint,
+  confirmBlueprintAttempt,
   getActiveBlueprintPhase,
+  getActiveBlueprintPhases,
+  getBlueprintSchedule,
   getIncompleteBlueprintGates,
+  grantSliceRepair,
   initBlueprint,
+  invalidateBlueprintTarget,
+  manageBlueprintResource,
+  migrateBlueprintV1ToV2,
   readBlueprint,
+  reassignBlueprintSlice,
   resolveBlueprintPath,
   sanitizeBlueprint,
+  setBlueprintPaused,
   syncExecutionBoardFile,
   validateBlueprint
 } from '../core/blueprint.mjs';
@@ -80,7 +87,15 @@ const VALUE_FLAGS = new Set([
   'rounds',
   'base',
   'reason',
-  'owner'
+  'owner',
+  'member',
+  'model',
+  'attempt',
+  'identity',
+  'action',
+  'resource',
+  'holder',
+  'contract'
 ]);
 
 const NON_EMPTY_VALUE_FLAGS = new Set([
@@ -92,7 +107,10 @@ const NON_EMPTY_VALUE_FLAGS = new Set([
   'stage',
   'slice',
   'status',
-  'base'
+  'base',
+  'attempt',
+  'resource',
+  'action'
 ]);
 
 function parseBoolLiteral(rawVal) {
@@ -258,24 +276,29 @@ function emitBlueprintOutput(payload, exitCode, { compact = false, outcome = '',
 
 function printUsage() {
   process.stdout.write([
-    '天工（TianGong）Swarm 5 段式全链路施工蓝图 CLI',
-    '用法：node dist/blueprint-cli.mjs <init|validate|approve|pause|resume|reassign|advance|check-scope|status|render-board|close> [选项]',
+    '天工（TianGong）依赖驱动工程施工蓝图 CLI（v2 / 兼容 v1）',
+    '用法：node dist/blueprint-cli.mjs <init|validate|approve|migrate|pause|resume|reassign|grant-repair|confirm|resource|invalidate|advance|check-scope|status|render-board|close> [选项]',
     '',
     '常用选项：',
     '  --workspace <路径>          项目根目录（默认当前目录）',
     '  --file <JSON路径>           init / validate 读取的蓝图 JSON 文件（亦可用 --stdin）',
     '  --kind <engineering|research> 快捷覆盖蓝图类型',
     '  --require-approval          强制进入 needs_confirmation 等用户拍板',
-    '  --phase <ID>                advance / check-scope 指定阶段 ID（默认当前活跃 Phase）',
+    '  --phase <ID>                advance / check-scope 指定阶段 ID（v2 切片推进自动按全图定位）',
     '  --stage <freeze|build|review|verify|land>  advance 要推进的阶段门',
-    '  --slice <ID>                advance 要推进的单个切片 ID',
-    '  --status <pending|in_progress|completed|skipped> 目标状态（默认 completed）',
+    '  --slice <ID>                advance / grant-repair / confirm / invalidate 指定切片 ID',
+    '  --status <pending|in_progress|in_review|accepted|blocked|completed|skipped> 目标状态',
+    '  --member / --owner <名字>   reassign / grant-repair 指定目标工程师',
+    '  --model <模型ID>            grant-repair 指定目标工程师模型档位',
+    '  --attempt <ID> --identity <标识> confirm 确认派工回执/超时/撤销',
+    '  --action <acquire|release> --resource <键> --holder <ID> resource 管理独占资源锁',
+    '  --contract <ID>             invalidate 按契约 ID 失效下游证据',
     '  --summary <摘要>            本段完成摘要或说明',
     '  --evidence <实证>           verify 阶段的实机验证证据',
     '  --commit <SHA>              land 阶段的基线提交号（默认自动读取 HEAD）',
     '  --rounds <N>                review 阶段累计审查轮次',
     '  --base <SHA>                check-scope 对比基准提交号',
-    '  --abandoned --reason <原因> close 时标记放弃',
+    '  --abandoned --reason <原因> close / invalidate / grant-repair 说明原因',
     '  --text / --compact          输出防刷屏紧凑文本与单行 tg-done 机器状态（默认 JSON）',
     '',
     '统一退出码：0=成功 | 1=运行错误或体检失败 | 2=参数/用法错误 | 3=带告警完成（如越界或建议换棒） | 4=需人工决策门禁（禁盲目重试）'
@@ -336,6 +359,90 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
     : (process.env.ANTIGRAVITY_APP_DATA_DIR || undefined);
 
   try {
+    if (command === 'migrate') {
+      const res = migrateBlueprintV1ToV2({ workspaceRoot, blueprintPath, conversationId, dataDir, appDataDir });
+      const exitCode = !res.ok
+        ? CLI_EXIT_CODES.ERROR
+        : (res.blueprint?.status === 'needs_confirmation' ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.OK);
+      const textLines = res.ok
+        ? [res.migrated
+            ? `蓝图已安全迁移至 v2（原版备份：${res.backupPath || '-'}，状态：${res.blueprint?.status || ''}）`
+            : '蓝图已是 v2，无需迁移。']
+        : [`! ${res.message || res.code || '蓝图迁移失败'}`];
+      return emitBlueprintOutput({ command, ...res }, exitCode, {
+        compact,
+        textLines,
+        doneFields: { migrated: Boolean(res.migrated), status: res.blueprint?.status || '', code: res.code || '' }
+      });
+    }
+    if (command === 'grant-repair') {
+      const res = grantSliceRepair({
+        workspaceRoot,
+        blueprintPath,
+        conversationId,
+        sliceId: typeof flags.slice === 'string' ? flags.slice : '',
+        memberName: typeof flags.member === 'string' ? flags.member : (typeof flags.owner === 'string' ? flags.owner : ''),
+        model: typeof flags.model === 'string' ? flags.model : '',
+        reason: typeof flags.reason === 'string' ? flags.reason : '',
+        dataDir,
+        appDataDir
+      });
+      return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, {
+        compact,
+        textLines: [res.ok ? `已向 ${flags.member || flags.owner} 授予切片 ${res.sliceId} 受控修复权（${res.attemptId}）` : `! ${res.message || res.code}`],
+        doneFields: { attemptId: res.attemptId || '', sliceId: res.sliceId || '', code: res.code || '' }
+      });
+    }
+    if (command === 'confirm') {
+      const res = confirmBlueprintAttempt({
+        workspaceRoot,
+        blueprintPath,
+        conversationId,
+        attemptId: typeof flags.attempt === 'string' ? flags.attempt : '',
+        sliceId: typeof flags.slice === 'string' ? flags.slice : '',
+        memberIdentity: typeof flags.identity === 'string' ? flags.identity : '',
+        status: typeof flags.status === 'string' ? flags.status : 'confirmed',
+        reason: typeof flags.reason === 'string' ? flags.reason : '',
+        dataDir
+      });
+      return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, {
+        compact,
+        textLines: [res.ok ? `已更新派工记录 ${res.attempt?.attemptId || ''} -> ${res.attempt?.status || ''}` : `! ${res.message || res.code}`],
+        doneFields: { attemptId: res.attempt?.attemptId || '', status: res.attempt?.status || '', code: res.code || '' }
+      });
+    }
+    if (command === 'resource') {
+      const res = manageBlueprintResource({
+        workspaceRoot,
+        blueprintPath,
+        conversationId,
+        action: typeof flags.action === 'string' ? flags.action : 'acquire',
+        resourceKey: typeof flags.resource === 'string' ? flags.resource : '',
+        holderId: typeof flags.holder === 'string' ? flags.holder : (typeof flags.owner === 'string' ? flags.owner : (typeof flags.slice === 'string' ? flags.slice : '')),
+        dataDir
+      });
+      return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, {
+        compact,
+        textLines: [res.ok ? `资源 ${flags.resource} ${flags.action || 'acquire'} 成功` : `! ${res.message || res.code}`],
+        doneFields: { resource: flags.resource || '', action: flags.action || 'acquire', code: res.code || '' }
+      });
+    }
+    if (command === 'invalidate') {
+      const res = invalidateBlueprintTarget({
+        workspaceRoot,
+        blueprintPath,
+        conversationId,
+        sliceId: typeof flags.slice === 'string' ? flags.slice : '',
+        contractId: typeof flags.contract === 'string' ? flags.contract : '',
+        reason: typeof flags.reason === 'string' ? flags.reason : '',
+        dataDir
+      });
+      return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, {
+        compact,
+        textLines: [res.ok ? `已按依赖图失效下游证据（受影响切片：${(res.impact?.affectedSliceIds || []).join('、') || '无'}）` : `! ${res.message || res.code}`],
+        doneFields: { invalidatedSlices: (res.impact?.affectedSliceIds || []).length, code: res.code || '' }
+      });
+    }
     if (command === 'reassign') {
       const res = reassignBlueprintSlice({ workspaceRoot, blueprintPath, conversationId, sliceId: flags.slice,
         owner: flags.owner, reason: flags.reason, dataDir, appDataDir });
@@ -565,22 +672,49 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       }
       const validation = validateBlueprint(bp);
       const activePhase = getActiveBlueprintPhase(bp);
+      const activePhases = getActiveBlueprintPhases(bp);
+      const schedule = getBlueprintSchedule(bp);
       const incompleteGates = getIncompleteBlueprintGates(bp);
       const criteria = bp.acceptanceCriteria || [];
+      const activeIdsText = activePhases.length > 0 ? activePhases.map((p) => `${p.id}(${p.title})`).join('、') : '无';
       const textLines = [
-        `蓝图状态：${bp.status}（${bp.kind}），活跃阶段：${activePhase ? `${activePhase.id} ${activePhase.title}` : '无'}，未闭环门禁：${incompleteGates.length}`
+        `蓝图状态：${bp.status}（v${bp.version || 1} ${bp.kind}），活跃阶段：${activeIdsText}，未闭环门禁：${incompleteGates.length}`
       ];
+      if (schedule.ready.length > 0) {
+        textLines.push(`就绪切片（${schedule.ready.length}）：${schedule.ready.slice(0, 8).map((s) => `${s.id}[${s.phaseId}]->${s.owner}`).join('、')}`);
+      }
+      if (schedule.inProgress.length > 0 || schedule.inReview.length > 0) {
+        textLines.push(`执行态：在途 ${schedule.inProgress.length}（${schedule.inProgress.map((s) => s.id).join('、') || '-'}） | 待复核 ${schedule.inReview.length}（${schedule.inReview.map((s) => s.id).join('、') || '-'}）`);
+      }
+      if (schedule.blocked.length > 0) {
+        const topBlocked = schedule.blocked.slice(0, 4).map((b) => `${b.id}(${(b.blockedBy || []).map((x) => x.reason).slice(0, 1).join('')})`).join('；');
+        textLines.push(`阻塞（${schedule.blocked.length}）：${topBlocked}`);
+      }
       appendAcceptanceCriteriaTextLines(textLines, criteria);
+      const publicSchedule = {
+        ready: schedule.ready.map(({ slice, ...rest }) => rest),
+        inProgress: schedule.inProgress.map(({ slice, ...rest }) => rest),
+        inReview: schedule.inReview.map(({ slice, ...rest }) => rest),
+        accepted: schedule.accepted.map(({ slice, ...rest }) => rest),
+        blocked: schedule.blocked.map(({ slice, ...rest }) => rest),
+        activeResources: schedule.activeResources || {},
+        globalBlockReason: schedule.globalBlockReason || ''
+      };
       return emitBlueprintOutput({
         ok: true,
         command: 'status',
         blueprintPath: resolved,
+        version: bp.version || 1,
         status: bp.status,
         kind: bp.kind,
         relayLinked: bp.relay.linked,
+        generation: bp.runtime?.generation || 1,
+        coordinatorWriteLocked: Boolean(bp.runtime?.coordinatorWriteLocked),
         acceptanceCriteria: criteria,
         acceptanceCriteriaCount: criteria.length,
         activePhase: activePhase ? { id: activePhase.id, title: activePhase.title, status: activePhase.status, stages: activePhase.stages } : null,
+        activePhases: activePhases.map((p) => ({ id: p.id, title: p.title, status: p.status, stages: p.stages })),
+        schedule: publicSchedule,
         incompleteGates,
         validation,
         blueprint: bp
@@ -588,9 +722,15 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         compact,
         textLines,
         doneFields: {
+          version: bp.version || 1,
           status: bp.status,
           kind: bp.kind,
           activePhase: activePhase?.id || '',
+          activePhases: activePhases.map((p) => p.id).join(','),
+          readySlices: schedule.ready.length,
+          inProgress: schedule.inProgress.length,
+          inReview: schedule.inReview.length,
+          blockedSlices: schedule.blocked.length,
           incompleteGates: incompleteGates.length,
           acceptanceCriteriaCount: criteria.length
         }

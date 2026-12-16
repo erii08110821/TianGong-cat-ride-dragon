@@ -9,19 +9,25 @@
  * 5. 逃生口：#skip-plan（单次跳过蓝图门禁）
  */
 
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { isSwarmSystemRoleName, readLatestGeneration, READ_ONLY_OR_SANDBOX_SUBAGENTS } from '../../core/antigravity-db.mjs';
 import { isSameNormalizedModel, normalizeModelId } from '../../core/models.mjs';
+import { checkBatchDispatchConflicts, isV2Blueprint } from '../../core/blueprint-graph.mjs';
 import {
   BLUEPRINT_REL_PATH,
+  checkWriteScopesConflict,
   computeBlueprintHash,
+  findBlueprintSlice,
   findBlueprintSliceConflictsForAdd,
   getActiveBlueprintPhase,
-  getBlueprintDispatchWindow,
+  getActiveBlueprintPhases,
   getBlueprintBinding,
+  getBlueprintDispatchWindow,
+  getBlueprintSchedule,
   getIncompleteBlueprintGates,
   readBlueprint,
   resolveBlueprintPath,
@@ -69,8 +75,136 @@ function subagentModel(args, conversationId, appDataDir) {
 
 const readonlyHeader = text => typeof text === 'string' && /^\[readonly\][ \t]*\r?\n\S/.test(text.trim());
 const hasScope = arg => arg && (arg.writeScopes != null || arg.WriteScopes != null || arg.files != null);
+const REVIEW_ONLY_NAME_RE = /^(?:reviewer|final|visual|audit|recheck|verify)[-_]?\d+$/i;
+
+function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
+  const { roles, requireExplicitSwarmModel } = ctx.settings.modules.quotaGuard.modelRouting;
+  if (!direct && requireExplicitSwarmModel && !normalizeModelId(args.model)) {
+    return { error: '请显式指定顶层模型 model；不能仅在 tasks 内声明模型。' };
+  }
+  const validation = validateBlueprint(bp);
+  if (!validation.ok) return { error: `蓝图体检未通过：${validation.errors[0]}` };
+  if (validation.needsConfirmation || bp.approvalHash !== computeBlueprintHash(bp)) {
+    return { error: '蓝图有待确认项或审批指纹不符，请先对账，禁止重建覆盖。' };
+  }
+  const activePhases = getActiveBlueprintPhases(bp);
+  if (activePhases.length === 0 || !['ready', 'executing'].includes(bp.status)) {
+    return { error: '蓝图全部阶段已结束或不可执行，无可用切片。' };
+  }
+  const live = new Set([...(hierarchy?.activeSwarmWorkers || []), ...(hierarchy?.activeSubagents || [])]
+    .map(worker => worker.agentName.toLowerCase()));
+  const slices = bp.phases.flatMap(p => p.stages.build.waves.flatMap(w => w.slices));
+  const writerNames = new Set(slices.map(s => String(s.owner || '').toLowerCase()).filter(Boolean));
+  for (const att of (bp.runtime?.attempts || [])) {
+    if (['implement', 'freeze', 'repair'].includes(att.mode) && att.memberName) {
+      writerNames.add(String(att.memberName).toLowerCase());
+    }
+  }
+  for (const ev of Object.values(bp.runtime?.sliceEvidence || {})) {
+    for (const n of [...(ev?.authors || []), ...(ev?.repairers || []), ...(ev?.repairAuthorized || [])]) {
+      if (n) writerNames.add(String(n).toLowerCase());
+    }
+  }
+  const schedule = getBlueprintSchedule(bp);
+  const claims = [];
+  // 仅允许尚未实际通过派工工具下发（requestId === attemptId）的 repair 授权进入新派工，防止不同 requestId 重复派发同一修复切片
+  const repairAttempts = (bp.runtime?.attempts || []).filter(
+    att => att.mode === 'repair' && att.status === 'reserved' && (!att.requestId || att.requestId === att.attemptId)
+  );
+
+  for (const { name, model, task } of members) {
+    if (!name) return { error: '派工须显式指定 swarm.name 或 invoke_subagent.Role，精确匹配当前切片 owner 或已授权修复成员。' };
+    if (live.has(name.toLowerCase())) return { error: `成员 ${name} 仍在途，请点名复用，禁止重派。` };
+    const observer = isSwarmSystemRoleName(name);
+    const matchedRepair = repairAttempts.find(att => att.memberName.toLowerCase() === name.toLowerCase());
+    if (!direct && !matchedRepair && (observer || REVIEW_ONLY_NAME_RE.test(name))) {
+      if (members.length !== 1 || task != null || !readonlyHeader(args.brief) || hasScope(args) ||
+          writerNames.has(name.toLowerCase())) {
+        return { error: '独立审查和系统观察员须只读单派，brief 首行 [readonly]，不得含写范围或与任意作者/修复者重名。' };
+      }
+      const expected = observer ? roles.monitor : /^visual[-_]?\d+$/i.test(name) ? roles.visualReviewer : roles.codeReviewer;
+      if (!isSameNormalizedModel(model, expected)) return { error: `只读角色模型档位须为 ${expected}。` };
+      return { claims: [] };
+    }
+    if (bp.orchestration !== 'hybrid' && bp.orchestration !== (direct ? 'subagent' : 'swarm')) {
+      return { error: `当前蓝图编排为 ${bp.orchestration}，不允许通过该工具派发实施切片。` };
+    }
+    if (isSwarmSystemRoleName(name)) {
+      return { error: `系统观察员 ${name} 不可分配可写实施切片。` };
+    }
+    if (hasScope(args) || hasScope(task)) {
+      return { error: `切片写范围由蓝图 writeScopes 唯一指定，禁止在派工参数中另传范围。` };
+    }
+
+    // 优先匹配已获受控修复权的 repair 预占
+    if (matchedRepair) {
+      const found = findBlueprintSlice(bp, matchedRepair.sliceId);
+      if (!found || found.slice.status !== 'in_progress') {
+        return { error: `修复授权 ${matchedRepair.attemptId} 对应切片状态已变更，请先对账。` };
+      }
+      if (claims.some(c => c.slice.id === found.slice.id)) {
+        return { error: `切片 ${found.slice.id} 在同批中重复派工。` };
+      }
+      const requested = direct ? subagentModel(args, bp.activeConversationId, ctx.appDataDir) : model;
+      if (matchedRepair.model && !isSameNormalizedModel(requested, matchedRepair.model)) {
+        return { error: `修复切片 ${found.slice.id} 要求模型档位 ${matchedRepair.model}，请求档位不符。` };
+      }
+      claims.push({
+        slice: found.slice,
+        phaseId: found.phase.id,
+        sharedFiles: found.phase.stages?.freeze?.sharedFiles || [],
+        mode: 'repair',
+        memberName: name,
+        model: requested,
+        repairAttemptId: matchedRepair.attemptId
+      });
+      continue;
+    }
+
+    const readyItem = schedule.ready.find(item => item.owner === name);
+    if (!readyItem) {
+      const inProg = schedule.inProgress.find(item => item.owner === name);
+      if (inProg) return { error: `切片 ${inProg.id} 已在途，禁止重复派工，请回查实际成员。` };
+      const blockedItem = schedule.blocked.find(item => item.owner === name);
+      if (blockedItem) {
+        const reasons = (blockedItem.blockedBy || []).map(b => b.reason).filter(Boolean).slice(0, 2).join('；');
+        return { error: `切片 ${blockedItem.id} 尚未就绪：${reasons || '依赖或资源未满足'}。` };
+      }
+      return { error: `成员 ${name} 不是当前全图就绪切片的 owner，请核对依赖、资源锁及写范围。` };
+    }
+    const slice = readyItem.slice;
+    if (slice.status !== 'pending' || claims.some(c => c.slice.id === slice.id)) {
+      return { error: `切片 ${slice.id} 已在途、结束或重复。请先核对实际成员与工作树，未确认撤销前禁止重派。` };
+    }
+    const expected = slice.tier === 'L1' ? roles.l1Core : slice.transfer ? roles.fixer : roles.l2Worker;
+    const requested = direct ? subagentModel(args, bp.activeConversationId, ctx.appDataDir) : model;
+    if (!isSameNormalizedModel(requested, expected)) {
+      return { error: `切片 ${slice.id} 要求 ${slice.tier} 模型档位 ${expected}，请求档位不符或无法核实；pro 不等于 Neon。` };
+    }
+    const ownerPhase = bp.phases.find(p => p.id === readyItem.phaseId);
+    claims.push({
+      slice,
+      phaseId: readyItem.phaseId,
+      sharedFiles: ownerPhase?.stages?.freeze?.sharedFiles || [],
+      mode: slice.kind === 'freeze' ? 'freeze' : 'implement',
+      memberName: name,
+      model: requested,
+      repairAttemptId: ''
+    });
+  }
+
+  // 同批写写、读写、负责人与资源互斥原子预检（全过才放行）
+  if (claims.length > 1) {
+    const batchCheck = checkBatchDispatchConflicts(claims.map(c => c.slice), { checkWriteScopesConflict });
+    if (!batchCheck.ok) {
+      return { error: `同批派工存在范围或资源冲突，整批未派工：${batchCheck.error}` };
+    }
+  }
+  return { claims };
+}
 
 function checkDispatch(bp, members, args, direct, hierarchy, ctx) {
+  if (isV2Blueprint(bp)) return checkDispatchV2(bp, members, args, direct, hierarchy, ctx);
   const phase = getActiveBlueprintPhase(bp);
   const { roles, requireExplicitSwarmModel } = ctx.settings.modules.quotaGuard.modelRouting;
   if (!direct && requireExplicitSwarmModel && !normalizeModelId(args.model)) {
@@ -162,9 +296,9 @@ export function resolveSwarmPlaybookPath() {
 }
 
 /**
- * 构建 PreInvocation 通道 A 的 Swarm 次级手册 + 蓝图 CLI 与状态锚点（简洁高密度）
+ * 构建 PreInvocation 通道 A 的 Swarm 次级手册 + 蓝图 CLI 与状态锚点（简洁高密度；子成员只给角色级精简提醒）
  */
-export function buildSwarmPlaybookAnchor(payload, ctx, bp) {
+export function buildSwarmPlaybookAnchor(payload, ctx, bp, { isChild = false, agentName = '' } = {}) {
   const { settings, dataDir, now = Date.now() } = ctx;
   const sw = settings?.modules?.quotaGuard?.swarmWorkflow || {};
   const playbookPath = resolveSwarmPlaybookPath();
@@ -180,25 +314,64 @@ export function buildSwarmPlaybookAnchor(payload, ctx, bp) {
     bp = readBlueprint(bpPath);
   }
 
+  if (isChild) {
+    const label = agentName ? `(${agentName})` : '';
+    const activeIds = bp
+      ? (isV2Blueprint(bp) ? getActiveBlueprintPhases(bp).map(p => p.id) : [getActiveBlueprintPhase(bp)?.id].filter(Boolean))
+      : [];
+    const phaseTag = activeIds.length > 0 ? ` [${activeIds.join('/')}]` : '';
+    const v2Lock = bp && isV2Blueprint(bp) ? '；严禁越出本切片 writeScopes 或跳过独立复核自签放行' : '';
+    return [
+      `【天工工程成员提醒${label}${phaseTag}】只改本切片授权范围内的文件与测试，完成核验后精简回报改了什么、测了什么、未解风险${v2Lock}。`,
+      `- 遇缺环境/缺凭证/契约冲突时必须如实回报 BLOCKED/PARTIAL，禁止静默 Mock 或伪造通过。`
+    ].join('\n');
+  }
+
   const lines = [
-    `【天工 Swarm 施工手册与蓝图锚点】详细编排细则（5 段蓝图 / Wave 0 / inherit-share / 审改 5 要素规格 / 干净 L1 终审 / 自动接力）请按需 read_file：${playbookPath}`,
-    `- 蓝图前置门禁: ${sw.requireBlueprintGate !== false ? '开启（先只读摸底+环境核查，再运行蓝图 CLI 体检落盘；无歧义且环境就绪直接自动开干，逃生口 #skip-plan）' : '关闭'}`,
-    `- 确定性蓝图 CLI: node "${cliPath}" <init|validate|approve|advance|check-scope|status|close>`
+    `【天工工程编排与蓝图锚点】详细依赖驱动编排细则请按需 read_file：${playbookPath}`,
+    `- 蓝图前置门禁: ${sw.requireBlueprintGate !== false ? '开启（只读摸底+环境核查后运行蓝图 CLI 体检落盘；无歧义且环境就绪直接开干，逃生口 #skip-plan）' : '关闭'}`,
+    `- 确定性蓝图 CLI: node "${cliPath}" <init|validate|approve|migrate|advance|grant-repair|confirm|resource|status|close>`
   ];
 
   if (bp) {
-    const activePhase = getActiveBlueprintPhase(bp);
-    const st = activePhase?.stages;
-    const stageSummary = st
-      ? `freeze=${st.freeze.status}, build=${st.build.status}, review=${st.review.status}, verify=${st.verify.status}, land=${st.land.status}`
-      : '无阶段';
-    lines.push(
-      `- 当前工作区蓝图 (${BLUEPRINT_REL_PATH}): 状态=${bp.status} | 类型=${bp.kind} | 活跃阶段=${activePhase ? `${activePhase.id}(${activePhase.title})` : '-'} [${stageSummary}] | 自动接力=${bp.relay.linked ? '已联动' : '未启用'}`
-    );
-    if (bp.orchestration) {
-      const ready = getBlueprintDispatchWindow(bp);
-      if (ready.length) lines.push('- 就绪：' + ready.slice(0, 8).map(s => s.id + '→' + s.owner).join('、') + '。仅本批就绪项可派，不等无关慢线。');
-      lines.push(`- 编排=${bp.orchestration}${bp.paused ? '（已暂停）' : ''}。swarm.name / invoke_subagent.Role 精确匹配已就绪 pending 切片 owner，按配置传模型。派工即占用；拒绝或超时先对账，不重派。`);
+    if (isV2Blueprint(bp)) {
+      const activePhases = getActiveBlueprintPhases(bp);
+      const schedule = getBlueprintSchedule(bp);
+      const phaseList = activePhases.length > 0 ? activePhases.map(p => `${p.id}(${p.status})`).join('、') : '无';
+      const frozenCids = Object.entries(bp.runtime?.contracts || {})
+        .filter(([, c]) => c?.status === 'frozen' && !c?.invalidated)
+        .map(([cid]) => cid);
+      lines.push(
+        `- 当前蓝图 (${BLUEPRINT_REL_PATH} v2): 状态=${bp.status} | 活跃阶段=${phaseList} | 代际=${bp.runtime?.generation || 1} | 主规划写锁=${bp.runtime?.coordinatorWriteLocked ? '已锁(禁直写业务代码)' : '未锁'} | 自动接力=${bp.relay.linked ? '已联动' : '未启用'}`
+      );
+      if (frozenCids.length > 0) lines.push(`- 已冻结契约：${frozenCids.slice(0, 8).join('、')}`);
+      if (bp.orchestration) {
+        if (schedule.ready.length > 0) {
+          lines.push('- 全图就绪：' + schedule.ready.slice(0, 8).map(s => `${s.id}[${s.phaseId}]→${s.owner}`).join('、') + '（跨阶段依赖满足即可派发，不等无关慢线）。');
+        }
+        if (schedule.inProgress.length > 0 || schedule.inReview.length > 0) {
+          lines.push(`- 执行态：在途 ${schedule.inProgress.length}（${schedule.inProgress.map(s => s.id).join('、') || '-'}） | 待独立复核 ${schedule.inReview.length}（${schedule.inReview.map(s => s.id).join('、') || '-'}）`);
+        }
+        if (schedule.blocked.length > 0) {
+          const bTop = schedule.blocked.slice(0, 3).map(b => `${b.id}:${(b.blockedBy || [])[0]?.reason || '受阻'}`).join('；');
+          lines.push(`- 阻塞项（${schedule.blocked.length}）：${bTop}`);
+        }
+        lines.push(`- 编排=${bp.orchestration}${bp.paused ? '（已暂停）' : ''}。按 owner 与配置档位派工；主规划者不直接改业务代码，拒绝/超时先对账不重派。`);
+      }
+    } else {
+      const activePhase = getActiveBlueprintPhase(bp);
+      const st = activePhase?.stages;
+      const stageSummary = st
+        ? `freeze=${st.freeze.status}, build=${st.build.status}, review=${st.review.status}, verify=${st.verify.status}, land=${st.land.status}`
+        : '无阶段';
+      lines.push(
+        `- 当前工作区蓝图 (${BLUEPRINT_REL_PATH}): 状态=${bp.status} | 类型=${bp.kind} | 活跃阶段=${activePhase ? `${activePhase.id}(${activePhase.title})` : '-'} [${stageSummary}] | 自动接力=${bp.relay.linked ? '已联动' : '未启用'}`
+      );
+      if (bp.orchestration) {
+        const ready = getBlueprintDispatchWindow(bp);
+        if (ready.length) lines.push('- 就绪：' + ready.slice(0, 8).map(s => s.id + '→' + s.owner).join('、') + '。仅本批就绪项可派，不等无关慢线。');
+        lines.push(`- 编排=${bp.orchestration}${bp.paused ? '（已暂停）' : ''}。swarm.name / invoke_subagent.Role 精确匹配已就绪 pending 切片 owner，按配置传模型。派工即占用；拒绝或超时先对账，不重派。`);
+      }
     }
   }
   return lines.join('\n');
@@ -308,12 +481,37 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
   }
 
   if (bp.orchestration) {
-    // 静默探测只读；真实派工在同一把计划锁内重新检查身份、波次、档位和整批归属。
+    // 静默探测只读；真实派工在同一把计划锁内重新检查身份、依赖、资源、代际和整批归属。
     // 派出不等于完成：超时也保留预占，先核实退役状态再通过受控交接重新授予写权。
+    const isV2 = isV2Blueprint(bp);
+    const requestId = String(payload?.toolCall?.id || payload?.requestId || '').trim();
+    const expectedGeneration = isV2 ? (bp.runtime?.generation || 1) : 1;
+
+    // 顺序幂等重发检查：仅对仍处于活跃租约（reserved/confirmed）且切片仍在 in_progress 的同 requestId 放行，防止终态租约重放绕过
+    if (isV2 && requestId) {
+      const existingByReq = (bp.runtime?.attempts || []).filter(
+        a => a.requestId === requestId &&
+          (a.generation || 1) === expectedGeneration &&
+          a.rootConversationId === conversationId &&
+          ['reserved', 'confirmed'].includes(a.status)
+      );
+      if (existingByReq.length === members.length && existingByReq.every((a, idx) => a.memberName === members[idx].name)) {
+        const claimItems = existingByReq.map(a => findBlueprintSlice(bp, a.sliceId)).filter(Boolean);
+        if (claimItems.length === existingByReq.length && claimItems.every(x => x.slice.status === 'in_progress')) {
+          ctx.onReserved?.(
+            claimItems.map(x => x.slice),
+            claimItems.map(x => x.phase.stages?.freeze?.sharedFiles || [])
+          );
+          return null;
+        }
+      }
+    }
+
     const check = current => checkDispatch(current, members, args, direct, hierarchy, ctx);
     const initial = check(bp);
     if (initial.error) return deny(initial.error);
     if (!initial.claims.length || !prepareReservation) return null;
+    const isRepairBatch = isV2 && initial.claims.every(c => c.mode === 'repair');
     prepareReservation(() => {
       const result = updateBlueprint(bpPath, current => {
         if (!current || current.id !== bp.id || current.activeConversationId !== conversationId ||
@@ -321,6 +519,99 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
             current.orchestration !== bp.orchestration || current.paused || !['ready', 'executing'].includes(current.status)) {
           return { meta: { error: '派工时蓝图归属、审批或状态已变化，请重新核对，禁止自动重派。' } };
         }
+        if (isV2Blueprint(current)) {
+          const curGen = current.runtime?.generation || 1;
+          if (curGen !== expectedGeneration) {
+            return { meta: { error: `蓝图控制权代际已变更（预期 ${expectedGeneration}，当前 ${curGen}），禁止旧根继续预占。` } };
+          }
+          // 幂等重复请求识别：仅对活跃态同 requestId + 同代际放行
+          if (requestId) {
+            const existingByReq = (current.runtime?.attempts || []).filter(
+              a => a.requestId === requestId &&
+                (a.generation || 1) === curGen &&
+                a.rootConversationId === conversationId &&
+                ['reserved', 'confirmed'].includes(a.status)
+            );
+            const initSliceIds = initial.claims.map(c => c.slice.id);
+            if (existingByReq.length === initSliceIds.length && existingByReq.every((a, idx) => a.sliceId === initSliceIds[idx])) {
+              return { blueprint: null, meta: { idempotent: true, claims: initSliceIds } };
+            }
+          }
+          const { claims, error } = check(current);
+          if (error) return { meta: { error } };
+          if (claims.length !== initial.claims.length || claims.some((c, i) => c.slice.id !== initial.claims[i].slice.id)) {
+            return { meta: { error: '派工时切片就绪集已切换，请重新核对调度队列。' } };
+          }
+          if (!current.runtime) current.runtime = { generation: 1, coordinatorWriteLocked: false, previousRoots: [], baseline: {}, contracts: {}, attempts: [], activeResources: {}, sliceEvidence: {}, phaseEvidence: {} };
+          // 原子全量资源预检（全过才占，不部分持有）
+          const activeResources = current.runtime.activeResources || {};
+          for (const item of claims) {
+            for (const resKey of (item.slice.resources || [])) {
+              const holder = activeResources[resKey];
+              if (holder && holder.holderId !== item.slice.id) {
+                return { meta: { error: `资源 ${resKey} 已被 ${holder.holderId} 占用，整批未派工。` } };
+              }
+            }
+          }
+          for (const item of claims) {
+            const targetPhase = current.phases.find(p => p.id === item.phaseId);
+            item.slice.status = 'in_progress';
+            if (targetPhase) {
+              targetPhase.status = 'in_progress';
+              targetPhase.stages.build.status = 'in_progress';
+            }
+            if (item.mode === 'repair' && item.repairAttemptId) {
+              const att = (current.runtime.attempts || []).find(a => a.attemptId === item.repairAttemptId);
+              if (att) {
+                // 无论宿主是否提供 requestId，都改写为非 attemptId 的派工号，彻底阻断空 requestId 二次重派同一修复租约
+                att.requestId = requestId || `req-${randomUUID().slice(0, 12)}`;
+                if (item.model) att.model = item.model;
+                att.requestedAt = now;
+              }
+            } else {
+              current.runtime.attempts.push({
+                attemptId: `att-${randomUUID().slice(0, 12)}`,
+                sliceId: item.slice.id,
+                phaseId: item.phaseId,
+                rootConversationId: conversationId,
+                generation: curGen,
+                plannedOwner: item.slice.owner,
+                memberName: item.memberName,
+                memberIdentity: '',
+                model: item.model || '',
+                mode: item.mode,
+                writeScopes: [...item.slice.writeScopes],
+                inputs: [...(item.slice.inputs || [])],
+                resources: [...(item.slice.resources || [])],
+                status: 'reserved',
+                requestId: requestId || `req-${randomUUID().slice(0, 12)}`,
+                requestedAt: now,
+                confirmedAt: 0,
+                endedAt: 0,
+                handoverReason: '',
+                snapshotBefore: '',
+                snapshotAfter: ''
+              });
+            }
+            for (const resKey of (item.slice.resources || [])) {
+              activeResources[resKey] = {
+                holderId: item.slice.id,
+                owner: item.memberName,
+                acquiredAt: now,
+                generation: curGen
+              };
+            }
+          }
+          current.runtime.activeResources = activeResources;
+          current.runtime.coordinatorWriteLocked = true;
+          current.status = 'executing';
+          current.updatedAt = now;
+          return {
+            blueprint: current,
+            meta: { claims: claims.map(c => ({ id: c.slice.id, phaseId: c.phaseId })) }
+          };
+        }
+
         const { claims, error } = check(current);
         if (error) return { meta: { error } };
         if (claims.length !== initial.claims.length || claims.some((slice, i) => slice.id !== initial.claims[i].id)) {
@@ -336,13 +627,27 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
       });
       if (result.meta?.error) return deny(result.meta.error);
       if (result.updated) {
-        const phase = getActiveBlueprintPhase(result.blueprint);
-        const byId = new Map(phase.stages.build.waves.flatMap(w => w.slices.map(s => [s.id, s])));
-        ctx.onReserved?.(result.meta.claims.map(id => byId.get(id)), phase.stages.freeze.sharedFiles);
+        if (isV2Blueprint(result.blueprint)) {
+          const claimItems = result.meta.claims.map(({ id }) => findBlueprintSlice(result.blueprint, id)).filter(Boolean);
+          ctx.onReserved?.(
+            claimItems.map(x => x.slice),
+            claimItems.map(x => x.phase.stages?.freeze?.sharedFiles || [])
+          );
+        } else {
+          const phase = getActiveBlueprintPhase(result.blueprint);
+          const byId = new Map(phase.stages.build.waves.flatMap(w => w.slices.map(s => [s.id, s])));
+          ctx.onReserved?.(result.meta.claims.map(id => byId.get(id)), phase.stages.freeze.sharedFiles);
+        }
         syncExecutionBoardFile(result.blueprint);
+      } else if (result.meta?.idempotent) {
+        const claimItems = result.meta.claims.map(id => findBlueprintSlice(bp, id)).filter(Boolean);
+        ctx.onReserved?.(
+          claimItems.map(x => x.slice),
+          claimItems.map(x => x.phase.stages?.freeze?.sharedFiles || [])
+        );
       }
       return null;
-    });
+    }, { mode: isRepairBatch ? 'repair' : 'implementation' });
     return null;
   }
 
@@ -426,8 +731,175 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
   return null;
 }
 
+function extractWriteTargetPaths(toolName, args, fallbackRoot) {
+  const paths = [];
+  const baseCwd = String(args?.cwd || fallbackRoot || '').trim();
+  const pushOne = (raw, cwdOverride = baseCwd) => {
+    const clean = String(raw || '').trim();
+    if (!clean) return false;
+    paths.push(isAbsolute(clean) ? resolve(clean) : (cwdOverride ? resolve(cwdOverride, clean) : resolve(clean)));
+    return true;
+  };
+  const pushSentinel = () => {
+    if (fallbackRoot) paths.push(resolve(fallbackRoot, '<unparseable-write-target>'));
+  };
+  const isBatchTool = toolName === 'mcp_agy-fast_fast_apply_edits' ||
+    toolName === 'mcp__agy-fast__fast_apply_edits' ||
+    toolName === 'fast_apply_edits' ||
+    toolName === 'call_mcp_tool';
+  if (isBatchTool) {
+    let inner = args;
+    if (toolName === 'call_mcp_tool') {
+      const rawInner = args?.Arguments ?? args?.arguments;
+      if (typeof rawInner === 'string') {
+        try {
+          inner = JSON.parse(rawInner);
+        } catch {
+          // 截断或非法 JSON 必须无条件附加哨兵路径（Fail-Closed），严禁前半段命中白名单就放行
+          for (const m of rawInner.matchAll(/"(?:path|Path|filePath|AbsolutePath)"\s*:\s*"([^"]+)"/g)) {
+            pushOne(m[1], baseCwd);
+          }
+          pushSentinel();
+          return paths;
+        }
+      } else {
+        inner = rawInner;
+      }
+      if (!inner || typeof inner !== 'object' || Array.isArray(inner)) {
+        pushSentinel();
+        return paths;
+      }
+      const innerToolName = String(args?.ToolName || args?.toolName || '').trim().toLowerCase();
+      if (!innerToolName.includes('apply_edits')) {
+        return extractWriteTargetPaths(innerToolName, inner, fallbackRoot);
+      }
+    }
+    const innerCwd = String(inner?.cwd || baseCwd || '').trim();
+    let edits = inner?.edits;
+    if (typeof edits === 'string') {
+      try {
+        edits = JSON.parse(edits);
+      } catch {
+        for (const m of edits.matchAll(/"(?:path|Path|filePath|AbsolutePath)"\s*:\s*"([^"]+)"/g)) {
+          pushOne(m[1], innerCwd);
+        }
+        pushSentinel();
+        return paths;
+      }
+    }
+    if (!Array.isArray(edits) || edits.length === 0) {
+      pushSentinel();
+      return paths;
+    }
+    for (const item of edits) {
+      const ok = pushOne(item?.path ?? item?.Path ?? item?.filePath ?? item?.AbsolutePath, innerCwd);
+      if (!ok) pushSentinel();
+    }
+    return paths;
+  }
+  const pushedDirect = pushOne(args?.Path ?? args?.path ?? args?.TargetFile ?? args?.targetFile ?? args?.AbsolutePath ?? args?.file_path ?? args?.filePath);
+  if (!pushedDirect && (toolName === 'apply_patch' || toolName === 'patch_file')) {
+    const patchBody = String(args?.input ?? args?.patch ?? args?.diff ?? args?.content ?? '');
+    for (const m of patchBody.matchAll(/^(?:\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*|\*\*\*\s+Move to:\s*|\+\+\+\s+b\/|---\s+a\/)([^\r\n]+)/gm)) {
+      const candidate = String(m[1] || '').trim();
+      if (candidate && candidate !== '/dev/null') pushOne(candidate, baseCwd);
+    }
+  }
+  return paths;
+}
+
+function isCoordinatorAllowedPlanPath(absPath, workspaceRoot) {
+  if (!workspaceRoot || !absPath) return true;
+  const rel = relative(resolve(workspaceRoot), resolve(absPath)).replace(/\\/g, '/');
+  // 工作区外部路径（如 scratch/tmp/artifact）不由主规划者写锁拦截
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return true;
+  const lower = process.platform === 'win32' ? rel.toLowerCase() : rel;
+  if (lower === '.tiangong' || lower.startsWith('.tiangong/')) return true;
+  if (lower === '.system_generated/swarm/plan.json' || lower.endsWith('/.system_generated/swarm/plan.json')) return true;
+  return false;
+}
+
 /**
- * Stop 蓝图闭环门禁：当顶层主会话绑定了活跃工程蓝图且当前 Phase 尚有未闭环门禁时，精准提醒 1 次
+ * 主规划者零业务代码写锁（PreToolUse）：
+ * 进入多人可写工程编排（v2 + orchestration）后，顶层主规划者（含接力交棒后的旧根）禁止直接写入/修改工作区业务代码、测试、脚本或修补补丁；
+ * 即使暂停、接力换棒后或仅剩 1 处缺陷也保持生效，直到工程蓝图完结或放弃。
+ */
+export function evaluateCoordinatorWriteLock(payload, args, ctx, { getHierarchy } = {}) {
+  const { settings, dataDir, now = Date.now() } = ctx;
+  const sw = settings?.modules?.quotaGuard?.swarmWorkflow;
+  if (!sw || sw.requireBlueprintGate === false) return null;
+
+  const conversationId = String(payload?.conversationId || '');
+  if (!conversationId) return null;
+  if (hasEscapeHatch(String(payload?.lastUserInput || ''), '#skip-plan')) return null;
+
+  const toolName = String(payload?.toolCall?.name || '').trim().toLowerCase();
+  if (toolName === 'call_mcp_tool') {
+    const innerTool = String(args?.ToolName || args?.toolName || '').trim().toLowerCase();
+    if (!/(?:apply_edits|write_file|edit_file|write_to_file|patch_file|apply_patch|replace_file_content|multi_replace_file_content)/.test(innerTool)) {
+      return null;
+    }
+  }
+
+  // 子工程师始终放行，写锁仅约束顶层主规划者
+  if (payload?.rootConversationId && payload.rootConversationId !== conversationId) return null;
+  const hierarchy = getHierarchy?.();
+  if (hierarchy?.self?.isChild) return null;
+
+  const wsHint = resolveWorkspaceHintFromPayload(payload);
+  const binding = getBlueprintBinding(conversationId, { dataDir, now });
+  if (!wsHint && !binding) return null;
+
+  const bpPath = resolveBlueprintPath(conversationId, {
+    workspaceRoot: wsHint,
+    workspacePaths: payload?.workspacePaths,
+    cwd: payload?.cwd,
+    dataDir,
+    now
+  });
+  const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
+  if (!bp || bp.kind !== 'engineering' || !bp.orchestration || !isV2Blueprint(bp)) return null;
+  if (bp.status === 'completed' || bp.status === 'abandoned' || bp.status === 'draft') return null;
+  const isOwnerOrPrevRoot = bp.activeConversationId === conversationId ||
+    (Array.isArray(bp.runtime?.previousRoots) && bp.runtime.previousRoots.includes(conversationId));
+  if (!isOwnerOrPrevRoot) return null;
+  if (!bp.runtime?.coordinatorWriteLocked && bp.status !== 'executing') return null;
+
+  const targets = extractWriteTargetPaths(toolName, args, bp.workspaceRoot || wsHint);
+  const blocked = [];
+  if (targets.length === 0) {
+    // 写锁生效时调用任意写工具但未能解析出任何目标路径，严格 Fail-Closed 拦截
+    blocked.push('<unspecified-write-target>');
+  } else {
+    for (const absPath of targets) {
+      if (!isCoordinatorAllowedPlanPath(absPath, bp.workspaceRoot)) {
+        blocked.push(relative(resolve(bp.workspaceRoot), resolve(absPath)).replace(/\\/g, '/'));
+      }
+    }
+  }
+  if (blocked.length === 0) return null;
+
+  const sample = blocked.slice(0, 4).join('、') + (blocked.length > 4 ? ` 等 ${blocked.length} 处` : '');
+  const reason = [
+    `【天工主规划者代码写锁】当前会话已进入多人工程编排模式（${bp.id}），主规划者禁止直接编写或修改业务代码、测试、迁移脚本或修补补丁（命中：${sample}）。`,
+    '即使仅剩 1 处缺陷或处于暂停/接力后状态，也必须通过工程师切片或 blueprint-cli grant-repair 派发工程师修改并经独立复核（仅允许修改 .tiangong/ 计划文件；单次跳过附 #skip-plan）。'
+  ].join('\n');
+
+  appendEvent({
+    ts: now,
+    event: 'PreToolUse',
+    rule: 'coordinator_write_lock',
+    action: 'deny',
+    conversationId,
+    target: `${toolName}(${sample})`,
+    reason: `拦截主规划者在工程编排期内直接修改工作区代码：${sample}`
+  }, { dataDir });
+
+  return { decision: 'deny', reason };
+}
+
+/**
+ * Stop 蓝图闭环门禁：当顶层主会话绑定了活跃工程蓝图且尚有未闭环门禁时，精准提醒 1 次（v2 覆盖所有活跃阶段）
  */
 export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
   const { settings, dataDir, now = Date.now() } = ctx;
@@ -474,35 +946,44 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
     return true;
   });
 
-  // 仅当已实质开始执行（build/freeze 至少有一项已完成或进行中，或 bp.status === 'executing'）才触发收口兜底，避免规划刚建完等确认时误拦
-  const activePhase = getActiveBlueprintPhase(bp);
-  const hasStartedWork = bp.status === 'executing' ||
-    activePhase?.stages?.freeze?.status === 'completed' ||
-    activePhase?.stages?.build?.status === 'completed' ||
-    activePhase?.stages?.build?.status === 'in_progress';
+  // 仅当已实质开始执行（任一活跃阶段 build/freeze 至少有一项已完成或进行中，或 bp.status === 'executing'）才触发收口兜底
+  const activePhases = getActiveBlueprintPhases(bp);
+  const activePhase = activePhases[0] || getActiveBlueprintPhase(bp);
+  const hasStartedWork = bp.status === 'executing' || activePhases.some((p) =>
+    p?.stages?.freeze?.status === 'completed' ||
+    p?.stages?.build?.status === 'completed' ||
+    p?.stages?.build?.status === 'in_progress'
+  );
   if (!hasStartedWork || missing.length === 0) return null;
 
-  const stageNames = missing.map((m) => m.stage);
-  const phaseId = activePhase?.id || 'phase';
-  const dedupeKey = `${conversationId}::blueprintStopGate::${phaseId}::${stageNames.join(',')}`;
+  const stageNames = missing.map((m) => (activePhases.length > 1 ? `${m.phaseId}.${m.stage}` : m.stage));
+  const phaseIds = [...new Set(missing.map((m) => m.phaseId).filter(Boolean))];
+  const phaseId = phaseIds[0] || activePhase?.id || 'phase';
+  const dedupeKey = `${conversationId}::blueprintStopGate::${phaseIds.join('+')}::${stageNames.join(',')}`;
   if (hasStateKey(dedupeKey, { dataDir, now })) return null;
 
-  markStateKey(dedupeKey, { phaseId, missing: stageNames }, { dataDir, now });
+  markStateKey(dedupeKey, { phaseId, phaseIds, missing: stageNames }, { dataDir, now });
 
   const wsDisplay = (bp.workspaceRoot || wsHint || '').replace(/\\/g, '/');
   const convArg = conversationId ? ` --conversation "${conversationId}"` : '';
   const cliPath = resolveBlueprintCliPath();
   const stageLabels = {
-    freeze: 'Wave 0 冻结（freeze）',
-    build: '并行实施（build）',
-    review: '物理隔离审改清零（review）',
+    freeze: '契约基线冻结（freeze）',
+    build: '切片实施与审改（build）',
+    review: '独立审改清零（review）',
     verify: '实机流程与视觉验证（verify）',
     land: '阶段收口与基线提交（land）'
   };
-  const missingDesc = stageNames.map((s) => stageLabels[s] || s).join('、');
+  const missingDesc = missing
+    .map((m) => (phaseIds.length > 1 ? `${m.phaseId}:${stageLabels[m.stage] || m.stage}` : (stageLabels[m.stage] || m.stage)))
+    .join('、');
+
+  const phaseTitleDesc = phaseIds.length > 1
+    ? `多活跃阶段（${phaseIds.join('、')}）`
+    : `当前活跃阶段 ${phaseId}（${activePhase?.title || ''}）`;
 
   const reason = [
-    `【天工蓝图闭环门禁】检测到当前活跃阶段 ${phaseId}（${activePhase?.title || ''}）尚有未闭环门禁：${missingDesc}。`,
+    `【天工蓝图闭环门禁】检测到${phaseTitleDesc}尚有未闭环门禁：${missingDesc}。`,
     `请完成剩余环节并运行以下命令更新蓝图状态后再收尾：`,
     `  node "${cliPath}" advance --workspace "${wsDisplay}"${convArg} --phase "${phaseId}" --stage "<stage>" --status completed`,
     '若确实已全部闭环仅忘记登记状态，请补跑上述 advance 或 close 命令；若因外部阻塞无法完成，请在最终回复显式标注 BLOCKED / PARTIAL 及未闭环清单（逃生口 #skip-plan）。'
@@ -514,7 +995,7 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
     rule: 'stop_blueprint_incomplete',
     action: 'continue',
     conversationId,
-    target: `${phaseId} 缺 ${stageNames.join('/')}`,
+    target: `${phaseIds.join('+')} 缺 ${stageNames.join('/')}`,
     reason: `活跃工程蓝图仍有未闭环段：${missingDesc}`
   }, { dataDir });
 

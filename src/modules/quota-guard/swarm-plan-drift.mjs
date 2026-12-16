@@ -196,8 +196,8 @@ export function buildSwarmPlanDriftMessage(snapshot) {
   }
 
   lines.push(
-    '- 更新要求：直接读取并增量更新上述 plan.json，累加保留前序已退役 worker 的 tasks 与 threads，勿写入 monitor 或 narrator。',
-    `- 分组粒度（1–6 组）：当前已有 ${threadCount} 个 thread；多阶段长任务请按大阶段或领域归并控制在 1–6 组内，将新增与漏录 worker 追加至所属大阶段的 thread.tasks，勿按细卡无限新建分组。`
+    '- 更新要求：仅在增派、改派或调整目标时增量更新上述 plan.json，累加保留已退役成员的 tasks 与 threads，勿写入 monitor 或 narrator。',
+    `- 分组粒度（1–6 组）：当前已有 ${threadCount} 个 thread；按 1–6 条成果主线（outcome threads）归并，将新增或漏录工程师追加至所属主线 thread.tasks，勿按细卡无限新建分组。`
   );
 
   return lines.join('\n');

@@ -3,14 +3,29 @@ import { createHash } from 'node:crypto';
 const STARTED = /^(?:Command running in background|Started background command|Background command ID|Tool is running as a background task|(?:Command|Task) (?:has been )?started (?:in (?:the )?background|with (?:task )?id))\b/i;
 const DENIED = /^(?:Encountered error in step execution:|tool call denied\b|permission denied\b|access denied\b|not authorized\b|error(?:\b|:)|failed\b|拒绝访问|权限不足|无权访问|工具调用失败|记忆读取失败)/i;
 const CANCELLED = /^(?:(?:tool (?:call|execution)|operation|command|task|request) (?:was )?cancel(?:l)?ed\b|cancel(?:l)?ed\b|已取消|用户取消)/i;
+const BG_TASK_ID_RE = /(?:Background command ID|Task\s+id|taskId)\s*(?:[:=#]\s*|\s+)"?([A-Za-z0-9._/-]{4,120})"?/i;
+const TASK_COMPLETION_HEADER_RE = /^Task id "[^"\r\n]+" finished with result:\r?\n(?:Duration:[^\r\n]*\r?\n)?/i;
+const TIMER_WAKEUP_RE = /^(?:\[(?:monitor|timer|schedule|cron)\]|Timer\s+(?:fired|wakeup)\b)/i;
+
+export function extractBackgroundTaskId(body) {
+  if (typeof body !== 'string' || !body) return '';
+  const match = BG_TASK_ID_RE.exec(body);
+  return match ? match[1].trim() : '';
+}
+
+export function isTimerNotificationBody(body) {
+  return typeof body === 'string' && TIMER_WAKEUP_RE.test(body.trim());
+}
 
 // 只读宿主前缀。正文中引用别的命令、完成时间或退出码不构成回执。
 export function resultHeader(content) {
   const text = typeof content === 'string' ? content.trim() : '';
   const match = /^(?:Created At:([^\r\n]*)\r?\n)?(?:Completed At:([^\r\n]*)\r?\n)?/i.exec(text);
-  // AG 对长输出另包一层文件提示。只跳过完整固定头，不读提示中的路径，也不查找正文里的退出码。
-  const body = text.slice(match[0].length).trimStart().replace(
-    /^The tool's output was truncated due to being too long\. You can find the full output in a file at [^\r\n]+\r?\n\r?\nHere is a preview with the middle of the output truncated:\r?\n(?:\r?\n)?/, '');
+  // AG 对长输出另包一层文件提示，并对后台任务终态包一层固定 Task id 头。只跳过完整固定头，不查找正文里的退出码。
+  const body = text.slice(match[0].length).trimStart()
+    .replace(TASK_COMPLETION_HEADER_RE, '')
+    .replace(
+      /^The tool's output was truncated due to being too long\. You can find the full output in a file at [^\r\n]+\r?\n\r?\nHere is a preview with the middle of the output truncated:\r?\n(?:\r?\n)?/, '');
   return { created: match[1]?.trim(), completed: match[2]?.trim(), body };
 }
 

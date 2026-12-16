@@ -11,7 +11,7 @@ description: >-
 
 ## 执行步骤
 
-1. **立即停新派工**：不再新开下一步，不再调用 `swarm(action: "add")`、`invoke_subagent` 或 `run_workflow`。
+1. **立即停新派工**：不再新开下一步，不再调用 `swarm(action: "add")`、`invoke_subagent` 或 `run_workflow`；若绑定了工程蓝图，同步执行 `blueprint-cli pause`（暂停期间保持主规划者代码写锁与在途租约不变）。
 2. **收口当前最小原子步**：
    - 若当前正在编辑代码或执行命令，把这一小步做到**落盘并通过最小验证**（不做额外扩展重构）；
    - 若存在在途 Swarm worker 或子代理，通知其立刻停止扩张新活、将当前最小原子改动落盘并回报（非点名语境正文严禁拼出 `@coordinator` 字面量）：

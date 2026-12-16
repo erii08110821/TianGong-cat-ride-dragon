@@ -19,6 +19,12 @@ if (!globalThis.__tiangongTestHomeIsolated) {
   process.env.TIANGONG_HOME = home;
   process.env.TIANGONG_HOME_PER_DATA_DIR = '1';
   process.env.CLAUDE_CONFIG_DIR = join(home, 'no-claude-config');
+  // 清除宿主终端环境里透传的当前会话与本地服务标识，防止单测隐式继承正在运行的主会话环境。
+  delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+  delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+  delete process.env.ANTIGRAVITY_PROJECT_ID;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_CSRF_TOKEN;
   process.on('exit', () => {
     try {
       rmSync(home, { recursive: true, force: true });

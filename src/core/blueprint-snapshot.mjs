@@ -53,22 +53,25 @@ function checkPath(name) {
       name.split('/').some(part => !part || part === '.' || part === '..' || /^\.git$/i.test(part))) throw new Error();
 }
 
-function manifest(git) {
+function manifest(git, { collectTracked = false } = {}) {
   const paths = new Set();
   const required = new Set();
   const changed = new Set();
+  const tracked = collectTracked ? [] : null;
   const entries = [];
   // -v 的小写、S 分别表示假定未改、跳过工作树。稀疏检出、冲突、链接及子模块均不能证明完整性。
   for (const row of git('ls-files', '-v', '--stage', '-z')) {
     const tab = row.indexOf('\t');
     if (tab < 0 || !/^H 100(?:644|755) [0-9a-f]+ 0$/.test(row.slice(0, tab))) throw new Error();
     const name = row.slice(tab + 1);
+    if (collectTracked && !RUNTIME.has(name)) tracked.push(name);
     if (LOCK.test(name) && !RUNTIME.has(name)) paths.add(name);
   }
   // 禁用重命名折叠，移动表现为独立的删除和新增。v2 的普通项含 HEAD 和索引的完整对象号及各层模式。
   const rows = git('status', '--porcelain=v2', '-z', '--branch', '--no-ahead-behind', '--no-renames',
     '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none');
   let head;
+  const entryByPath = new Map();
   for (const row of rows) {
     if (row.startsWith('# branch.oid ')) {
       head = row.slice('# branch.oid '.length);
@@ -97,12 +100,20 @@ function manifest(git) {
     if (RUNTIME.has(name)) continue;
     if (!deleted) required.add(name);
     entries.push(row);
+    entryByPath.set(name, row);
     paths.add(name);
     changed.add(name);
   }
   if (!head || paths.size > MAX_PATHS) throw new Error();
   for (const path of paths) checkPath(path);
-  return { head, entries, paths: [...paths].sort().map(name => [name, required.has(name) || !changed.has(name)]), files: [...changed].sort() };
+  return {
+    head,
+    entries,
+    entryByPath,
+    tracked: tracked ? tracked.sort() : [],
+    paths: [...paths].sort().map(name => [name, required.has(name) || !changed.has(name)]),
+    files: [...changed].sort()
+  };
 }
 
 function stamp(stat) {
@@ -134,6 +145,191 @@ function hashFile(path, before, buffer, deadline) {
     return { content: hash.digest('hex'), lines: lines + Number(before.size > 0 && end !== 10) };
   } finally {
     closeSync(fd);
+  }
+}
+
+const WILDCARD_ALL_SCOPES = new Set(['.', '*', '**', './', './*']);
+
+function hasWildcardAllScope(list) {
+  if (!Array.isArray(list)) return false;
+  return list.some((raw) => {
+    const clean = String(raw || '').trim().replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/\/+$/, '');
+    return !clean || WILDCARD_ALL_SCOPES.has(clean);
+  });
+}
+
+function buildScopedManifestSlice(m, match, allMatchers) {
+  const relevantChanged = [];
+  const relevantEntries = [];
+  const lockPaths = [];
+  const lockEntries = [];
+  const unrelatedChanged = [];
+
+  for (const name of m.files) {
+    if (match(name, allMatchers)) {
+      relevantChanged.push(name);
+      const entry = m.entryByPath.get(name);
+      if (entry) relevantEntries.push(entry);
+    } else {
+      unrelatedChanged.push(name);
+    }
+  }
+  const relevantTracked = m.tracked.filter((name) => match(name, allMatchers));
+  for (const [name, required] of m.paths) {
+    if (LOCK.test(name) && !RUNTIME.has(name)) {
+      lockPaths.push([name, required]);
+      const entry = m.entryByPath.get(name);
+      if (entry) lockEntries.push(entry);
+    }
+  }
+  const requiredMap = new Map(m.paths);
+  const pathSet = new Set([...relevantChanged, ...relevantTracked, ...lockPaths.map(([n]) => n)]);
+  const paths = [...pathSet].sort().map((name) => {
+    const isChanged = m.entryByPath.has(name);
+    const req = requiredMap.has(name) ? requiredMap.get(name) : !isChanged;
+    return [name, req];
+  });
+  return {
+    head: m.head,
+    relevantChanged: relevantChanged.sort(),
+    relevantTracked: relevantTracked.sort(),
+    relevantEntries: relevantEntries.sort(),
+    lockEntries: lockEntries.sort(),
+    unrelatedChanged: unrelatedChanged.sort(),
+    paths
+  };
+}
+
+/**
+ * 切片层局部快照：仅覆盖该切片的 writeScopes、只读 inputs、关联契约文件、依赖锁、HEAD 与验收定义；
+ * 同仓无关切片的并发写入不会导致本切片摘要假失效；范围不可枚举或通配全仓时保守退回全仓快照。
+ */
+export function captureScopedBlueprintSnapshot(workspaceRoot, {
+  scopes = [],
+  inputs = [],
+  contractFiles = [],
+  environment = '',
+  commands = [],
+  approvalHash = '',
+  coverageRequirements = [],
+  match
+} = {}) {
+  try {
+    if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim() || !isAbsolute(workspaceRoot) ||
+        typeof environment !== 'string' || !Array.isArray(commands) || commands.some(cmd => typeof cmd !== 'string') ||
+        typeof approvalHash !== 'string' || !Array.isArray(coverageRequirements)) {
+      return { ok: false, reason: '工作区、切片范围或验证命令格式不明确' };
+    }
+    const cleanScopes = Array.isArray(scopes) ? scopes.map(s => String(s || '').trim()).filter(Boolean) : [];
+    const cleanInputs = Array.isArray(inputs) ? inputs.map(s => String(s || '').trim()).filter(Boolean) : [];
+    const cleanContracts = Array.isArray(contractFiles) ? contractFiles.map(s => String(s || '').trim()).filter(Boolean) : [];
+    const allMatchers = [...new Set([...cleanScopes, ...cleanInputs, ...cleanContracts])];
+
+    const mustFallbackFull = typeof match !== 'function' ||
+      allMatchers.length === 0 ||
+      hasWildcardAllScope(allMatchers);
+    if (mustFallbackFull) {
+      const full = captureBlueprintSnapshot(workspaceRoot, {
+        environment: createHash('sha256').update(JSON.stringify([environment, approvalHash, coverageRequirements])).digest('hex'),
+        commands
+      });
+      if (!full.ok) return full;
+      return {
+        ...full,
+        scopedDigest: full.digest,
+        scopedFiles: full.files,
+        inputVersions: {},
+        unrelatedChangedFiles: [],
+        isFullFallback: true
+      };
+    }
+
+    const root = resolve(workspaceRoot);
+    const deadline = Date.now() + 5000;
+    const git = gitReader(root, deadline);
+    const rawFirst = manifest(git, { collectTracked: true });
+    const first = buildScopedManifestSlice(rawFirst, match, allMatchers);
+    if (first.paths.length > MAX_PATHS) throw new Error();
+    for (const [name] of first.paths) checkPath(name);
+
+    const hash = createHash('sha256');
+    hash.update(JSON.stringify([
+      first.head,
+      first.relevantEntries,
+      first.lockEntries,
+      approvalHash,
+      cleanScopes,
+      cleanInputs,
+      cleanContracts,
+      environment,
+      commands,
+      coverageRequirements
+    ]));
+
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    let bytes = 0;
+    const stamps = new Map();
+    const revisions = new Map();
+    const lineCounts = new Map();
+
+    for (const [name, required] of first.paths) {
+      const filePath = join(root, name);
+      const before = assertManagedFile(root, filePath, { bigint: true });
+      if (required && !before) throw new Error();
+      stamps.set(filePath, stamp(before));
+      bytes += Number(before?.size || 0);
+      if (bytes > MAX_BYTES || Date.now() > deadline) throw new Error();
+      const info = before ? hashFile(filePath, before, buffer, deadline) : null;
+      const content = info?.content ?? null;
+      lineCounts.set(name, info?.lines || 0);
+      const record = JSON.stringify([name, Number(before?.mode || 0), content]);
+      hash.update(record);
+      revisions.set(name, createHash('sha256').update(record).digest('hex'));
+    }
+
+    const rawSecond = manifest(git, { collectTracked: true });
+    const second = buildScopedManifestSlice(rawSecond, match, allMatchers);
+    if (JSON.stringify([second.head, second.relevantEntries, second.lockEntries, second.relevantTracked]) !==
+        JSON.stringify([first.head, first.relevantEntries, first.lockEntries, first.relevantTracked])) {
+      throw new Error();
+    }
+    for (const [filePath, expected] of stamps) {
+      if (Date.now() > deadline || stamp(assertManagedFile(root, filePath, { bigint: true })) !== expected) {
+        throw new Error();
+      }
+    }
+
+    if (first.head !== '(initial)') {
+      for (const row of git('diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', 'HEAD', '--')) {
+        const [added, removed, file] = row.split('\t');
+        if (lineCounts.has(file)) lineCounts.set(file, added === '-' ? 501 : Math.max(0, Number(added) - Number(removed)));
+      }
+    }
+
+    const writeMatchers = [...new Set([...cleanScopes, ...cleanContracts])];
+    const inputMatchers = [...new Set([...cleanInputs, ...cleanContracts])];
+    const scopedFiles = first.relevantChanged.filter((name) => writeMatchers.length === 0 || match(name, writeMatchers));
+    const inputVersions = {};
+    for (const [name, rev] of revisions.entries()) {
+      if (inputMatchers.length > 0 && match(name, inputMatchers)) {
+        inputVersions[name] = rev;
+      }
+    }
+    const scopedDigest = hash.digest('hex');
+    return {
+      ok: true,
+      digest: scopedDigest,
+      scopedDigest,
+      files: first.relevantChanged,
+      scopedFiles,
+      versions: Object.fromEntries(revisions.entries()),
+      inputVersions,
+      unrelatedChangedFiles: first.unrelatedChanged,
+      lineCounts: Object.fromEntries(lineCounts.entries()),
+      isFullFallback: false
+    };
+  } catch {
+    return { ok: false, reason: '无法取得稳定、完整的切片局部快照证据，请重新核验' };
   }
 }
 
@@ -169,7 +365,9 @@ export function captureBlueprintSnapshot(workspaceRoot, { environment = '', comm
       hash.update(record);
       revisions.push(createHash('sha256').update(record).digest('hex'));
     }
-    if (JSON.stringify(manifest(git)) !== JSON.stringify(first)) throw new Error();
+    const second = manifest(git);
+    if (JSON.stringify([second.head, second.entries, second.paths, second.files]) !==
+        JSON.stringify([first.head, first.entries, first.paths, first.files])) throw new Error();
     for (const [path, expected] of stamps) {
       if (Date.now() > deadline || stamp(assertManagedFile(root, path, { bigint: true })) !== expected) throw new Error();
     }

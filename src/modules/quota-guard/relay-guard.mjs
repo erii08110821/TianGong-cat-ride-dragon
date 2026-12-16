@@ -13,13 +13,14 @@ import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { isSwarmSystemRoleName } from '../../core/antigravity-db.mjs';
-import { getActiveBlueprintPhase, readBlueprint, resolveBlueprintPath } from '../../core/blueprint.mjs';
+import { getActiveBlueprintPhase, getBlueprintSchedule, readBlueprint, resolveBlueprintPath } from '../../core/blueprint.mjs';
+import { isV2Blueprint } from '../../core/blueprint-graph.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { evaluateRelayReadiness, getRelayBinding } from '../../core/relay.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
 import { hasEscapeHatch, inferRoleMatchByName } from './helpers.mjs';
 
-const WIND_DOWN_EXTRA_ROLE_RE = /(?:^|[-_])(?:verif(?:y|ier|ication)|audit(?:or)?|final[-_]?audit|l1[-_]?audit|qa)(?:$|[-_\d])/i;
+const WIND_DOWN_EXTRA_ROLE_RE = /(?:^|[-_])(?:verif(?:y|ier|ication)|audit(?:or)?|final[-_]?audit|l1[-_]?audit|qa|repair(?:er)?|recheck)(?:$|[-_\d])/i;
 
 function extractPayloadWorkspaceHints(payload) {
   const workspacePaths = Array.isArray(payload?.workspacePaths)
@@ -305,19 +306,24 @@ export function evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy
     });
     const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
     if (bp && bp.kind === 'engineering' && (bp.status === 'ready' || bp.status === 'executing')) {
-      const activePhase = getActiveBlueprintPhase(bp);
-      const st = activePhase?.stages;
-      const midPhaseWorkStarted = Boolean(
-        st &&
-        st.land?.status !== 'completed' &&
-        (
-          st.build?.status === 'in_progress' ||
-          st.build?.status === 'completed' ||
-          st.freeze?.status === 'in_progress' ||
-          st.freeze?.status === 'completed'
-        )
-      );
-      if (midPhaseWorkStarted) return null;
+      if (isV2Blueprint(bp)) {
+        const schedule = getBlueprintSchedule(bp);
+        if (schedule.inProgress.length > 0) return null;
+      } else {
+        const activePhase = getActiveBlueprintPhase(bp);
+        const st = activePhase?.stages;
+        const midPhaseWorkStarted = Boolean(
+          st &&
+          st.land?.status !== 'completed' &&
+          (
+            st.build?.status === 'in_progress' ||
+            st.build?.status === 'completed' ||
+            st.freeze?.status === 'in_progress' ||
+            st.freeze?.status === 'completed'
+          )
+        );
+        if (midPhaseWorkStarted) return null;
+      }
     }
   }
 

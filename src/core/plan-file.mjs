@@ -11,10 +11,15 @@ import { detectCredentialLabel, redactCredentialsDeep } from './privacy-redact.m
 import { decodeUtf8Text } from './text-file-encoding.mjs';
 import { isManagedHomePath } from './tiangong-home.mjs';
 
-const LOCAL_IDS = new Set(['id', 'stageId', 'dependsOn']);
+const LOCAL_IDS = new Set([
+  'id', 'stageId', 'dependsOn', 'sliceId', 'phaseId', 'attemptId', 'contractId',
+  'producesContracts', 'producerSliceId', 'requires', 'resources', 'holderId'
+]);
 const TARGET_FIELDS = new Set([
-  'workspaceRoot', 'boardFile', 'charterFiles', 'sharedFiles', 'writeScopes', 'files', 'entryPoints',
-  'verifyCmd', 'regressionCmd', 'owner', 'worker', 'commitHash', 'baselineCommit', 'approvalHash',
+  'workspaceRoot', 'boardFile', 'charterFiles', 'sharedFiles', 'writeScopes', 'inputs', 'files', 'entryPoints',
+  'verifyCmd', 'regressionCmd', 'owner', 'worker', 'plannedOwner', 'memberName', 'memberIdentity', 'requestId',
+  'commitHash', 'baselineCommit', 'approvalHash', 'versionDigest', 'snapshotBefore', 'snapshotAfter',
+  'inputDigest', 'outputDigest', 'receiptRef', 'capturedByRoot',
   'conversationId', 'conversationGroupId', 'activeConversationId', 'rootConversationId',
   'fromConversationId', 'toConversationId', 'model', 'tags'
 ]);
