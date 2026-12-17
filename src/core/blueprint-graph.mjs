@@ -11,7 +11,35 @@ const REQUIREMENT_RE = /^(contract|accepted|landed):([A-Za-z0-9._-]+)$/;
 const RESERVED_OWNER_RE = /^(?:coordinator|all|reviewer-\d+|final-\d+|visual-\d+|monitor(?:[-_]?\d+)?|narrator(?:[-_]?\d+)?)$/i;
 
 export function isV2Blueprint(bp) {
-  return Boolean(bp && typeof bp === 'object' && Number(bp.version) === 2);
+  return Boolean(bp && typeof bp === 'object' && [2, 3].includes(Number(bp.version)));
+}
+
+// v3 只升级验收协议，复用 v2 依赖图。图层只判证据结构，执行入口另核本地凭据和当前快照。
+export function requiresMigration(bp) {
+  return bp?.kind === 'engineering' && (bp.version !== 3 || bp.acceptanceVersion !== 1 ||
+    !['swarm', 'subagent', 'hybrid'].includes(bp.orchestration));
+}
+
+const digestPattern = /^[a-f0-9]{64}$/;
+export function hasAcceptedSlice(bp, slice) {
+  const ev = bp.runtime?.sliceEvidence?.[slice.id];
+  if (slice.status !== 'accepted' || ev?.invalidated) return false;
+  if (bp.kind !== 'engineering') return true;
+  return !requiresMigration(bp) && ev?.reviewStatus === 'passed' && ev.verifyPassed === true && ev.verifyCmd === slice.verifyCmd &&
+    ev.independenceLevel === 'new_member_independent_review' && digestPattern.test(ev.outputDigest) && digestPattern.test(ev.receiptRef) &&
+    ev.authors?.length > 0 && ev.reviewers?.length > 0 && ev.reviewers.every(id => digestPattern.test(id) &&
+      !ev.authors.includes(id) && !ev.repairers?.includes(id));
+}
+
+export function hasLandedPhase(bp, phase) {
+  if (phase.status !== 'completed' || phase.stages?.land?.status !== 'completed') return false;
+  if (bp.kind !== 'engineering') return true;
+  const ev = bp.runtime?.phaseEvidence?.[phase.id];
+  return !requiresMigration(bp) && !ev?.invalidated && ev?.regressionPassed === true && ev?.landed === true &&
+    digestPattern.test(ev.receiptRef) && ev.digest === phase.checkpoint?.digest &&
+    phase.stages.review.status === 'completed' && phase.stages.verify.status === 'completed' &&
+    phase.stages.build.waves.every(w => w.slices.every(s => hasAcceptedSlice(bp, s)));
+
 }
 
 export function parseRequirementToken(raw) {
@@ -377,7 +405,7 @@ export function evaluateCondition(bp, graph, rawCondition) {
     if (rec?.status === 'frozen' && rec.versionDigest && !rec.invalidated) {
       if (prod.type === 'slice') {
         const sMeta = graph.slicesById.get(prod.id);
-        if (sMeta && ['accepted', 'completed'].includes(sMeta.slice.status) && !sliceEvidence[prod.id]?.invalidated) {
+        if (sMeta && hasAcceptedSlice(bp, sMeta.slice) && rec.versionDigest === sliceEvidence[prod.id]?.outputDigest) {
           return { satisfied: true, kind: 'contract', target: parsed.token, versionDigest: rec.versionDigest };
         }
       } else {
@@ -412,7 +440,7 @@ export function evaluateCondition(bp, graph, rawCondition) {
       return { satisfied: false, kind: 'dependency', target: parsed.token, reason: `上游切片 ${sid} 不存在`, nextTrigger: '修正蓝图依赖' };
     }
     const ev = sliceEvidence[sid];
-    const isAccepted = meta.slice.status === 'accepted' && !ev?.invalidated;
+    const isAccepted = hasAcceptedSlice(bp, meta.slice);
     if (isAccepted) {
       return { satisfied: true, kind: 'dependency', target: parsed.token, outputDigest: ev?.outputDigest || '' };
     }
@@ -439,7 +467,7 @@ export function evaluateCondition(bp, graph, rawCondition) {
     if (!meta) {
       return { satisfied: false, kind: 'milestone', target: parsed.token, reason: `上游阶段 ${pid} 不存在`, nextTrigger: '修正蓝图依赖' };
     }
-    const landed = meta.phase.status === 'completed' && meta.phase.stages?.land?.status === 'completed';
+    const landed = hasLandedPhase(bp, meta.phase);
     if (landed) {
       return { satisfied: true, kind: 'milestone', target: parsed.token };
     }
@@ -615,6 +643,8 @@ export function evaluateBlueprintSchedule(bp, { checkWriteScopesConflict }) {
   let globalBlockReason = '';
   if (!bp || typeof bp !== 'object') {
     globalBlockReason = '蓝图无效';
+  } else if (requiresMigration(bp)) {
+    globalBlockReason = '工程未启用强制取证，待安全迁移';
   } else if (bp.status === 'completed') {
     globalBlockReason = '蓝图已完成';
   } else if (bp.status === 'abandoned') {
@@ -629,6 +659,17 @@ export function evaluateBlueprintSchedule(bp, { checkWriteScopesConflict }) {
 
   const priorityMetrics = computePriorityMetrics(graph);
   const sliceEvidence = bp?.runtime?.sliceEvidence || {};
+  const engineering = bp?.kind === 'engineering';
+  const planning = engineering && !bp.paused && !requiresMigration(bp) && ['draft', 'needs_confirmation'].includes(bp.status);
+  const splitCandidates = [];
+  // 草稿、待批仍对外显示原来的全局阻塞，仅在内部分析实际依赖，不产生就绪项。
+  const block = (item, blockedBy = []) => blocked.push({
+    ...item,
+    blockedBy: globalBlockReason ? [{
+      kind: bp?.paused ? 'paused' : 'needs_confirmation', targets: [bp?.status || 'unknown'], holders: [],
+      reason: globalBlockReason, nextTrigger: bp?.paused ? '执行 resume 恢复' : '完成 approve 确认'
+    }] : blockedBy
+  });
 
   for (const entry of graph.allSlices) {
     const { slice, phase, phaseId, phaseIdx, waveId, waveIdx } = entry;
@@ -650,8 +691,12 @@ export function evaluateBlueprintSchedule(bp, { checkWriteScopesConflict }) {
       slice
     };
 
-    if (slice.status === 'accepted' && !sliceEvidence[slice.id]?.invalidated) {
+    if (hasAcceptedSlice(bp, slice)) {
       accepted.push(baseItem);
+      continue;
+    }
+    if (bp.kind === 'engineering' && ['accepted', 'completed', 'skipped'].includes(slice.status)) {
+      inReview.push({ ...baseItem, evidence: null, reason: '缺少有效独立验收凭据' });
       continue;
     }
     if (slice.status === 'skipped') {
@@ -668,29 +713,20 @@ export function evaluateBlueprintSchedule(bp, { checkWriteScopesConflict }) {
       continue;
     }
 
-    if (globalBlockReason) {
-      blocked.push({
-        ...baseItem,
-        blockedBy: [{ kind: bp?.paused ? 'paused' : 'needs_confirmation', targets: [bp?.status || 'unknown'], holders: [], reason: globalBlockReason, nextTrigger: bp?.paused ? '执行 resume 恢复' : '完成 approve 确认' }]
-      });
+    if (globalBlockReason && !planning) {
+      block(baseItem);
       continue;
     }
 
     if (slice.status === 'blocked') {
-      blocked.push({
-        ...baseItem,
-        blockedBy: [{ kind: 'external_blocker', targets: [slice.id], holders: [slice.owner || slice.id], reason: slice.blockedReason || '显式标记为外部阻塞', nextTrigger: '解除阻塞并重置状态' }]
-      });
+      block(baseItem, [{ kind: 'external_blocker', targets: [slice.id], holders: [slice.owner || slice.id], reason: slice.blockedReason || '显式标记为外部阻塞', nextTrigger: '解除阻塞并重置状态' }]);
       continue;
     }
 
     // 1) 检查是否存在未核实超时占用
     const unconfirmed = leases.find((l) => l.sliceId === slice.id && l.status === 'unconfirmed_timeout');
     if (unconfirmed) {
-      blocked.push({
-        ...baseItem,
-        blockedBy: [{ kind: 'unconfirmed_attempt', targets: [unconfirmed.attemptId], holders: [unconfirmed.owner], reason: `前次派工 ${unconfirmed.attemptId} 处于待核实态，未确认前禁止重派`, nextTrigger: '核实宿主成员状态' }]
-      });
+      block(baseItem, [{ kind: 'unconfirmed_attempt', targets: [unconfirmed.attemptId], holders: [unconfirmed.owner], reason: `前次派工 ${unconfirmed.attemptId} 处于待核实态，未确认前禁止重派`, nextTrigger: '核实宿主成员状态' }]);
       continue;
     }
 
@@ -709,6 +745,8 @@ export function evaluateBlueprintSchedule(bp, { checkWriteScopesConflict }) {
         blockers.push({ kind: cond.kind, targets: [cond.target], holders: cond.holder ? [cond.holder] : [], reason: cond.reason, nextTrigger: cond.nextTrigger });
       }
     }
+    // 切片自身的 landed 与阶段继承的 landed 同名也不能当成粗阶段墙。
+    const hasDirectBlocker = blockers.length > 0;
     // 阶段级显式 requires（若当前切片不是 freeze 切片且阶段声明了 requires）
     if (slice.kind !== 'freeze') {
       for (const req of (Array.isArray(phase.requires) ? phase.requires : [])) {
@@ -803,8 +841,15 @@ export function evaluateBlueprintSchedule(bp, { checkWriteScopesConflict }) {
       }
     }
 
-    if (blockers.length > 0) {
-      blocked.push({ ...baseItem, blockedBy: blockers });
+    // 只复用调度已核实的阻塞事实。独立准备可评估阶段墙；其余拆分必须完整保留硬前置。
+    if (engineering && slice.status === 'pending' && !['completed', 'skipped'].includes(phase.status)) {
+      const wall = !hasDirectBlocker && blockers.length > 0 && blockers.every(b => b.kind === 'milestone');
+      const separable = baseItem.kind === 'implementation' && baseItem.writeScopes.length > 1 &&
+        blockers.every(b => ['contract', 'dependency', 'milestone'].includes(b.kind) && !b.targets[0].startsWith('freeze:'));
+      if (wall || separable) splitCandidates.push({ item: baseItem, phase, barriers: wall ? blockers.flatMap(b => b.targets) : [] });
+    }
+    if (blockers.length > 0 || globalBlockReason) {
+      block(baseItem, blockers);
     } else {
       const pm = priorityMetrics.get(slice.id) || { unblockCount: 0, remainingDepth: 0 };
       ready.push({
@@ -840,6 +885,10 @@ export function evaluateBlueprintSchedule(bp, { checkWriteScopesConflict }) {
 
   return {
     ready,
+    ...(engineering ? {
+      ...recommendBatch(ready, { checkWriteScopesConflict }),
+      suggestions: suggestPhaseSplits(bp, graph, splitCandidates, { checkWriteScopesConflict })
+    } : {}),
     blocked,
     inProgress,
     inReview,
@@ -849,7 +898,7 @@ export function evaluateBlueprintSchedule(bp, { checkWriteScopesConflict }) {
     activeResources: Object.fromEntries(activeResources.entries()),
     globalBlockReason,
     isAllSlicesAccepted: graph.allSlices.length > 0 && graph.allSlices.every(
-      ({ slice }) => (slice.status === 'accepted' && !sliceEvidence[slice.id]?.invalidated) || slice.status === 'skipped'
+      ({ slice }) => hasAcceptedSlice(bp, slice) || (bp.kind !== 'engineering' && slice.status === 'skipped')
     )
   };
 }
@@ -902,6 +951,181 @@ export function checkBatchDispatchConflicts(candidateSlices, { checkWriteScopesC
     }
   }
   return { ok: true };
+}
+
+// 与蓝图单波建议上限一致，仅限制推荐规模，不限制 ready 或赋予实际派工权。
+const BATCH_LIMIT = 6;
+
+export function recommendBatch(ready, { checkWriteScopesConflict, limit = BATCH_LIMIT }) {
+  const capacity = Math.max(0, Math.min(BATCH_LIMIT, Math.trunc(limit) || 0));
+  const conflict = (item, selected) => {
+    for (const peer of selected) {
+      const result = checkBatchDispatchConflicts([peer, item], { checkWriteScopesConflict });
+      if (!result.ok) return { reason: result.error, nextTrigger: `${peer.id} 交回后重算` };
+    }
+    return null;
+  };
+  const select = (omit) => {
+    const selected = [];
+    for (const item of ready) {
+      if (selected.length === capacity) break;
+      if (item === omit || conflict(item, selected)) continue;
+      selected.push(item);
+    }
+    return selected;
+  };
+
+  // 优先级贪心若未填满，逐一让出一个入选项重放；只接受更宽的批次，同宽保留更高优先级。
+  // 从低优先级开始试让，最多扫描 6 轮，不枚举全图子集。
+  const first = select();
+  let batch = first;
+  for (let i = first.length - 1; i >= 0 && batch.length < capacity; i--) {
+    const alt = select(first[i]);
+    if (alt.length > batch.length) batch = alt;
+  }
+  const deferred = [];
+  for (const item of ready) {
+    if (batch.includes(item)) continue;
+    const wait = conflict(item, batch) || {
+      reason: capacity ? `本批已推荐 ${capacity} 路` : '当前推荐上限为 0 路', nextTrigger: '本批出现空位后重算'
+    };
+    deferred.push({ id: item.id, phaseId: item.phaseId, ...wait });
+  }
+  return { batch, deferred };
+}
+
+// 先找能直接指向原写点子集的验证入口。仅认完整路径参数，不从任务名、命令名或章节描述猜业务归属。
+function findSplitBoundary(item, requirements, contracts, checkWriteScopesConflict) {
+  const { inputs, writeScopes, verifyCmd } = item;
+  const local = requirements.filter(r => r.scope === 'local' && r.kind === 'test' && !r.dependsOn?.length && !r.requiresSignoff);
+  const commands = [...local, { command: verifyCmd }];
+  const path = value => value.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+  for (const { id, command } of commands) {
+    if (!command || /[;&|<>`$\r\n]/.test(command) || requirements.some(r => r.command === command && !local.includes(r))) continue;
+    const args = new Set(command.split(/\s+/).slice(1).map(arg => path(arg.replace(/^["']|["']$/g, ''))));
+    const group = writeScopes.filter(scope => args.has(path(scope)));
+    if (group.length && group.length < writeScopes.length) {
+      return { group, command, reason: `${id ? `本地需求 ${id}` : '原片'}的验证参数明确指向部分写点` };
+    }
+  }
+
+  // 路径对应只产生待核实假设；整体验证不能冒充子片验证。同目录文件须至少两组输入对应，不能凭后缀分工。
+  const stem = scope => path(scope).split('/').at(-1).replace(/\.[^.]+$/, '');
+  const anchors = new Map();
+  for (const { target, files } of contracts) {
+    if (checkWriteScopesConflict(inputs, files).length) anchors.set(target.toLowerCase(), `契约 contract:${target} 及其只读输入`);
+  }
+  for (const input of inputs) {
+    const name = stem(input);
+    if (name && !/[*?\[{]/.test(input) && !anchors.has(name)) anchors.set(name, `只读输入 ${input}`);
+  }
+  const paired = new Set(writeScopes.map(stem).filter(name => anchors.has(name)));
+  for (const [name, source] of anchors) {
+    const group = writeScopes.filter(scope => path(scope).split('/').slice(0, -1).includes(name) ||
+      (paired.size > 1 && stem(scope) === name));
+    if (group.length && group.length < writeScopes.length) {
+      return { group, command: '', reason: `${source}与写点中的 ${name} 同名，需核实能否单独验证` };
+    }
+  }
+  return null;
+}
+
+function draftSliceSplit(bp, graph, item, target, barriers, dependencies, requirements, boundary) {
+  const { id, phaseId, owner, inputs, writeScopes, verifyCmd, resources, slice } = item;
+  const { group, command, reason } = boundary;
+  const mergeWriteScopes = writeScopes.filter(scope => !group.includes(scope));
+  const requirementIds = requirements.map(r => r.id);
+  const base = ['ready', 'executing'].includes(bp.status) ? bp.approvalHash || '' : '';
+  const needs = [];
+  if (!base) needs.push('base');
+  if (!command) needs.push('split.verifyCmd');
+  let splitId = `${id}-prep`;
+  for (let i = 2; graph.slicesById.has(splitId); i++) splitId = `${id}-prep-${i}`;
+  // revise 自动继承资源、让原片等待新片并保留验收锚点。两片有序，沿用原负责人，不虚构新成员。
+  const dependsOn = [...(slice.dependsOn || [])];
+  const accepted = dependsOn.map(dep => `accepted:${dep}`);
+  const requires = dependencies.filter(t => !barriers.includes(t) && !accepted.includes(t));
+  const split = { id: splitId, title: `${item.title || id}：准备 ${group[0]}`, owner, inputs: [...inputs],
+    writeScopes: group, requires, dependsOn, verifyCmd: command };
+  const revision = { base, reason: reason.slice(0, 240), changes: [{ sliceId: id, split }] };
+  const retained = [...requires, ...accepted];
+  const summary = `目标：评估拆出 ${target} 的 ${group.join('、')}；理由：${reason}；只读输入：${inputs.join('、')}；` +
+    (retained.length ? `保留前置：${retained.join('、')}；` : '') + (resources.length ? `继承独占资源：${resources.join('、')}；` : '') +
+    `准备验证：${command || '需补独立验证命令'}；${owner} 负责准备及合流，原片保留 ${mergeWriteScopes.join('、')}，` +
+    `在 ${[...barriers, `accepted:${splitId}`].join('、')} 后执行 ${verifyCmd}${requirementIds.length ? `，保留验收要求 ${requirementIds.join('、')}` : ''}；` +
+    `${!base ? '需补当前批准指纹；' : ''}仅供预演，修订获用户批准前不改图、不派工。`;
+  return { id, phaseId, kind: 'slice_split', target, barriers, inputs: split.inputs, writeScopes: group, verifyCmd: command,
+    mergeOwner: owner, mergeWriteScopes, mergeVerifyCmd: verifyCmd, resources: [...resources], requirementIds,
+    reason, needs, revision, requiresApproval: true, summary };
+}
+
+// 一个原片只给一份建议。能明确移交写点时优先细拆，否则只保留有依据的阶段墙评估。
+function suggestPhaseSplits(bp, graph, candidates, options) {
+  if (!candidates.length) return [];
+  const { checkWriteScopesConflict } = options;
+  const remaining = graph.allSlices.filter(({ slice }) => !hasAcceptedSlice(bp, slice));
+  const pendingShared = bp.phases.flatMap(phase => {
+    const freeze = phase.stages?.freeze;
+    return freeze && !['completed', 'skipped'].includes(freeze.status) ? freeze.sharedFiles || [] : [];
+  });
+  const attempted = new Set((bp.runtime?.attempts || []).map(a => a?.sliceId));
+  const untouched = s => s.status === 'pending' && !s.transfer && !attempted.has(s.id) && !bp.runtime?.sliceEvidence?.[s.id];
+  const suggestions = [];
+  let edges;
+  for (const { item, phase, barriers } of candidates) {
+    const { id, phaseId, title, kind, owner, inputs, writeScopes, verifyCmd, producesContracts, slice } = item;
+    if (!['implementation', 'verification'].includes(kind) || producesContracts.length || slice.dependenciesDeclared === false ||
+        !owner || !verifyCmd || !inputs.length || !writeScopes.length) continue;
+    if (barriers.some(token => {
+      const upstream = graph.phasesById.get(parseRequirementToken(token).target)?.phase;
+      return !upstream || upstream.id === phaseId || ['completed', 'skipped'].includes(upstream.status);
+    })) continue;
+    // 阶段墙提示仍可在占用解除后恢复；只有未施工且满足 revise 约束的切片才给具体拆分草案。
+    const canSplit = kind === 'implementation' && writeScopes.length > 1 && untouched(slice) && !phase.checkpoint &&
+      !bp.runtime?.phaseEvidence?.[phaseId] && (!barriers.length || phase.stages.build.waves.every(w => w.slices.every(untouched)));
+    if (!canSplit && !barriers.length) continue;
+    const dependencies = [...new Set([...(slice.requires || []), ...(phase.requires || [])])];
+    const contracts = [];
+    if ((slice.dependsOn || []).some(dep => dep === id || !graph.slicesById.has(dep)) || dependencies.some(token => {
+      const parsed = parseRequirementToken(token);
+      if (!parsed) return true;
+      const { kind, target } = parsed;
+      if (kind === 'accepted') return target === id || !graph.slicesById.has(target);
+      if (kind === 'landed') return target === phaseId || !graph.phasesById.has(target);
+      const producers = graph.contractProducers.get(target);
+      if (producers?.length !== 1) return true;
+      contracts.push({ target, files: producers[0].files });
+      return false;
+    })) continue;
+    const requirements = (bp.requirements || []).filter(r => r?.phaseId === phaseId && r.sliceId === id);
+    const boundary = canSplit && findSplitBoundary(item, requirements, contracts, checkWriteScopesConflict);
+    if (!boundary && !barriers.length) continue;
+    if (checkWriteScopesConflict(inputs, writeScopes).length ||
+        checkWriteScopesConflict([...inputs, ...writeScopes], pendingShared).length ||
+        (boundary && checkWriteScopesConflict(boundary.group, writeScopes.filter(s => !boundary.group.includes(s))).length)) continue;
+
+    // 下游仍须等原片；不提前跨墙的细拆也保留全部上游，因此只有无序切片可能争用。
+    const overlaps = remaining.some(({ slice: other }) => {
+      if (other === slice || checkBatchDispatchConflicts([item, other], options).ok) return false;
+      edges ??= buildUnifiedDependencyEdges(bp, graph);
+      return !isReachable(edges, `slice:${other.id}`, `slice:${id}`) &&
+        (barriers.length > 0 || !isReachable(edges, `slice:${id}`, `slice:${other.id}`));
+    });
+    if (overlaps) continue;
+
+    const target = `${phaseId}/${id} ${title || id}`;
+    if (boundary) {
+      suggestions.push(draftSliceSplit(bp, graph, item, target, barriers, dependencies, requirements, boundary));
+      continue;
+    }
+    const reason = '仅受阶段落地条件阻塞，已声明输入和写点与潜在并行工作无冲突';
+    const summary = `目标：核查能否提前拆出 ${target} 的独立准备；理由：${reason}；独立输入：${inputs.join('、')}（只读）；` +
+      `互斥写范围：${writeScopes.join('、')}；验证入口：${verifyCmd}；` +
+      `合流：${owner} 负责在 ${barriers.join('、')} 后合流验收；需修订计划并获用户批准，批准前不改依赖、不派工。`;
+    suggestions.push({ id, phaseId, kind: 'phase_wall', target, barriers, inputs: [...inputs], writeScopes: [...writeScopes], verifyCmd,
+      mergeOwner: owner, reason, requiresApproval: true, summary });
+  }
+  return suggestions;
 }
 
 /**

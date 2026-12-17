@@ -4,8 +4,11 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { readSessionFleet } from '../src/core/fleet-view.mjs';
+import { readSessionFleet, readSessionFleetAsync } from '../src/core/fleet-view.mjs';
+import { computeBlueprintHash, getBlueprintSchedule, getWorkspaceBlueprintPath, sanitizeBlueprint, writeBlueprint } from '../src/core/blueprint.mjs';
+import { readEngineeringMetrics } from '../src/core/engineering-metrics.mjs';
 import { setRuntimePricingRates } from '../src/core/models.mjs';
 import { parseModelsDevCatalog } from '../src/core/pricing-store.mjs';
 import { markStateKey } from '../src/core/state.mjs';
@@ -105,6 +108,63 @@ function writeTranscript(appRoot, convId, lines) {
   const text = lines.map((item) => (typeof item === 'string' ? item : JSON.stringify(item))).join('\n') + '\n';
   writeFileSync(join(logDir, 'transcript.jsonl'), text, 'utf8');
 }
+
+test('fleet-view: 工程摘要复用全图调度与效率，已结束、历史缺证和纯调研分开显示', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'tg-fleet-report-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'data');
+  const appDataDir = join(root, 'app');
+  const workspaceRoot = join(root, 'workspace');
+  mkdirSync(join(workspaceRoot, '.tiangong'), { recursive: true });
+  const opts = { dataDir, appDataDir, forceRefresh: true, now: Date.UTC(2026, 11, 1) };
+  const id = 'fleet-report-root';
+  createSummaryDb(appDataDir, [{ conversation_id: id, workspace_uris: pathToFileURL(workspaceRoot).href }]);
+  const target = getWorkspaceBlueprintPath(workspaceRoot);
+  const base = { id: 'fleet-engineering', version: 3, acceptanceVersion: 1, orchestration: 'swarm',
+    workspaceRoot, activeConversationId: id, kind: 'engineering', status: 'executing', goal: '查看 D:\\private-dir\\secret.json',
+    phases: [{ id: 'P1', status: 'in_progress', stages: { freeze: { status: 'completed' } }, slices: [
+      { id: 'A', owner: 'worker-a', writeScopes: ['src/a'], verifyCmd: 'private-check' },
+      { id: 'B', owner: 'worker-b', writeScopes: ['src/b'], dependsOn: ['A'] },
+      { id: 'C', owner: 'worker-c', status: 'blocked', blockedReason: '外部等待 /home/private-dir/input' }
+    ] }] };
+  const plan = sanitizeBlueprint(base);
+  plan.approvalHash = computeBlueprintHash(plan);
+  const bp = writeBlueprint(target, plan);
+  const active = readSessionFleet(id, { ...opts, skipSyncGitScope: true }).blueprint;
+  const report = getBlueprintSchedule(bp).report;
+  assert.deepEqual(active.scheduleSummary.lines, [...report.lines, ...readEngineeringMetrics(bp, opts).lines]);
+  for (const text of ['建议同批', 'worker-a', '解锁']) assert.ok(active.scheduleSummary.lines.some(line => line.includes(text)));
+  assert.doesNotMatch(JSON.stringify(active), /private-dir|private-check|workspaceRoot|phaseStates|writeScopes|receiptRef/);
+
+  const digest = 'a'.repeat(64);
+  const completed = { status: 'completed' };
+  const done = { ...base, ...completed, phases: [{ id: 'P1', ...completed, checkpoint: { digest, at: opts.now },
+    stages: { freeze: completed, build: completed, review: { ...completed, rounds: 1, cleanZero: true }, verify: completed, land: completed },
+    slices: [{ id: 'A', owner: 'worker-a', status: 'accepted', verifyCmd: 'private-check' }] }],
+    runtime: { sliceEvidence: { A: { authors: [digest], reviewers: ['b'.repeat(64)], reviewStatus: 'passed',
+      verifyCmd: 'private-check', verifyPassed: true, independenceLevel: 'new_member_independent_review', outputDigest: digest, receiptRef: digest } },
+      phaseEvidence: { P1: { digest, receiptRef: digest, regressionPassed: true, landed: true } } } };
+  writeBlueprint(target, done);
+  const finished = (await readSessionFleetAsync(id, opts)).blueprint;
+  assert.equal(finished.phases[0].completedSliceCount, 1);
+  assert.equal(finished.phases[0].stages.land, 'completed');
+  assert.match(finished.scheduleSummary.lines.join(' '), /落地 1\/1.*无进展棒数/);
+  assert.doesNotMatch(JSON.stringify(finished), /private-dir|private-check|receiptRef|phaseEvidence|sliceEvidence/);
+  for (const version of [1, 2, 3]) {
+    writeBlueprint(target, { ...done, version, runtime: version === 3 ? {} : done.runtime });
+    const old = readSessionFleet(id, opts).blueprint;
+    assert.equal(old.phases[0].completedSliceCount, 0);
+    assert.equal(old.phases[0].status, 'unverified');
+    assert.equal(old.phases[0].reviewCleanZero, false);
+    for (const k of ['build', 'review', 'verify', 'land']) assert.equal(old.phases[0].stages[k], 'unverified');
+    assert.match(old.scheduleSummary.lines.join(' '), /已验收 0\/1.*落地 0\/1/);
+  }
+  writeBlueprint(target, { ...done, version: 1, kind: 'research' });
+  const research = readSessionFleet(id, opts).blueprint;
+  assert.equal(research.kind, 'research');
+  assert.equal(research.scheduleSummary, undefined);
+  assert.equal(research.phases[0].stages.land, 'completed');
+});
 
 test('fleet-view: 三层家族树从任意节点锚定、plan.json 与跨 Agent 通信及泳道聚合', () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-fleet-data-'));

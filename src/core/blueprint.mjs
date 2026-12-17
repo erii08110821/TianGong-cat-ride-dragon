@@ -13,14 +13,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './atomic-fs.mjs';
 import { cleanPlanRecord, readPlanJson, requirePlanTarget, withPlanFileLock } from './plan-file.mjs';
 import { safeSignalIdentifier } from './friction-log.mjs';
 import {
   captureBlueprintBaseline,
+  verifyStoredDelivery, recoverMigratedSlice,
   checkBlueprintDelivery,
   checkSliceDelivery,
-  confirmRetiredAuthor,
+  confirmRetiredAuthor, hasRevisionApproval,
   confirmSliceWriteHandover,
   transferBlueprintBaseline
 } from './blueprint-evidence.mjs';
@@ -31,10 +33,14 @@ import {
   collectBlueprintGraph,
   computeDownstreamInvalidation,
   evaluateBlueprintSchedule,
+  hasAcceptedSlice, hasLandedPhase, requiresMigration,
   isV2Blueprint,
   parseRequirementToken,
   validateBlueprintGraphV2
 } from './blueprint-graph.mjs';
+import { applyDispatchPolicy, resolvePlannedTiers } from './engineering-policy.mjs';
+import { engineeringReport, validateReadingPlan } from './engineering-brief.mjs';
+import { validateAcceptanceRequirements } from './blueprint-acceptance.mjs';
 import { blueprintDegradeEvent } from './blueprint-degrade.mjs';
 import { appendEvent } from './events.mjs';
 import { workspaceHash } from './workspace-key.mjs';
@@ -42,6 +48,7 @@ import { redactCredentialText } from './privacy-redact.mjs';
 import { readConversationFamilySummaries, readConversationSummaries, isSwarmSystemRoleName } from './antigravity-db.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
 import { getPluginDataDir } from './settings.mjs';
+import { observeEngineeringExperience, readEngineeringExperience } from './engineering-experience.mjs';
 import {
   REPO_PROCESS_FILE_REL_PATHS,
   REPO_REL,
@@ -76,8 +83,8 @@ const SCOPE_AUDIT_CACHE_TTL_MS = 30000;
 const SCOPE_AUDIT_CACHE_MAX = 64;
 const scopeAuditCache = new Map();
 
-export const BLUEPRINT_VERSION = 2;
-export const SUPPORTED_BLUEPRINT_VERSIONS = Object.freeze([1, 2]);
+export const BLUEPRINT_VERSION = 3;
+export const SUPPORTED_BLUEPRINT_VERSIONS = Object.freeze([1, 2, 3]);
 export const BLUEPRINT_REL_PATH = REPO_REL.blueprint;
 export const BLUEPRINT_STAGES = Object.freeze(['freeze', 'build', 'review', 'verify', 'land']);
 
@@ -278,7 +285,7 @@ function sanitizeStageStatus(val, fallback = 'pending') {
 
 function sanitizeSliceStatus(val, version, fallback = 'pending') {
   const clean = String(val || '').trim().toLowerCase();
-  if (version === 2) {
+  if (version >= 2) {
     return VALID_SLICE_STATUS_V2.has(clean) ? clean : fallback;
   }
   return VALID_STAGE_STATUS.has(clean) ? clean : fallback;
@@ -337,13 +344,15 @@ function sanitizeSlice(raw, waveIdx, sliceIdx, version = 1) {
         before: raw.transfer.before, reason: String(raw.transfer.reason || '').slice(0, 160) }
     } : {}),
     tier,
+    ...(version === 3 && (raw.tier == null || tierRaw === 'AUTO' || raw.autoTier === true)
+      ? { autoTier: true, tierReason: String(raw.tierReason || '').slice(0,120) } : {}),
     workspaceMode,
     writeScopes,
     dependsOn,
     verifyCmd,
     status
   };
-  if (version !== 2) return base;
+  if (version < 2) return base;
 
   const kindRaw = String(raw.kind || 'implementation').trim().toLowerCase();
   const kind = VALID_SLICE_KINDS.has(kindRaw) ? kindRaw : 'implementation';
@@ -400,8 +409,8 @@ function sanitizePhase(raw, idx, kind, version = 1) {
     sharedFiles,
     contracts,
     note: String(fr.note || '').trim(),
-    ...(version === 2 && fr.versionDigest ? { versionDigest: String(fr.versionDigest).trim() } : {}),
-    ...(version === 2 && Number(fr.checkedAt) > 0 ? { checkedAt: Number(fr.checkedAt) } : {})
+    ...(version >= 2 && fr.versionDigest ? { versionDigest: String(fr.versionDigest).trim() } : {}),
+    ...(version >= 2 && Number(fr.checkedAt) > 0 ? { checkedAt: Number(fr.checkedAt) } : {})
   };
 
   // Build (Waves -> Slices)
@@ -458,7 +467,7 @@ function sanitizePhase(raw, idx, kind, version = 1) {
     id,
     title,
     status,
-    ...(version === 2 && Array.isArray(raw.requires) && raw.requires.length > 0 ? { requires: dedupeStrings(raw.requires) } : {}),
+    ...(version >= 2 && Array.isArray(raw.requires) && raw.requires.length > 0 ? { requires: dedupeStrings(raw.requires) } : {}),
     baselineCommit: String(raw.baselineCommit || '').trim(),
     summary: String(raw.summary || '').trim(),
     ...(/^[a-f0-9]{64}$/.test(raw.checkpoint?.digest) && Number.isSafeInteger(raw.checkpoint.at) ? {
@@ -592,6 +601,9 @@ function sanitizeRuntime(raw) {
         finalAudited: Boolean(ev.finalAudited),
         visualVerified: Boolean(ev.visualVerified),
         regressionPassed: Boolean(ev.regressionPassed),
+        landed: ev.landed === true,
+        receiptRef: String(ev.receiptRef || ''),
+        checks: Array.isArray(ev.checks) ? ev.checks : [],
         generation: Math.max(1, Math.floor(Number(ev.generation || 1) || 1)),
         ...(ev.invalidated ? { invalidated: true, invalidatedAt: Number(ev.invalidatedAt || 0) || 0, invalidationReason: String(ev.invalidationReason || '').slice(0, 240) } : {})
       };
@@ -602,6 +614,10 @@ function sanitizeRuntime(raw) {
     generation,
     coordinatorWriteLocked: Boolean(rt.coordinatorWriteLocked),
     previousRoots,
+    ...(Number.isSafeInteger(rt.resumedAt) && rt.resumedAt > 0 ? { resumedAt: rt.resumedAt } : {}),
+    ...(Array.isArray(rt.revisions) && rt.revisions.length ? { revisions: rt.revisions.filter(r =>
+      /^[a-f0-9]{64}$/.test(r?.signature) && Array.isArray(r.targets)).map(r => ({ signature:r.signature, before:r.before,
+        after:r.after, reason:String(r.reason || '').slice(0,240), at:Number(r.at), generation:Number(r.generation), targets:dedupeStrings(r.targets) })) } : {}),
     baseline,
     contracts,
     attempts,
@@ -652,7 +668,10 @@ export function sanitizeBlueprint(raw) {
     goal: String(raw.goal || '').trim(),
     nonGoals: dedupeStrings(raw.nonGoals),
     acceptanceCriteria: dedupeStrings(raw.acceptanceCriteria),
+    ...(version === 3 ? { acceptanceVersion: raw.acceptanceVersion,
+      requirements: Array.isArray(raw.requirements) ? structuredClone(raw.requirements) : [] } : {}),
     charterFiles: dedupeStrings(raw.charterFiles),
+    ...(kind === 'engineering' && raw.readingPlan !== undefined ? { readingPlan: structuredClone(raw.readingPlan) } : {}),
     boardFile: String(raw.boardFile || DEFAULT_BOARD_REL_PATH).trim() || DEFAULT_BOARD_REL_PATH,
     workspaceMode,
     ...(raw.orchestration ? {
@@ -667,8 +686,8 @@ export function sanitizeBlueprint(raw) {
     envCheck,
     relay,
     phases,
-    ...(version === 2 ? { runtime: sanitizeRuntime(raw.runtime) } : {}),
-    ...(version === 2 && raw.migratedFromVersion ? { migratedFromVersion: Number(raw.migratedFromVersion), migratedBackupRef: String(raw.migratedBackupRef || '').trim() } : {}),
+    ...(version >= 2 ? { runtime: sanitizeRuntime(raw.runtime) } : {}),
+    ...(version >= 2 && raw.migratedFromVersion ? { migratedFromVersion: Number(raw.migratedFromVersion), migratedBackupRef: String(raw.migratedBackupRef || '').trim() } : {}),
     activeConversationId: String(raw.activeConversationId || '').trim(),
     createdAt: Number(raw.createdAt || 0) || 0,
     updatedAt: Number(raw.updatedAt || 0) || 0
@@ -682,10 +701,12 @@ export function computeBlueprintHash(bp) {
   if (!bp || typeof bp !== 'object') return '';
   const v2 = isV2Blueprint(bp);
   const canonical = {
-    ...(v2 ? { version: 2 } : {}),
+    ...(v2 ? { version: bp.version } : {}),
+    ...(bp.version === 3 ? { acceptanceVersion: bp.acceptanceVersion, requirements: bp.requirements } : {}),
     kind: bp.kind,
     ...(bp.orchestration ? {
       orchestration: bp.orchestration, routingReason: bp.routingReason,
+      ...(bp.readingPlan !== undefined ? { readingPlan: bp.readingPlan } : {}),
       charterFiles: bp.charterFiles, boardFile: bp.boardFile, relayMode: bp.relay.mode,
       autoRelay: bp.relay.autoEnabled, available: bp.envCheck.available,
       degradation: bp.envCheck.degradationPlan, accepted: bp.envCheck.userAcceptedDegradation
@@ -708,6 +729,7 @@ export function computeBlueprintHash(bp) {
           owner: s.owner,
           ...(s.transfer ? { transfer: s.transfer } : {}),
           tier: s.tier,
+          ...(s.autoTier ? { autoTier: true, tierReason: s.tierReason } : {}),
           writeScopes: s.writeScopes,
           ...(v2 ? {
             inputs: s.inputs || [],
@@ -746,13 +768,18 @@ export function computeBlueprintHash(bp) {
  * 4. 工程模式 5 段（Freeze/Build/Review/Verify/Land）完整性与非空验收检查
  * 5. 自动识别需要人工拍板的条件（需求歧义/未决问题/真机环境缺口）
  */
+function onlyInspection(command) {
+  return /^(?:git(?:\.exe)?\s+(?:status|diff|log|show|rev-parse)|echo|printf|ls|pwd|true|write-output|get-item)(?:\s|$)/i.test(command) && !/&&/.test(command) ||
+    /^(?:node|python|py)\s+(?:-e|-c|--eval)\s+["']?\s*(?:0|(?:process\.)?exit\(0\)|pass|true)[;"' ]*$/i.test(command);
+}
+
 export function validateBlueprint(rawBp) {
   if (rawBp && typeof rawBp === 'object' && !Array.isArray(rawBp) && rawBp.version !== undefined && rawBp.version !== null) {
     const vNum = Number(rawBp.version);
     if (!Number.isInteger(vNum) || !SUPPORTED_BLUEPRINT_VERSIONS.includes(vNum)) {
       return {
         ok: false,
-        errors: [`不支持的蓝图版本：${String(rawBp.version)}（当前仅支持 v1 / v2，禁止清洗覆盖）`],
+        errors: [`不支持的蓝图版本：${String(rawBp.version)}（当前仅支持 v1 / v2 / v3，禁止清洗覆盖）`],
         warnings: [],
         needsConfirmation: false,
         confirmationReasons: []
@@ -774,6 +801,11 @@ export function validateBlueprint(rawBp) {
     };
   }
 
+  if (bp.version === 3) {
+    if (bp.kind !== 'engineering' || requiresMigration(bp)) errors.push('v3 工程必须声明有效派工模式与验收协议版本 1');
+    errors.push(...validateReadingPlan(bp));
+    if (bp.acceptanceCriteria.length || bp.requirements.length) errors.push(...validateAcceptanceRequirements(bp));
+  }
   if (!bp.goal) {
     errors.push('缺少顶层目标 goal');
   }
@@ -824,6 +856,7 @@ export function validateBlueprint(rawBp) {
           if (slice.writeScopes.length === 0) {
             errors.push(`阶段 ${phase.id} 切片 ${slice.id} 缺少文件所有权 writeScopes`);
           }
+          if (bp.version === 3 && onlyInspection(slice.verifyCmd)) errors.push('切片 ' + slice.id + ' 的验收命令只查询状态或空成功，请指定实际验证入口');
           if (!slice.verifyCmd) {
             errors.push(`阶段 ${phase.id} 切片 ${slice.id} 缺少可机检验收标准 verifyCmd`);
           }
@@ -897,6 +930,7 @@ export function validateBlueprint(rawBp) {
       }
 
       const land = phase.stages.land;
+      if (bp.version === 3 && onlyInspection(land.regressionCmd)) errors.push('阶段 ' + phase.id + ' 的回归命令没有实际验证');
       if (land.status !== 'skipped' && !land.regressionCmd) {
         errors.push(`阶段 ${phase.id} 的 land 段缺少全量回归验收命令（regressionCmd）`);
       }
@@ -991,7 +1025,10 @@ export function bindBlueprintConversation(conversationId, workspaceRoot, { bluep
   const resolvedWorkspace = workspaceRoot
     ? resolve(workspaceRoot)
     : dirname(dirname(resolvedPath));
+  const plan = readBlueprint(resolvedPath);
   return markStateKey(`${conversationId}::blueprintBinding`, {
+    ...(plan?.kind === 'engineering' ? { engineeringId: plan.id, generation: plan.runtime?.generation || 1,
+      acceptanceVersion: plan.acceptanceVersion || 0 } : {}),
     workspaceRoot: resolvedWorkspace,
     blueprintPath: resolvedPath
   }, { dataDir, now });
@@ -1012,7 +1049,8 @@ export function getBlueprintBinding(conversationId, { dataDir, now = Date.now() 
   if (!rec || rec.cleared || !rec.blueprintPath) return null;
   return {
     workspaceRoot: String(rec.workspaceRoot || ''),
-    blueprintPath: String(rec.blueprintPath || '')
+    blueprintPath: String(rec.blueprintPath || ''),
+    ...(rec.engineeringId ? { engineeringId: rec.engineeringId, generation: rec.generation, acceptanceVersion: rec.acceptanceVersion } : {})
   };
 }
 
@@ -1083,7 +1121,7 @@ export function writeBlueprint(blueprintPath, bp) {
 /**
  * 锁内原子 Read-Modify-Write 更新蓝图，消除并发 advance / approve / close / handoff 竞态丢更新
  */
-export function updateBlueprint(blueprintPath, updater) {
+export function updateBlueprint(blueprintPath, updater, { allowPause = false } = {}) {
   let out = { updated: false, blueprint: null, meta: null };
   withPlanFileLock(blueprintPath, (write, old) => {
     const parsedOld = old ? JSON.parse(old) : null;
@@ -1096,6 +1134,20 @@ export function updateBlueprint(blueprintPath, updater) {
       return;
     }
     const current = parsedOld ? sanitizeBlueprint(parsedOld) : null;
+    if (parsedOld && (!current || (current.version === 3 && current.kind !== 'engineering'))) {
+      out.meta = migrationRequired();
+      return;
+    }
+    if (current?.kind === 'engineering') {
+      if (requiresMigration(current)) {
+        out.meta = migrationRequired();
+        return;
+      }
+      if (!allowPause && current.relay.linked && readRelayState(getWorkspaceRelayStatePath(current.workspaceRoot))?.pendingHandoff) {
+        out.meta = { ok: false, code: 'HANDOFF_PENDING', message: '交接中，仅允许暂停、恢复和交接对账' };
+        return;
+      }
+    }
     const res = updater(current);
     if (!res || !res.blueprint) {
       out = { updated: false, blueprint: current, meta: res?.meta ?? null };
@@ -1155,12 +1207,21 @@ export function findBlueprintSlice(bp, sliceId) {
 /**
  * 统一全图调度计算入口（CLI / Hook / 执行板 / Fleet 视图 / Relay 消费同一份结果）
  */
-export function getBlueprintSchedule(bp) {
+export function getBlueprintSchedule(bp, inputs) {
   if (!bp || typeof bp !== 'object') {
     return { ready: [], blocked: [], inProgress: [], inReview: [], accepted: [], skipped: [], activePhaseIds: [], activeResources: {}, globalBlockReason: '蓝图无效', isAllSlicesAccepted: false };
   }
-  if (isV2Blueprint(bp)) {
-    return evaluateBlueprintSchedule(bp, { checkWriteScopesConflict });
+  if (isV2Blueprint(bp) || requiresMigration(bp)) {
+    const schedule = evaluateBlueprintSchedule(bp, { checkWriteScopesConflict });
+    if (bp.kind === 'engineering') {
+      if (!schedule.globalBlockReason && bp.approvalHash !== computeBlueprintHash(bp)) {
+        schedule.globalBlockReason = '批准指纹不一致，先核对蓝图';
+        schedule.batch = [];
+      }
+      if (inputs) applyDispatchPolicy(bp, schedule, inputs, checkWriteScopesConflict);
+      schedule.report = engineeringReport(bp, schedule);
+    }
+    return schedule;
   }
   // v1 兼容包装：保持旧单阶段波次屏障语义不变，返回与 v2 同构的调度视图
   const readySlices = getLegacyV1DispatchWindow(bp);
@@ -1200,7 +1261,7 @@ export function getBlueprintSchedule(bp) {
 
 function getLegacyV1DispatchWindow(bp) {
   const phase = getActiveBlueprintPhase(bp);
-  if (!bp?.orchestration || bp.paused || !['ready', 'executing'].includes(bp.status) ||
+  if (requiresMigration(bp) || !bp?.orchestration || bp.paused || !['ready', 'executing'].includes(bp.status) ||
       phase?.stages.freeze.status !== 'completed' || !['pending', 'in_progress'].includes(phase.stages.build.status)) return [];
   const waves = phase.stages.build.waves;
   const all = bp.phases.flatMap(p => p.stages.build.waves.flatMap(w => w.slices));
@@ -1224,22 +1285,24 @@ function getLegacyV1DispatchWindow(bp) {
 // 多阶段并行下核验全部已启动或未完结阶段，不再只查单个 activePhase。
 export function inspectBlueprintDelivery(payload, ctx, stage) {
   const id = payload?.conversationId;
-  if (!id || (payload.rootConversationId && id !== payload.rootConversationId) ||
-      ctx.settings?.modules?.quotaGuard?.swarmWorkflow?.requireBlueprintGate === false) return null;
+  if (!id || (payload.rootConversationId && id !== payload.rootConversationId)) return null;
   const hint = resolveWorkspaceHintFromPayload(payload);
   const binding = getBlueprintBinding(id, ctx);
   if (!hint && !binding) return null;
   const bp = readBlueprint(resolveBlueprintPath(id, { ...ctx, workspaceRoot: hint }));
-  if (!bp?.orchestration || bp.activeConversationId !== id || bp.status === 'abandoned') return null;
+  if (binding?.engineeringId && (!bp || bp.kind !== 'engineering' || binding.engineeringId !== bp.id)) return migrationRequired();
+  if (!bp || bp.kind !== 'engineering' || bp.activeConversationId !== id || bp.status === 'abandoned') return null;
   const roots = payload.workspacePaths?.length ? payload.workspacePaths : [hint];
   if (hint && !roots.some(r => !relative(r, bp.workspaceRoot))) return null;
   if (bp.status === 'completed') {
     const [current] = readConversationSummaries({ conversationIds: [id], appDataDir: ctx.appDataDir });
     if (current?.lastUserInputMs > bp.updatedAt) return null;
   }
+  if (requiresMigration(bp)) return migrationRequired();
+  if (bp.status === 'completed' && bp.phases.some(p => !hasLandedPhase(bp, p))) return { ok:false, message:'阶段完成标记缺少对应的验收凭据' };
   if (isV2Blueprint(bp)) {
     // 尚未实质开工（draft / needs_confirmation / 刚 init 未启动任何切片）或用户主动暂停时，不应在 Stop/非相关提交误拦
-    if (bp.status === 'draft' || bp.status === 'needs_confirmation') return null;
+    if (bp.status === 'draft' || bp.status === 'needs_confirmation') return stage === 'stop' ? null : migrationRequired();
     if (bp.paused && stage === 'stop') return null;
     const anySliceStarted = bp.phases.some(p =>
       p.stages.build.waves.some(w => w.slices.some(s => s.status !== 'pending'))
@@ -1273,6 +1336,9 @@ export function inspectBlueprintDelivery(payload, ctx, stage) {
       if (phase.stages.verify.status !== 'completed' || phase.stages.review.status !== 'completed') {
         return { ok: false, message: `阶段 ${phase.id} 尚未完成当前版本的独立审查和验证` };
       }
+      if (phase.stages.build.waves.some(w => w.slices.some(s => !hasAcceptedSlice(bp,s)))) return {ok:false,message:'切片待复核：' + phase.id};
+      const current = verifyStoredDelivery(bp, { ...ctx, match: matchPathToScopes, phaseId:phase.id });
+      if (!current.ok) return current;
       const proof = checkBlueprintDelivery(bp, phase, checkStage, { ...ctx, match: matchPathToScopes });
       if (!proof.ok) return proof;
     }
@@ -1298,6 +1364,7 @@ export function getBlueprintDispatchWindow(bp) {
 }
 
 function formatStageTag(status) {
+  if (status === '待核实') return '[待核实]';
   if (status === 'completed') return '[DONE]';
   if (status === 'in_progress') return '[RUN]';
   if (status === 'skipped') return '[SKIP]';
@@ -1308,19 +1375,45 @@ function formatStageTag(status) {
  * 将结构化蓝图确定性渲染为可读的 .tiangong/execution-board.md（供人工审阅、抗压缩与 /handoff 复用）
  */
 export function renderExecutionBoardMarkdown(bp) {
-  bp = cleanPlanRecord(bp);
+  bp = cleanPlanRecord(structuredClone(bp));
   const lines = [];
   const title = bp.projectTitle || 'Swarm 工程施工板';
   lines.push(`# ${title} · 执行板`);
   lines.push('');
   lines.push(`- 蓝图 ID：\`${bp.id}\`（版本：\`v${bp.version || 1}\`，类型：\`${bp.kind}\`，状态：\`${bp.status}\`）`);
   lines.push(`- 总目标：${bp.goal}`);
+  if (requiresMigration(bp)) lines.push('- 旧工程：状态仅作历史记录，迁移核实前不能作为验收依据。');
   if (bp.orchestration) {
     const lockTag = isV2Blueprint(bp) && bp.runtime?.coordinatorWriteLocked ? '，主规划禁写业务代码已锁定' : '';
     lines.push(`- 编排：${bp.orchestration}（${bp.routingReason || '未说明'}）${bp.paused ? '，暂停派工' : ''}${lockTag}`);
   }
   const schedule = getBlueprintSchedule(bp);
-  if (schedule.ready.length) {
+  if (schedule.report) {
+    lines.push('- 计划快照：批次为依赖图候选，实际并发、异常和复核范围以当前 status 为准。');
+    lines.push(...schedule.report.lines.map(s => '- ' + s));
+    if (schedule.suggestions.length) {
+      lines.push('- 完整拆分建议（须预演并批准）：');
+      for (const s of schedule.suggestions) lines.push('  - ' + s.summary);
+    }
+    // 仅调整板上的展示副本，历史自报或失效记录不得在明细又变成绿色通过。
+    const reviewing = new Set(schedule.inReview.map(item => item.id));
+    for (const p of bp.phases) {
+      const state = schedule.report.phaseStates.find(s => s.id === p.id);
+      if (!state.landed && p.status === 'completed') p.status = '待核实';
+      for (const [stage, ok] of [['review', state.reviewed], ['verify', state.verified], ['land', state.landed]]) {
+        if (!ok && p.stages[stage].status === 'completed') p.stages[stage].status = '待核实';
+      }
+      if (!state.reviewed) p.stages.review.cleanZero = false;
+      if (requiresMigration(bp) && p.stages.freeze.status === 'completed') p.stages.freeze.status = '待核实';
+      if (p.stages.build.status === 'completed' && !p.stages.build.waves.every(w => w.slices.every(s => hasAcceptedSlice(bp, s)))) {
+        p.stages.build.status = '待核实';
+      }
+      for (const w of p.stages.build.waves) for (const s of w.slices) {
+        if (reviewing.has(s.id) && s.status !== 'in_review') s.status = '待核实';
+      }
+    }
+    for (const s of schedule.deferred) lines.push('- 同批暂缓 ' + s.id + '：' + s.reason + '；' + s.nextTrigger);
+  } else if (schedule.ready.length) {
     lines.push('- 依赖满足、写范围互斥：' + schedule.ready.map(s => `${s.id} → ${s.owner}${isV2Blueprint(bp) ? ` [${s.phaseId}]` : ''}`).join('；'));
   }
   if (isV2Blueprint(bp)) {
@@ -1338,7 +1431,7 @@ export function renderExecutionBoardMarkdown(bp) {
     if (resKeys.length) {
       lines.push('- 占用资源锁：' + resKeys.map(k => `${k} (${schedule.activeResources[k].holderId})`).join('、'));
     }
-    const frozenContracts = Object.entries(bp.runtime?.contracts || {}).filter(([, c]) => c?.status === 'frozen');
+    const frozenContracts = Object.entries(bp.runtime?.contracts || {}).filter(([, c]) => c?.status === 'frozen' && !c.invalidated);
     if (frozenContracts.length) {
       lines.push('- 已冻结契约：' + frozenContracts.map(([cid, c]) => `${cid} (${String(c.versionDigest || '').slice(0, 8)})`).join('、'));
     }
@@ -1360,11 +1453,22 @@ export function renderExecutionBoardMarkdown(bp) {
     const { digest, repairs, authors, reviewers } = phase.checkpoint;
     lines.push(`- ${phase.id} 验收快照：${digest}；返修版本 ${repairs}；核实作者 ${authors.length}、独立审查 ${reviewers.length}。`);
   }
+  for (const requirement of bp.requirements || []) {
+    const ev = bp.runtime?.phaseEvidence?.[requirement.phaseId];
+    const item = schedule.report?.requirements.find(c => c.id === requirement.id);
+    const status = requirement.scope === 'production' ? '生产单列，须独立授权核验' :
+      ev?.invalidated ? '已过期' : item?.status === 'passed' ? '已核实' : '待核实';
+    lines.push('- ' + requirement.id + ' · ' + requirement.phaseId + '/' + requirement.sliceId + ' · ' + status + ' · ' + requirement.source);
+  }
   const acceptanceCriteria = dedupeStrings(bp?.acceptanceCriteria);
   if (acceptanceCriteria.length > 0) {
     lines.push('## 原始验收锚点（不可漂移）');
     for (const criterion of acceptanceCriteria) {
-      lines.push(`- [ ] ${criterion}`);
+      const mapped = (bp.requirements || []).filter(r => r.criterionIndex === acceptanceCriteria.indexOf(criterion));
+      const done = mapped.length && mapped.every(r => {
+        return schedule.report?.requirements.some(c => c.id === r.id && c.status === 'passed');
+      });
+      lines.push(`- [${done ? 'x' : ' '}] ${criterion}`);
     }
     lines.push('');
   }
@@ -1406,7 +1510,7 @@ export function renderExecutionBoardMarkdown(bp) {
       for (const w of st.build.waves) {
         for (const s of w.slices) {
           lines.push(
-            `| ${w.id} | ${s.id}: ${s.title} | ${s.owner || '-'}${s.transfer ? '（接替 ' + s.transfer.from + '）' : ''} | ${s.tier} | ${s.writeScopes.map((x) => `\`${x}\``).join(', ') || '-'} | ${s.dependsOn.join(', ') || '-'} | ${s.verifyCmd ? `\`${s.verifyCmd}\`` : '-'} | ${s.status} |`
+            `| ${w.id} | ${s.id}: ${s.title} | ${s.owner || '-'}${s.transfer ? '（接替 ' + s.transfer.from + '）' : ''} | ${s.tier}${s.autoTier ? '（自动：' + s.tierReason + '）' : ''} | ${s.writeScopes.map((x) => `\`${x}\``).join(', ') || '-'} | ${[...s.dependsOn, ...(s.requires || []), ...(s.kind === 'freeze' ? [] : p.requires || [])].join(', ') || '-'} | ${s.verifyCmd ? `\`${s.verifyCmd}\`` : '-'} | ${s.status} |`
           );
         }
       }
@@ -1439,6 +1543,11 @@ export function syncExecutionBoardFile(bp) {
 /**
  * 初始化全链路蓝图：体检 -> 决定 ready / needs_confirmation -> 落盘 -> 渲染执行板 -> 多 Phase 自动联动 /relay
  */
+// 在计划锁释放后刷新整组证据，避免返修、放弃和迟到写入继续影响下次决策。
+export function refreshBlueprintExperience(bp, {dataDir, now = Date.now()} = {}) {
+  if (bp?.kind === 'engineering' && bp.version === 3) observeEngineeringExperience(bp, { dataDir, now });
+}
+
 export function initBlueprint(rawInput, {
   workspaceRoot = '',
   blueprintPath = '',
@@ -1459,7 +1568,7 @@ export function initBlueprint(rawInput, {
     return {
       ok: false,
       code: 'UNSUPPORTED_VERSION',
-      message: `不支持的蓝图版本：${rawInput.version}（仅支持 v1 / v2）`
+      message: `不支持的蓝图版本：${rawInput.version}（仅支持 v1 / v2 / v3）`
     };
   }
   const base = sanitizeBlueprint({
@@ -1471,6 +1580,21 @@ export function initBlueprint(rawInput, {
     updatedAt: now
   });
 
+  if (!base) return { ok: false, code: 'VALIDATION_FAILED', message: '无效蓝图' };
+  if (base.kind === 'engineering') {
+    if (!isSafeConversationId(conversationId)) return ownerError();
+    if (rawInput?.acceptanceVersion !== undefined && rawInput.acceptanceVersion !== 1) return migrationRequired();
+    if (base.version === 1) expandLegacyDependencies(base);
+    base.version = BLUEPRINT_VERSION;
+    base.acceptanceVersion = 1;
+    base.requirements = Array.isArray(rawInput.requirements) ? structuredClone(rawInput.requirements) : [];
+    base.orchestration ||= 'swarm';
+    base.routingReason ??= '';
+    base.paused = false;
+  }
+
+  const experience = base.phases.some(p => p.stages.build.waves.some(w => w.slices.some(s => s.autoTier)))
+    ? readEngineeringExperience(base, {dataDir, now}) : null;
   // 在同一把计划锁内检查归属、联动接力并落盘，防止两条并发 init 都读到空计划。
   return withPlanFileLock(targetPath, (write, old) => {
     const parsedOld = old ? JSON.parse(old) : null;
@@ -1479,8 +1603,17 @@ export function initBlueprint(rawInput, {
     }
     const prev = parsedOld ? sanitizeBlueprint(parsedOld) : null;
     if (old && !prev) return { ok: false, code: 'BLUEPRINT_CORRUPTED' };
+    if (base.kind === 'engineering') {
+      const ongoing = prev && !['completed','abandoned','draft'].includes(prev.status) && prev.activeConversationId === conversationId;
+      resolvePlannedTiers(base, experience, ongoing ? prev : null);
+    }
+    const bound = getBlueprintBinding(conversationId, {dataDir,now});
+    if (bound?.engineeringId && (!prev || prev.kind !== 'engineering' || prev.id !== bound.engineeringId ||
+        (prev.status === 'completed' && prev.phases.some(p => !hasLandedPhase(prev,p))))) return ownerError();
     if (prev && !['completed', 'abandoned'].includes(prev.status)) {
       if (prev.activeConversationId && prev.activeConversationId !== conversationId) return ownerError();
+      if (requiresMigration(prev)) return migrationRequired();
+      if (prev.relay.linked && readRelayState(getWorkspaceRelayStatePath(resolvedWorkspace))?.pendingHandoff) return ownerError();
       if (prev.orchestration && prev.status !== 'draft') {
         const previousHash = computeBlueprintHash(prev);
         if (base.openQuestions.join('\0') !== prev.openQuestions.join('\0')) return ownerError();
@@ -1491,7 +1624,8 @@ export function initBlueprint(rawInput, {
         }
         // 仅开工前允许同根追加验收锚点，不能借重新初始化降级、撤销审批或覆盖在途人员。
         const amended = { ...base, orchestration: base.orchestration || prev.orchestration,
-          routingReason: base.routingReason ?? prev.routingReason, acceptanceCriteria: prev.acceptanceCriteria };
+          routingReason: base.routingReason ?? prev.routingReason, acceptanceCriteria: prev.acceptanceCriteria,
+          requirements: base.requirements.filter(r => r?.criterionIndex < prev.acceptanceCriteria.length) };
         if (prev.status !== 'ready' || prev.paused || prev.approvalHash !== previousHash ||
             base.acceptanceCriteria.length <= prev.acceptanceCriteria.length ||
             !prev.acceptanceCriteria.every((value, i) => base.acceptanceCriteria[i] === value) ||
@@ -1509,6 +1643,12 @@ export function initBlueprint(rawInput, {
       base.envCheck.userAcceptedDegradation = false;
       for (const phase of base.phases) {
         delete phase.checkpoint;
+        delete phase.stages.freeze.versionDigest;
+        delete phase.stages.freeze.checkedAt;
+        phase.baselineCommit = '';
+        phase.stages.land.commitHash = '';
+        phase.stages.verify.evidence = '';
+        phase.stages.review.rounds = 0;
         phase.status = 'pending';
         for (const stage of BLUEPRINT_STAGES) phase.stages[stage].status = 'pending';
         phase.stages.review.cleanZero = false;
@@ -1533,6 +1673,30 @@ export function initBlueprint(rawInput, {
     }
     return initializeOwnedBlueprint(base, prev, write, { resolvedWorkspace, targetPath, conversationId, requireApproval, saveDraftOnError, dataDir, now });
   });
+}
+
+function migrationRequired() {
+  return { ok: false, code: 'MIGRATION_REQUIRED', message: '当前工程缺少有效验收协议，先在安全点预演 migrate 并核实历史证据，禁止自动降级。' };
+}
+
+// 旧定义只推导前置条件，不从历史状态推导通过。新建的旧式输入也走相同的依赖转换。
+function expandLegacyDependencies(bp) {
+  let inferred = 0;
+  for (const [index, phase] of bp.phases.entries()) {
+    const waves = phase.stages.build.waves;
+    for (const [i, wave] of waves.entries()) for (const slice of wave.slices) {
+      Object.assign(slice, { kind: 'implementation', inputs: [], producesContracts: [], resources: [], requires: [], dependenciesDeclared: true });
+      if (i && !slice.dependsOn.length) {
+        slice.dependsOn = waves[i - 1].slices.map(s => s.id);
+        inferred++;
+      }
+      if (!i && index) {
+        slice.requires.push('landed:' + bp.phases[index - 1].id);
+        inferred++;
+      }
+    }
+  }
+  return inferred;
 }
 
 function ownerError() {
@@ -1714,6 +1878,91 @@ function initializeOwnedBlueprint(base, prevBp, write, { resolvedWorkspace, targ
   };
 }
 
+// 正式依赖只在批准后原子修订。既有任务和验收锚点不可删除，拆出的写点必须来自原切片。
+export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, dataDir, appDataDir,
+  revision, dryRun = false, now = Date.now() }) {
+  const ctx = { workspaceRoot, blueprintPath, dataDir, appDataDir, now };
+  const path = resolveBlueprintPath(conversationId, ctx);
+  if (!path || !existsSync(path) || !conversationId) return ownerError();
+  const fail = message => ({ meta: { ok: false, code: 'INVALID_REVISION', message } });
+  const only = (obj, keys) => obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).every(k => keys.includes(k));
+  const strings = xs => Array.isArray(xs) && xs.every(x => typeof x === 'string' && x.trim() && x === x.trim());
+  const result = updateBlueprint(path, bp => {
+    if (bp?.kind !== 'engineering' || bp.activeConversationId !== conversationId || bp.paused ||
+        !['ready','executing'].includes(bp.status) || bp.approvalHash !== computeBlueprintHash(bp) ||
+        (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot)))) return { meta: ownerError() };
+    if (!only(revision, ['base', 'reason', 'changes']) || revision.base !== bp.approvalHash ||
+        typeof revision.reason !== 'string' || !revision.reason.trim() || revision.reason.length > 240 ||
+        !Array.isArray(revision.changes) || !revision.changes.length) return fail('须提供当前批准指纹 base、修订原因 reason 和 changes');
+    const before = bp.approvalHash;
+    const changes = [], touched = new Set();
+    for (const change of revision.changes) {
+      if (!only(change, ['sliceId', 'requires', 'dependsOn', 'split']) || touched.has(change.sliceId)) return fail('修订字段错误或重复修订同一切片');
+      const found = findBlueprintSlice(bp, change.sliceId);
+      if (!found || found.slice.status !== 'pending' || found.slice.transfer || found.phase.checkpoint ||
+          bp.runtime.attempts.some(a => a.sliceId === change.sliceId) || bp.runtime.sliceEvidence[change.sliceId] ||
+          bp.runtime.phaseEvidence[found.phase.id]) return fail('只能调整尚未开工且没有委托或证据的切片');
+      const { phase, slice } = found;
+      touched.add(slice.id);
+      const original = structuredClone(slice);
+      const split = change.split;
+      for (const key of ['requires', 'dependsOn']) if (Object.hasOwn(change, key)) {
+        if (!strings(change[key])) return fail('依赖必须为字符串数组');
+        slice[key] = dedupeStrings(change[key]);
+      }
+      // 将阶段墙等价下沉到其余未开工切片；不改变冻结任务、其他成员和已开工定义。
+      const released = (phase.requires || []).filter(t => t.startsWith('landed:') &&
+        ((change.requires && !change.requires.includes(t)) || (strings(split?.requires) && !split.requires.includes(t))));
+      const siblings = phase.stages.build.waves.flatMap(w => w.slices);
+      if (released.length) {
+        if (siblings.some(s => s.status !== 'pending' || s.transfer || bp.runtime.sliceEvidence[s.id] ||
+            bp.runtime.attempts.some(a => a.sliceId === s.id))) return fail('该阶段已有施工记录，不能下沉阶段前置');
+        phase.requires = phase.requires.filter(t => !released.includes(t));
+        for (const s of siblings) if (s.kind !== 'freeze' && (s !== slice || !change.requires)) s.requires = dedupeStrings([...s.requires, ...released]);
+      }
+      let addition;
+      if (split !== undefined) {
+        if (!only(split, ['id','title','owner','inputs','writeScopes','requires','dependsOn','verifyCmd']) ||
+            !strings([split.id,split.title,split.owner,split.verifyCmd]) || !strings(split.writeScopes) || !split.writeScopes.length ||
+            !strings(split.inputs) || !split.inputs.length || !strings(split.requires) || !strings(split.dependsOn) ||
+            split.writeScopes.some(s => !slice.writeScopes.includes(s)) || findBlueprintSlice(bp, split.id) || slice.kind !== 'implementation') {
+          return fail('拆分必须声明独立输入、原写点子集、唯一编号、标题、负责人、依赖与验证命令');
+        }
+        slice.writeScopes = slice.writeScopes.filter(s => !split.writeScopes.includes(s));
+        if (!slice.writeScopes.length) return fail('原切片须保留写点和合流责任');
+        addition = sanitizeSlice({ ...split, resources: slice.resources, tier: slice.tier, workspaceMode: slice.workspaceMode }, 0, 0, 3);
+        if (!addition.inputs.length || checkWriteScopesConflict(addition.writeScopes, slice.writeScopes).length) return fail('拆分输入缺失或写范围重叠');
+        touched.add(addition.id);
+        slice.dependsOn = dedupeStrings([...slice.dependsOn, addition.id]);
+        const waves = phase.stages.build.waves;
+        waves.splice(waves.findIndex(w => w.slices.includes(slice)), 0, { id: 'split-' + addition.id, slices: [addition] });
+      }
+      changes.push({ phaseId: phase.id, sliceId: slice.id, released, before: original, after: structuredClone(slice), addition });
+    }
+    const validation = validateBlueprint(bp);
+    if (!validation.ok || validation.needsConfirmation) return fail(validation.errors[0] || '仍有待确认项');
+    const after = computeBlueprintHash(bp);
+    if (before === after) return fail('没有实际依赖或切片变化');
+    const signature = createHash('sha256').update(JSON.stringify([bp.id, bp.createdAt, conversationId,
+      bp.runtime.generation, before, after, revision.reason, changes, bp.runtime.revisions?.at(-1)?.signature])).digest('hex');
+    const meta = { ok: true, dryRun, before, after, changes, signature, reason: redactCredentialText(revision.reason) };
+    if (dryRun) return { meta };
+    if (!hasRevisionApproval(bp, signature, ctx)) return fail('当前工程根会话缺少独立用户输入：批准调度修订 ' + signature);
+    bp.approvalHash = after;
+    for (const phase of bp.phases) {
+      if (!transferBlueprintBaseline(bp, phase, before, ctx) && (phase.checkpoint || phase.status === 'completed' || existsSync(join(bp.workspaceRoot,'.git')))) {
+        return fail('原阶段基线未能核实或转存，保留原计划：' + phase.id);
+      }
+    }
+    (bp.runtime.revisions ??= []).push({ signature, before, after, reason: meta.reason, at: now,
+      generation: bp.runtime.generation, targets: [...touched] });
+    bp.updatedAt = now;
+    return { blueprint: bp, meta };
+  });
+  if (result.updated) syncExecutionBoardFile(result.blueprint);
+  return result.meta || ownerError();
+}
+
 /**
  * 确认原作者已退役后，在原计划锁内交接同一范围（支持跨阶段查找，不因无关并行切片而误阻断）。
  */
@@ -1757,7 +2006,10 @@ export function reassignBlueprintSlice({ workspaceRoot, blueprintPath, conversat
     const previous = bp.approvalHash;
     slice.transfer = { from: slice.owner, retired: proof.retired, before: proof.before, reason: redactCredentialText(reason).slice(0, 160) };
     slice.owner = owner;
-    if ((phase.checkpoint?.repairs || 0) >= proof.limit) slice.tier = 'L1';
+    if ((phase.checkpoint?.repairs || 0) >= proof.limit) {
+      slice.tier = 'L1';
+      if (slice.autoTier) slice.tierReason = '返修达到升级线';
+    }
     slice.status = 'pending';
     phase.stages.build.status = 'in_progress';
     phase.stages.review.status = phase.stages.verify.status = 'pending';
@@ -1766,13 +2018,14 @@ export function reassignBlueprintSlice({ workspaceRoot, blueprintPath, conversat
     bp.approvalHash = computeBlueprintHash(bp);
     if (!isV2Blueprint(bp) && !transferBlueprintBaseline(bp, phase, previous, { dataDir, now })) return null;
     if (isV2Blueprint(bp)) {
-      transferBlueprintBaseline(bp, phase, previous, { dataDir, now });
+      for (const item of bp.phases) transferBlueprintBaseline(bp, item, previous, { dataDir, now });
       applyDownstreamInvalidation(bp, { changedSliceId: slice.id, reason: `切片交接至 ${owner}：${reason}`, now });
     }
     delete phase.checkpoint;
     bp.updatedAt = now;
     return { blueprint: bp };
   });
+  if (result.updated) refreshBlueprintExperience(result.blueprint, {dataDir, now});
   return result.updated ? { ok: true, boardPath: syncExecutionBoardFile(result.blueprint) }
     : { ok: false, code: 'HANDOVER_UNPROVEN', message: '请核对当前切片、原作者退役、工作树基线与冲突在途成员，未授予替补写权。' };
 }
@@ -1906,6 +2159,7 @@ export function grantSliceRepair({
     return { blueprint: bp, meta: { ok: true, attemptId, sliceId: slice.id, phaseId: phase.id, impact } };
   });
 
+  if (res.updated) refreshBlueprintExperience(res.blueprint, {dataDir, now});
   if (!res.updated) {
     return res.meta || { ok: false, code: 'REPAIR_GRANT_FAILED', message: '授予修复写权失败。' };
   }
@@ -1923,6 +2177,7 @@ export function confirmBlueprintAttempt({
   sliceId = '',
   memberIdentity = '',
   identity = '',
+  guard,
   status = 'confirmed',
   reason = '',
   dataDir,
@@ -1948,6 +2203,9 @@ export function confirmBlueprintAttempt({
       : attempts.findLast(a => a.sliceId === safeSignalIdentifier(sliceId) && ['reserved', 'confirmed', 'unconfirmed_timeout'].includes(a.status));
     if (!att) {
       return { blueprint: null, meta: { ok: false, code: 'ATTEMPT_NOT_FOUND', message: '未找到对应的派工尝试记录。' } };
+    }
+    if (guard && !guard(bp, att)) {
+      return { blueprint: null, meta: { ok: false, code: 'STALE_ATTEMPT', message: '当前代际、审批或派工身份已变化，取消自动对账。' } };
     }
     // 迟到结果不得覆盖新一轮已推进或已结束的尝试
     if (['handed_back', 'retired', 'aborted'].includes(att.status) && targetStatus !== att.status) {
@@ -2076,227 +2334,105 @@ export function invalidateBlueprintTarget({
     return { blueprint: bp, meta: { ok: true, impact } };
   });
   if (!res.updated) return res.meta || { ok: false, code: 'INVALIDATE_FAILED', message: '失效传播执行失败。' };
+  refreshBlueprintExperience(res.blueprint, {dataDir, now});
   return { ...res.meta, boardPath: syncExecutionBoardFile(res.blueprint), blueprint: res.blueprint };
 }
 
-/**
- * 安全点一次性将 v1 蓝图迁移至 v2：
- * - 前提：无在途写入、无活跃业务成员、根绑定一致、原审批指纹可核实、版本受支持
- * - 先在 PLUGIN_DATA 落盘可恢复备份，再转换隐式阶段/波次顺序为显式依赖
- * - 旧 completed 不自动升级为有证据的 accepted；历史补齐依赖后置为 needs_confirmation 待确认
- * - 任一步失败原文件零改动
- */
-export function migrateBlueprintV1ToV2({
-  workspaceRoot = '',
-  blueprintPath = '',
-  conversationId = '',
-  dataDir,
-  appDataDir,
-  now = Date.now()
-} = {}) {
+/** 旧工程只读预演与安全点迁移。只重建有原始证据的切片，永不通过手填终态补签。 */
+export function migrateBlueprint({ workspaceRoot = '', blueprintPath = '', conversationId = '', dataDir, appDataDir,
+  dryRun = false, mapping = {}, now = Date.now() } = {}) {
   const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
-  if (!targetPath || !existsSync(targetPath)) {
-    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到 .tiangong/swarm-blueprint.json' };
-  }
-
-  let backupRef = '';
+  if (!targetPath || !existsSync(targetPath)) return { ok: false, code: 'BLUEPRINT_NOT_FOUND' };
+  const unsafe = message => ({ ok: false, code: 'UNSAFE_MIGRATION_POINT', message });
   const res = withPlanFileLock(targetPath, (write, old) => {
-    if (!old) return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '蓝图文件为空' };
-    let parsed;
-    try {
-      parsed = JSON.parse(old);
-    } catch {
-      return { ok: false, code: 'BLUEPRINT_CORRUPTED', message: '蓝图 JSON 损坏，禁止迁移覆盖' };
+    let raw;
+    try { raw = JSON.parse(old); } catch { return { ok: false, code: 'BLUEPRINT_CORRUPTED' }; }
+    const before = sanitizeBlueprint(raw);
+    if (!before || (before.version === 3 && before.acceptanceVersion !== 1)) return { ok: false, code: 'UNSUPPORTED_VERSION' };
+    if (before.kind !== 'engineering') return { ok: false, code: 'NOT_ENGINEERING' };
+    if (before.version === 3) return requiresMigration(before) ? migrationRequired() : { ok: true, alreadyCurrent: true, blueprint: before };
+    if (!isSafeConversationId(conversationId) || (before.activeConversationId && conversationId !== before.activeConversationId) ||
+        !before.workspaceRoot || (workspaceRoot && relative(resolve(workspaceRoot), resolve(before.workspaceRoot)))) return ownerError();
+    if (before.approvalHash && before.approvalHash !== computeBlueprintHash(before)) return { ok: false, code: 'APPROVAL_MISMATCH', message: '旧图批准版本与当前定义不一致' };
+    const archived = ['completed', 'abandoned'].includes(before.status);
+    if (archived && !dryRun) return unsafe('已结束工程只允许预演，不重写历史；复验时另建工程并关联原始证据。');
+    const relay = readRelayState(getWorkspaceRelayStatePath(before.workspaceRoot));
+    if (relay?.pendingHandoff || (relay?.enabled && relay.activeConversationId !== conversationId)) return unsafe('接力投递未决或根会话不一致');
+    const allSlices = p => p.stages.build.waves.flatMap(w => w.slices);
+    if (before.phases.flatMap(allSlices).some(s => s.status === 'in_progress') ||
+        before.runtime?.attempts.some(a => ['reserved','confirmed','unconfirmed_timeout'].includes(a.status)) ||
+        Object.keys(before.runtime?.activeResources || {}).length) return unsafe('存在在途切片、资源或待核实租约');
+    const family = readConversationFamilySummaries(conversationId, { appDataDir, maxAncestorHops: 0, maxDescendantDepth: 32 });
+    const anchor = family.find(r => r.conversationId === conversationId);
+    if (!dryRun && (!anchor || anchor.parentConversationId || !anchor.workspaceUris?.some(uri => !relative(fileURLToPath(uri), before.workspaceRoot)))) {
+      return unsafe('宿主根身份和工作区不可核实，仅可预演');
     }
-    const rawVer = parsed?.version === undefined ? 1 : Number(parsed.version);
-    if (!SUPPORTED_BLUEPRINT_VERSIONS.includes(rawVer)) {
-      return { ok: false, code: 'UNSUPPORTED_VERSION', message: `不支持的蓝图版本 v${parsed.version}，已保留原件禁止清洗覆盖` };
+    const members = family.filter(r => r.conversationId !== conversationId && !isSwarmSystemRoleName(r.agentName));
+    if (members.some(r => !r.killed && (r.isRunning || r.notFullyIdle))) return unsafe('仍有在途成员');
+    const bp = structuredClone(before);
+    const inferredDepsCount = before.version === 1 ? expandLegacyDependencies(bp) : 0;
+    const previous = bp.runtime || sanitizeRuntime({});
+    const owners = new Set(before.phases.flatMap(allSlices).map(s => s.owner));
+    const channels = new Set();
+    for (const member of members) {
+      if (member.parentConversationId !== conversationId) continue;
+      if (owners.has(member.agentName)) channels.add('swarm');
+      if (member.agentName === 'self' && owners.has(member.subagentDescriptor?.role)) channels.add('subagent');
     }
-    if (rawVer === 2) {
-      const bp = sanitizeBlueprint(parsed);
-      return { ok: true, alreadyV2: true, blueprint: bp, blueprintPath: targetPath };
-    }
-
-    const v1 = sanitizeBlueprint(parsed);
-    if (!v1) return { ok: false, code: 'BLUEPRINT_CORRUPTED', message: 'v1 蓝图无法解析' };
-    if (v1.activeConversationId && conversationId && v1.activeConversationId !== conversationId) {
-      return ownerError();
-    }
-    if (v1.approvalHash && v1.approvalHash !== computeBlueprintHash(v1)) {
-      return { ok: false, code: 'APPROVAL_MISMATCH', message: '原 v1 蓝图审批指纹与内容不符，请先核对原计划再迁移' };
-    }
-    // 严禁存在在途写入时热切换执行语义
-    const inProgSlices = v1.phases.flatMap(p => p.stages.build.waves.flatMap(w => w.slices.filter(s => s.status === 'in_progress')));
-    if (inProgSlices.length > 0) {
-      return { ok: false, code: 'UNSAFE_MIGRATION_POINT', message: `存在在途写入切片（${inProgSlices.map(s => s.id).join('、')}），请先收口至安全点再迁移` };
-    }
-    if (appDataDir && v1.activeConversationId) {
-      try {
-        const family = readConversationFamilySummaries(v1.activeConversationId, { appDataDir, maxAncestorHops: 0, maxDescendantDepth: 32 });
-        const runningBiz = family.filter(r =>
-          r.conversationId !== v1.activeConversationId &&
-          !r.killed &&
-          r.isRunning &&
-          !isSwarmSystemRoleName(r.agentName)
-        );
-        if (runningBiz.length > 0) {
-          return { ok: false, code: 'UNSAFE_MIGRATION_POINT', message: `宿主仍有在途业务成员（${runningBiz.map(r => r.agentName).join('、')}），请先收口再迁移` };
-        }
-      } catch {
-        // 只读宿主查询失败不阻止明确无在途切片的离线迁移，但须待确认
+    const mode = before.orchestration || mapping.orchestration || (channels.size > 1 ? 'hybrid' : [...channels][0]);
+    const issues = [];
+    if (!mode) issues.push('旧工程无法唯一推断派工模式，请提供 orchestration');
+    Object.assign(bp, { version: BLUEPRINT_VERSION, acceptanceVersion: 1, activeConversationId: conversationId,
+      orchestration: mode, routingReason: before.routingReason || '旧工程安全点接管', paused: Boolean(before.paused),
+      requirements: mapping.requirements || [], migratedFromVersion: before.version, status: 'needs_confirmation',
+      approvalHash: '', updatedAt: now, runtime: sanitizeRuntime({ ...previous, coordinatorWriteLocked: true,
+        contracts: {}, sliceEvidence: {}, phaseEvidence: {} }) });
+    const pending = [], recovered = [];
+    for (const phase of bp.phases) {
+      const source = before.phases.find(p => p.id === phase.id);
+      if (Object.hasOwn(mapping.regressionCommands || {}, phase.id)) phase.stages.land.regressionCmd = String(mapping.regressionCommands[phase.id]);
+      for (const slice of allSlices(phase)) {
+        if (Object.hasOwn(mapping.sliceCommands || {}, slice.id)) slice.verifyCmd = String(mapping.sliceCommands[slice.id]);
+        if (['pending', 'blocked'].includes(slice.status)) continue;
+        const original = allSlices(source).find(s => s.id === slice.id);
+        const proof = original.verifyCmd === slice.verifyCmd && before.version === 2 && before.orchestration && original.status === 'accepted' && before.approvalHash &&
+          !previous.sliceEvidence[slice.id]?.invalidated && checkSliceDelivery(before, source, original, 'accept', {dataDir, appDataDir, match: matchPathToScopes, now});
+        slice.status = 'in_review';
+        const prior = previous.sliceEvidence[slice.id];
+        bp.runtime.sliceEvidence[slice.id] = { repairAuthorized: prior?.repairAuthorized || [], repairs: prior?.repairs || 0,
+          reviewStatus: 'pending_migration_verification', generation: previous.generation };
+        if (proof?.ok && prior?.outputDigest === proof.scopedDigest) {
+          recovered.push(slice.id);
+          bp.runtime.sliceEvidence[slice.id].reviewStatus = 'migration_replay';
+        } else pending.push(slice.id);
       }
+      delete phase.checkpoint;
+      delete phase.stages.freeze.versionDigest;
+      phase.stages.review.cleanZero = false;
+      phase.stages.verify.evidence = '';
+      phase.status = allSlices(phase).some(s => s.status !== 'pending') ? 'in_progress' : 'pending';
+      for (const gate of BLUEPRINT_STAGES) phase.stages[gate].status = 'pending';
     }
-
-    // 写可恢复备份至 PLUGIN_DATA（绝不污染工作区 Git 状态）
+    const proposal = sanitizeBlueprint(bp);
+    const validation = validateBlueprint(proposal);
+    issues.push(...validation.errors);
+    const summary = { blueprintPath: targetPath, dryRun, archived, inferredDepsCount, pending, recovered,
+      legacyUnverifiedCount: pending.length, issues, validation, blueprint: proposal };
+    if (dryRun) return { ...summary, ok: true, migrated: false };
+    if (issues.length) return { ...summary, ok: false, code: 'MIGRATION_VALIDATION_FAILED', message: issues[0] };
+    const backupDir = join(getPluginDataDir(dataDir), 'blueprint-backups');
+    const backupPath = join(backupDir, safeSignalIdentifier(before.id) + '-v' + before.version + '-' + randomUUID() + '.json');
     try {
-      const backupDir = join(getPluginDataDir(dataDir), 'blueprint-backups');
       mkdirSync(backupDir, { recursive: true });
-      const backupFile = join(backupDir, `${safeSignalIdentifier(v1.id)}-v1-${now}.json`);
-      atomicWriteFileSync(backupFile, old);
-      backupRef = backupFile.replace(/\\/g, '/');
-    } catch {
-      return { ok: false, code: 'BACKUP_FAILED', message: '无法写入 v1 可恢复备份，已中止迁移并保留原件' };
-    }
-
-    // 将隐式阶段/波次顺序转为显式依赖；不把旧 completed 自动升级为有证据的 accepted
-    const v2Raw = structuredClone(v1);
-    v2Raw.version = 2;
-    v2Raw.migratedFromVersion = 1;
-    v2Raw.migratedBackupRef = backupRef;
-    const sliceEvidence = {};
-    const contracts = {};
-    let inferredDepsCount = 0;
-    let legacyUnverifiedCount = 0;
-
-    for (let pIdx = 0; pIdx < v2Raw.phases.length; pIdx += 1) {
-      const phase = v2Raw.phases[pIdx];
-      const prevPhase = pIdx > 0 ? v2Raw.phases[pIdx - 1] : null;
-      const phaseHasVerifiedEvidence = Boolean(phase.status === 'completed' && phase.checkpoint?.reviewers?.length > 0);
-      const freezeContracts = phase.stages.freeze.contracts || [];
-
-      for (const cid of freezeContracts) {
-        contracts[cid] = {
-          status: phase.stages.freeze.status === 'completed' ? 'frozen' : 'pending',
-          producerSliceId: '',
-          versionDigest: phase.stages.freeze.status === 'completed' ? (phase.checkpoint?.digest || `legacy-freeze-${phase.id}`) : '',
-          frozenAt: phase.stages.freeze.status === 'completed' ? (v1.updatedAt || now) : 0,
-          checkedAt: phase.stages.freeze.status === 'completed' ? (v1.updatedAt || now) : 0,
-          files: [...(phase.stages.freeze.sharedFiles || [])],
-          generation: 1
-        };
-      }
-
-      const waves = phase.stages.build.waves || [];
-      for (let wIdx = 0; wIdx < waves.length; wIdx += 1) {
-        const prevWaveSliceIds = wIdx > 0 ? (waves[wIdx - 1].slices || []).map(s => s.id) : [];
-        for (const slice of (waves[wIdx].slices || [])) {
-          slice.kind = 'implementation';
-          slice.inputs = [];
-          slice.producesContracts = [];
-          slice.resources = [];
-          slice.requires = [];
-          slice.dependenciesDeclared = true;
-
-          if ((!slice.dependsOn || slice.dependsOn.length === 0)) {
-            if (wIdx > 0 && prevWaveSliceIds.length > 0) {
-              slice.dependsOn = [...prevWaveSliceIds];
-              inferredDepsCount += 1;
-            } else if (wIdx === 0) {
-              if (prevPhase && prevPhase.status !== 'skipped') {
-                slice.requires.push(`landed:${prevPhase.id}`);
-                inferredDepsCount += 1;
-              }
-              if (freezeContracts.length > 0) {
-                for (const cid of freezeContracts) {
-                  if (/^[A-Za-z0-9._:/-]+$/.test(cid)) {
-                    slice.requires.push(`contract:${cid}`);
-                    inferredDepsCount += 1;
-                  }
-                }
-              }
-            }
-          }
-
-          if (slice.status === 'completed') {
-            if (phaseHasVerifiedEvidence) {
-              slice.status = 'accepted';
-              sliceEvidence[slice.id] = {
-                outputDigest: phase.checkpoint.digest,
-                verifyCmd: slice.verifyCmd,
-                verifyPassed: true,
-                reviewStatus: 'passed',
-                authors: [...(phase.checkpoint.authors || [])],
-                reviewers: [...(phase.checkpoint.reviewers || [])],
-                legacyVerified: true,
-                generation: 1
-              };
-            } else {
-              // 旧 completed 缺独立证据：绝不自动升为 accepted，降为 in_review 待复核
-              slice.status = 'in_review';
-              legacyUnverifiedCount += 1;
-              sliceEvidence[slice.id] = {
-                reviewStatus: 'pending_migration_verification',
-                generation: 1
-              };
-            }
-          }
-        }
-      }
-    }
-
-    v2Raw.runtime = sanitizeRuntime({
-      generation: 1,
-      coordinatorWriteLocked: Boolean(v2Raw.orchestration && v2Raw.status !== 'completed' && v2Raw.status !== 'abandoned'),
-      previousRoots: [],
-      baseline: null,
-      contracts,
-      attempts: [],
-      activeResources: {},
-      sliceEvidence,
-      phaseEvidence: {}
-    });
-
-    const sanitized = sanitizeBlueprint(v2Raw);
-    const validation = validateBlueprint(sanitized);
-    if (!validation.ok) {
-      return { ok: false, code: 'MIGRATION_VALIDATION_FAILED', validation, backupRef, message: `迁移后体检失败，已保留原 v1 文件：${validation.errors[0]}` };
-    }
-
-    const confirmReasons = [...(sanitized.confirmationReasons || [])];
-    if (inferredDepsCount > 0) {
-      confirmReasons.push(`由 v1 迁移：已将 ${inferredDepsCount} 处隐式波次/阶段顺序转为显式依赖，请确认后执行 approve 解锁`);
-    }
-    if (legacyUnverifiedCount > 0) {
-      confirmReasons.push(`由 v1 迁移：${legacyUnverifiedCount} 个旧 completed 切片缺少独立审查证据，已转为 in_review 待核验`);
-    }
-    if (sanitized.status !== 'completed' && sanitized.status !== 'abandoned' && (inferredDepsCount > 0 || legacyUnverifiedCount > 0 || validation.needsConfirmation)) {
-      sanitized.status = 'needs_confirmation';
-      sanitized.confirmationReasons = dedupeStrings(confirmReasons);
-      sanitized.approvalHash = '';
-    } else if (sanitized.status === 'ready' || sanitized.status === 'executing') {
-      sanitized.approvalHash = computeBlueprintHash(sanitized);
-    }
-    sanitized.updatedAt = now;
-    write(sanitized);
-    return {
-      ok: true,
-      migrated: true,
-      backupRef,
-      backupPath: backupRef,
-      inferredDepsCount,
-      legacyUnverifiedCount,
-      blueprintPath: targetPath,
-      blueprint: sanitized
-    };
+      atomicWriteFileSync(backupPath, old);
+    } catch { return { ok: false, code: 'BACKUP_FAILED', message: '无法备份，未覆盖原图' }; }
+    proposal.migratedBackupRef = backupPath.replaceAll('\\','/');
+    proposal.confirmationReasons = ['请核对迁移后的依赖、派工模式和验收要求，未核实的历史结论不可放行', ...validation.confirmationReasons];
+    write(proposal);
+    return { ...summary, ok: true, migrated: true, backupPath };
   });
-
-  if (res.ok && res.blueprint) {
-    // 迁移后直进 ready/executing 态时，按 v2 独立基线键补采工作树基线，避免跳过 approve 导致后续 review/verify/land 缺基线死锁
-    if (res.blueprint.orchestration && ['ready', 'executing'].includes(res.blueprint.status) && existsSync(join(res.blueprint.workspaceRoot, '.git'))) {
-      for (const p of res.blueprint.phases) {
-        captureBlueprintBaseline(res.blueprint, p, { dataDir, now });
-      }
-    }
+  if (res.migrated) {
+    bindBlueprintConversation(conversationId, res.blueprint.workspaceRoot, {blueprintPath:targetPath,dataDir,now});
     res.boardPath = syncExecutionBoardFile(res.blueprint);
   }
   return res;
@@ -2309,10 +2445,11 @@ export function setBlueprintPaused({ workspaceRoot, blueprintPath, conversationI
     if (!bp?.orchestration || !conversationId || bp.activeConversationId !== conversationId ||
         (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot))) ||
         !['ready', 'executing'].includes(bp.status) || bp.approvalHash !== computeBlueprintHash(bp)) return null;
+    if (bp.paused && !paused && bp.runtime) bp.runtime.resumedAt = now;
     bp.paused = paused === true;
     bp.updatedAt = now;
     return { blueprint: bp };
-  });
+  }, { allowPause: true });
   if (!result.updated) return ownerError();
   return { ok: true, paused: result.blueprint.paused, boardPath: syncExecutionBoardFile(result.blueprint) };
 }
@@ -2323,7 +2460,7 @@ export function approveBlueprint({
   blueprintPath = '',
   conversationId = '',
   acceptDegradation = true,
-  dataDir,
+  dataDir, appDataDir,
   now = Date.now()
 } = {}) {
   const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
@@ -2342,7 +2479,7 @@ export function approveBlueprint({
     if (cur.orchestration && cur.status !== 'needs_confirmation') return { blueprint: null, meta: { ok: false, code: 'NOT_WAITING' } };
     cur.confirmationReasons = [];
     cur.openQuestions = [];
-    if (acceptDegradation) {
+    if (acceptDegradation && cur.envCheck.gaps.length) {
       cur.envCheck.userAcceptedDegradation = true;
     }
     const validation = validateBlueprint(cur);
@@ -2354,6 +2491,31 @@ export function approveBlueprint({
     }
     cur.status = 'ready';
     cur.approvalHash = computeBlueprintHash(cur);
+    if (cur.migratedFromVersion) {
+      const backupDir = resolve(getPluginDataDir(dataDir), 'blueprint-backups');
+      if (!cur.migratedBackupRef || relative(backupDir, dirname(resolve(cur.migratedBackupRef)))) return {meta:migrationRequired()};
+      const before = readBlueprint(cur.migratedBackupRef);
+      if (!before || before.id !== cur.id || before.createdAt !== cur.createdAt || before.version !== cur.migratedFromVersion ||
+          relative(cur.workspaceRoot, before.workspaceRoot) || (before.approvalHash && before.approvalHash !== computeBlueprintHash(before))) return {meta:migrationRequired()};
+      for (const phase of cur.phases) {
+        const opts = { dataDir, appDataDir, now, match:matchPathToScopes };
+        if (before.version === 2 && before.approvalHash) transferBlueprintBaseline(cur,phase,before.approvalHash,opts);
+        const slices = phase.stages.build.waves.flatMap(w => w.slices);
+        for (const slice of slices) {
+          const ev = cur.runtime.sliceEvidence[slice.id];
+          if (ev?.reviewStatus !== 'migration_replay') continue;
+          const proof = recoverMigratedSlice(before,cur,phase,slice,opts);
+          if (!proof) { ev.reviewStatus = 'pending_migration_verification'; continue; }
+          Object.assign(ev,{ verifyCmd:slice.verifyCmd, outputDigest:proof.scopedDigest, receiptRef:proof.receiptRef,
+            verifyAt:before.runtime.sliceEvidence[slice.id].verifyAt, verifyPassed:true, reviewStatus:'passed', authors:proof.authors,
+            repairers:proof.repairers, reviewers:proof.reviewers, independenceLevel:proof.independenceLevel });
+          slice.status = 'accepted';
+          for (const key of slice.producesContracts) cur.runtime.contracts[key] = {status:'frozen', producerSliceId:slice.id,
+            versionDigest:proof.scopedDigest, files:slice.writeScopes, generation:cur.runtime.generation, checkedAt:now, frozenAt:now};
+        }
+        if (slices.length && slices.every(s => hasAcceptedSlice(cur,s))) phase.stages.build.status = 'completed';
+      }
+    }
     if (conversationId) cur.activeConversationId = conversationId;
     cur.updatedAt = now;
     return { blueprint: cur, meta: { ok: true } };
@@ -2404,6 +2566,9 @@ export function advanceBlueprintStage({
   }
 
   const cleanStage = String(stage || '').trim().toLowerCase();
+  if (!sliceId && !BLUEPRINT_STAGES.includes(cleanStage)) {
+    return { ok:false, code:'INVALID_STAGE', message:'无效的阶段门：' + redactCredentialText(cleanStage) };
+  }
 
   const rmw = updateBlueprint(targetPath, (cur) => {
     if (!cur) {
@@ -2416,9 +2581,6 @@ export function advanceBlueprintStage({
         (workspaceRoot && relative(resolve(workspaceRoot), resolve(cur.workspaceRoot))))) {
       return { blueprint: null, meta: ownerError() };
     }
-    if (cur.orchestration && (cur.paused || cur.status === 'completed' || cur.approvalHash !== computeBlueprintHash(cur))) {
-      return { blueprint: null, meta: { ok: false, code: 'PLAN_NOT_CURRENT', message: '暂停、已结束或审批指纹不符。' } };
-    }
     if (cur.status === 'draft' || cur.status === 'needs_confirmation' || cur.status === 'abandoned') {
       return {
         blueprint: null,
@@ -2430,6 +2592,9 @@ export function advanceBlueprintStage({
       };
     }
 
+    if (cur.orchestration && (cur.paused || cur.status === 'completed' || cur.approvalHash !== computeBlueprintHash(cur) || !validateBlueprint(cur).ok)) {
+      return { blueprint: null, meta: { ok: false, code: 'PLAN_NOT_CURRENT', message: '暂停、已结束或审批指纹不符。' } };
+    }
     // v2 支持跨阶段按 sliceId 全图定位所属阶段，不再局限于单个 activePhase
     let foundSliceMeta = null;
     if (sliceId && v2) {
@@ -2458,6 +2623,16 @@ export function advanceBlueprintStage({
     }
 
     if (cur.orchestration) {
+      if (sliceId && nextStatus === 'in_review' && foundSliceMeta?.slice.status === 'accepted') {
+        applyDownstreamInvalidation(cur, { changedSliceId:sliceId, reason:'已验收切片重新交回', now });
+      }
+      if (!sliceId && ['build','review','verify','land'].includes(cleanStage) &&
+          (nextStatus === 'completed' || cleanStage !== 'build')) {
+        const missing = targetPhase.stages.build.waves.flatMap(w => w.slices).filter(s => !hasAcceptedSlice(cur, s));
+        if (missing.length) return { blueprint:null, meta:{ok:false,code:'PENDING_ACCEPTANCE',message:'未核实切片：' + missing.map(s=>s.id).join('、')} };
+        const current = verifyStoredDelivery(cur, { dataDir, now, match: matchPathToScopes, phaseId: targetPhase.id });
+        if (!current.ok) return { blueprint:null, meta:current };
+      }
       if (v2) {
         if (nextStatus === 'skipped') {
           return { blueprint: null, meta: { ok: false, code: 'STAGE_ORDER', message: '编排蓝图不可跳过必经门禁或切片' } };
@@ -2466,7 +2641,7 @@ export function advanceBlueprintStage({
           const index = BLUEPRINT_STAGES.indexOf(cleanStage);
           const unmet = BLUEPRINT_STAGES.slice(0, index).filter(key => {
             const st = targetPhase.stages[key].status;
-            return st !== 'completed' && st !== 'skipped';
+            return st !== 'completed';
           });
           if (unmet.length) {
             return { blueprint: null, meta: { ok: false, code: 'STAGE_ORDER', message: `阶段 ${targetPhase.id} 不可跳过前置门：${unmet.join('、')}` } };
@@ -2511,6 +2686,7 @@ export function advanceBlueprintStage({
               finalAudited: Boolean(proof.finalRequired),
               visualVerified: Boolean(targetPhase.stages.verify.visualCheck && cleanStage !== 'review'),
               regressionPassed: cleanStage !== 'review',
+              invalidated: false, landed: cleanStage === 'land', receiptRef: proof.receiptRef || '', checks: proof.checks || [],
               generation: cur.runtime.generation || 1
             };
           }
@@ -2544,6 +2720,9 @@ export function advanceBlueprintStage({
 
       if (v2) {
         if (!cur.runtime) cur.runtime = sanitizeRuntime({});
+        if (cur.orchestration && nextStatus === 'accepted' && foundSlice.status !== 'in_review') {
+          return { blueprint:null, meta:{ok:false,code:'SLICE_REVIEW_REQUIRED',message:'请先交回切片并建立当前版本审查快照'} };
+        }
         if (cur.orchestration && nextStatus === 'completed') {
           return {
             blueprint: null,
@@ -2565,7 +2744,7 @@ export function advanceBlueprintStage({
               ...(cur.runtime.sliceEvidence[foundSlice.id] || {}),
               outputDigest: cp.scopedDigest,
               verifyCmd: foundSlice.verifyCmd,
-              reviewStatus: 'in_review',
+              reviewStatus: 'in_review', verifyPassed: false, receiptRef: '', reviewers: [],
               repairs: cp.checkpoint?.repairs || 0,
               generation: cur.runtime.generation || 1,
               invalidated: false
@@ -2589,20 +2768,9 @@ export function advanceBlueprintStage({
           foundSlice.status = 'in_review';
         } else if (nextStatus === 'accepted') {
           // accepted（切片独立审查与验收通过，释放下游依赖及契约）
-          let proof = null;
-          if (cur.orchestration) {
-            proof = checkSliceDelivery(cur, targetPhase, foundSlice, 'accept', { dataDir, appDataDir, match: matchPathToScopes, now });
-            if (!proof.ok) return { blueprint: null, meta: proof };
-          }
-          const scopedSnap = !proof && cur.workspaceRoot && existsSync(join(cur.workspaceRoot, '.git'))
-            ? captureScopedBlueprintSnapshot(cur.workspaceRoot, {
-                scopes: foundSlice.writeScopes,
-                inputs: foundSlice.inputs || [],
-                approvalHash: cur.approvalHash || '',
-                match: matchPathToScopes
-              })
-            : null;
-          const outDigest = proof?.scopedDigest || (scopedSnap?.ok ? scopedSnap.scopedDigest : `accepted-${foundSlice.id}-${now}`);
+          const proof = checkSliceDelivery(cur, targetPhase, foundSlice, 'accept', { dataDir, appDataDir, match: matchPathToScopes, now });
+          if (!proof.ok) return { blueprint: null, meta: proof };
+          const outDigest = proof.scopedDigest;
 
           // 释放任何尚未关闭的尝试与本切片持有的资源锁
           for (const att of cur.runtime.attempts) {
@@ -2628,11 +2796,12 @@ export function advanceBlueprintStage({
             verifyAt: now,
             reviewStatus: 'passed',
             reviewRound: (Number(prevEv.reviewRound) || 0) + 1,
-            authors: dedupeStrings([...(prevEv.authors || []), ...(proof?.authors || [])]),
-            repairers: dedupeStrings([...(prevEv.repairers || []), ...(proof?.repairers || [])]),
-            reviewers: dedupeStrings([...(prevEv.reviewers || []), ...(proof?.reviewers || [])]),
+            // proof 已包含全部在册作者和返修者，审查身份只绑定本次快照。
+            authors: proof.authors,
+            repairers: proof.repairers,
+            reviewers: proof.reviewers,
             boardHistoryRead: Boolean(proof?.boardHistoryRead),
-            independenceLevel: proof?.independenceLevel || (cur.orchestration ? 'new_member_independent_review' : 'unorchestrated'),
+            independenceLevel: proof.independenceLevel, receiptRef: proof.receiptRef,
             generation: cur.runtime.generation || 1,
             invalidated: false
           };
@@ -2688,7 +2857,7 @@ export function advanceBlueprintStage({
         }
 
         const allSlices = targetPhase.stages.build.waves.flatMap((w) => w.slices);
-        if (allSlices.length > 0 && allSlices.every((s) => s.status === 'accepted' || s.status === 'completed' || s.status === 'skipped')) {
+        if (allSlices.length > 0 && allSlices.every(s => hasAcceptedSlice(cur, s))) {
           targetPhase.stages.build.status = 'completed';
           const hasFreezeItems = (targetPhase.stages.freeze?.sharedFiles?.length || 0) > 0 ||
             (targetPhase.stages.freeze?.contracts?.length || 0) > 0 ||
@@ -2710,16 +2879,6 @@ export function advanceBlueprintStage({
         }
       }
     } else {
-      if (!BLUEPRINT_STAGES.includes(cleanStage)) {
-        return {
-          blueprint: null,
-          meta: {
-            ok: false,
-            code: 'INVALID_STAGE',
-            message: `无效的阶段名 "${redactCredentialText(stage)}"，仅支持：${BLUEPRINT_STAGES.join(' / ')}`
-          }
-        };
-      }
       const stObj = targetPhase.stages[cleanStage];
       stObj.status = nextStatus;
       if (cleanStage === 'freeze') {
@@ -2731,6 +2890,7 @@ export function advanceBlueprintStage({
                 ? captureScopedBlueprintSnapshot(cur.workspaceRoot, { scopes: stObj.sharedFiles, approvalHash: cur.approvalHash || '', match: matchPathToScopes })
                 : captureBlueprintSnapshot(cur.workspaceRoot))
             : null;
+          if (cur.orchestration && !snap?.ok) return {meta:{ok:false,code:'BASELINE_UNAVAILABLE',message:'无法核实当前契约快照'}};
           const freezeDigest = snap?.ok ? (snap.scopedDigest || snap.digest) : `freeze-${targetPhase.id}-${now}`;
           stObj.versionDigest = freezeDigest;
           stObj.checkedAt = now;
@@ -2784,6 +2944,14 @@ export function advanceBlueprintStage({
             }
           }
           if (cur.phases.every((p) => p.status === 'completed' || p.status === 'skipped')) {
+            if (cur.kind === 'engineering') {
+              for (const prior of cur.phases) {
+                if (!hasLandedPhase(cur, prior)) return {blueprint:null,meta:{ok:false,code:'PENDING_ACCEPTANCE',message:'未完成阶段验收：' + prior.id}};
+                if (prior === targetPhase) continue;
+                const verified = checkBlueprintDelivery(cur, prior, 'land', { dataDir, appDataDir, now, match: matchPathToScopes });
+                if (!verified.ok) return { blueprint:null, meta:verified };
+              }
+            }
             cur.status = 'completed';
             if (v2 && cur.runtime) cur.runtime.coordinatorWriteLocked = false;
           }
@@ -2800,6 +2968,7 @@ export function advanceBlueprintStage({
   }
 
   const saved = rmw.blueprint;
+  if (sliceId || cleanStage === 'land' || cleanStage === 'freeze') refreshBlueprintExperience(saved, {dataDir, now});
   const targetPhase = saved.phases.find((p) => p.id === rmw.meta?.targetPhaseId) || getActiveBlueprintPhase(saved);
   if (!sliceId && cleanStage === 'verify' && targetPhase?.stages.verify.mode === 'degraded') {
     try {
@@ -3119,7 +3288,7 @@ export function closeBlueprint({
   abandoned = false,
   reason = '',
   stopRelay = true,
-  dataDir,
+  dataDir, appDataDir,
   now = Date.now()
 } = {}) {
   const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
@@ -3136,13 +3305,18 @@ export function closeBlueprint({
       return { blueprint: null, meta: ownerError() };
     }
     if (cur.orchestration && !abandoned && cur.status === 'completed') {
+      const current = verifyStoredDelivery(cur, {dataDir,now,match:matchPathToScopes});
+      if (!current.ok) return {blueprint:null,meta:current};
+      if (cur.approvalHash !== computeBlueprintHash(cur) || cur.phases.some(p => !hasLandedPhase(cur,p))) {
+        return { blueprint:null, meta:{ok:false,code:'PENDING_ACCEPTANCE',message:'阶段已过期或未核实验收，不能关闭'} };
+      }
       if (isV2Blueprint(cur)) {
-        for (const phase of cur.phases.filter(p => p.status !== 'skipped')) {
-          const proof = checkBlueprintDelivery(cur, phase, 'land', { dataDir, now, match: matchPathToScopes });
+        for (const phase of cur.phases) {
+          const proof = checkBlueprintDelivery(cur, phase, 'land', { dataDir, appDataDir, now, match: matchPathToScopes });
           if (!proof.ok) return { blueprint: null, meta: proof };
         }
       } else {
-        const proof = checkBlueprintDelivery(cur, getActiveBlueprintPhase(cur), 'land', { dataDir, now, match: matchPathToScopes });
+        const proof = checkBlueprintDelivery(cur, getActiveBlueprintPhase(cur), 'land', { dataDir, appDataDir, now, match: matchPathToScopes });
         if (!proof.ok) return { blueprint: null, meta: proof };
       }
     }
@@ -3160,6 +3334,7 @@ export function closeBlueprint({
     return rmw.meta || { ok: false, code: 'BLUEPRINT_CORRUPTED', message: '蓝图文件损坏无法解析' };
   }
   const saved = rmw.blueprint;
+  refreshBlueprintExperience(saved, {dataDir, now});
   const boardPath = syncExecutionBoardFile(saved);
 
   if (conversationId) clearBlueprintBinding(conversationId, { dataDir, now });

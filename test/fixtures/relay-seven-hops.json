@@ -1,0 +1,283 @@
+{
+  "guide": {
+    "mandatory": "宿主两份原生指南、施工手册；完整读开工指令，按其要求读仓库规则、05 台账、业务总纲。用户另指定的全文不得省略。",
+    "index": {
+      "P2": "01 §3–4、9；02 §三–四；03 §2、7；04 §3",
+      "P3": "01 §6–8；02 §三、五；03 §3–6；04 §3–4",
+      "P4": "01 §12；02 §六、八；03 §8；04 §3、5",
+      "P5": "02 §五；03 §8 及对应业务节；04 §3–4，终验另读 §5–7"
+    },
+    "proposal": "核查部署模板、后端验收准备能否独立拆出；未获批不改依赖，完整验收仍等合流。"
+  },
+  "hops": [
+    {
+      "input": {
+        "hop": 1,
+        "at": -488,
+        "base": "B1",
+        "phase": "P2",
+        "anchors": 6,
+        "graph": false,
+        "ready": [],
+        "review": [],
+        "blocked": 0,
+        "freezePending": false,
+        "oldChars": 2610,
+        "replacedChars": 725
+      },
+      "observation": {
+        "firstRequest": 60,
+        "added": null,
+        "reads": {
+          "skill": [3, 34368],
+          "blueprint": [2, 45021],
+          "state": [2, 31959],
+          "review": [1, 4555],
+          "ledger": [1, 16881],
+          "brief": [1, 2318],
+          "01": [2, 55577],
+          "02": [2, 35927],
+          "03": [1, 19690],
+          "04": [2, 28611],
+          "outline": [1, 20747],
+          "source": [20, 355152]
+        },
+        "waterK": 307
+      }
+    },
+    {
+      "input": {
+        "hop": 2,
+        "at": 257512,
+        "base": "B1",
+        "phase": "P2",
+        "anchors": 6,
+        "graph": false,
+        "ready": [],
+        "review": [],
+        "blocked": 0,
+        "freezePending": false,
+        "oldChars": 2610,
+        "replacedChars": 725
+      },
+      "observation": {
+        "firstRequest": 18,
+        "added": 20,
+        "reads": {
+          "skill": [3, 34368],
+          "state": [3, 42296],
+          "review": [1, 4555],
+          "ledger": [1, 16881]
+        },
+        "waterK": 302
+      }
+    },
+    {
+      "input": {
+        "hop": 3,
+        "at": 26696512,
+        "base": "B2",
+        "phase": "P3",
+        "anchors": 6,
+        "graph": true,
+        "ready": [],
+        "review": [],
+        "blocked": 15,
+        "freezePending": true,
+        "oldChars": 3262,
+        "replacedChars": 1426
+      },
+      "observation": {
+        "firstRequest": 21,
+        "added": 22,
+        "reads": {
+          "skill": [3, 32382],
+          "state": [3, 43296],
+          "review": [1, 5735],
+          "ledger": [1, 22142]
+        },
+        "waterK": 300
+      }
+    },
+    {
+      "input": {
+        "hop": 4,
+        "at": 56417512,
+        "base": "B3",
+        "phase": "P4",
+        "anchors": 6,
+        "graph": true,
+        "ready": [
+          "P4-W1-C01"
+        ],
+        "review": [],
+        "blocked": 8,
+        "freezePending": false,
+        "oldChars": 4157,
+        "replacedChars": 2364
+      },
+      "observation": {
+        "firstRequest": 28,
+        "added": 31,
+        "reads": {
+          "skill": [3, 32382],
+          "state": [4, 46114],
+          "review": [1, 6847],
+          "ledger": [2, 30881],
+          "other": [3, 2764],
+          "source": [2, 40207]
+        },
+        "waterK": 303
+      }
+    },
+    {
+      "input": {
+        "hop": 5,
+        "at": 66415512,
+        "base": "B4",
+        "phase": "P4",
+        "anchors": 6,
+        "graph": true,
+        "ready": [
+          "P4-W2-F00",
+          "P5-W0-COMPONENTS"
+        ],
+        "review": [
+          "P6-W1-G02A"
+        ],
+        "blocked": 7,
+        "freezePending": false,
+        "oldChars": 4304,
+        "replacedChars": 2511
+      },
+      "observation": {
+        "firstRequest": 33,
+        "added": 36,
+        "reads": {
+          "skill": [3, 32382],
+          "state": [4, 48738],
+          "review": [1, 6847],
+          "ledger": [2, 36885],
+          "source": [6, 34413],
+          "other": [1, 12392],
+          "03": [1, 1856]
+        },
+        "waterK": 310
+      }
+    },
+    {
+      "input": {
+        "hop": 6,
+        "at": 70898512,
+        "base": "B5",
+        "phase": "P5",
+        "anchors": 6,
+        "graph": true,
+        "ready": [
+          "P5-W1-F01",
+          "P5-W1-F02",
+          "P5-W1-F03",
+          "P5-W1-F04"
+        ],
+        "review": [],
+        "blocked": 3,
+        "freezePending": false,
+        "oldChars": 4114,
+        "replacedChars": 2382
+      },
+      "observation": {
+        "firstRequest": 28,
+        "added": 36,
+        "reads": {
+          "skill": [3, 32382],
+          "state": [4, 68964],
+          "review": [1, 6847],
+          "ledger": [1, 27275],
+          "source": [5, 52148]
+        },
+        "waterK": 304
+      }
+    },
+    {
+      "input": {
+        "hop": 7,
+        "at": 75200512,
+        "base": "B6",
+        "phase": "P5",
+        "anchors": 6,
+        "graph": true,
+        "ready": [],
+        "review": [
+          "P5-W1-F01",
+          "P5-W1-F02",
+          "P5-W1-F03",
+          "P5-W1-F04"
+        ],
+        "blocked": 3,
+        "freezePending": false,
+        "oldChars": 4025,
+        "replacedChars": 2293
+      },
+      "observation": {
+        "firstRequest": 24,
+        "added": 27,
+        "reads": {
+          "skill": [3, 32382],
+          "state": [3, 48072],
+          "review": [1, 6847],
+          "ledger": [2, 40384]
+        }
+      }
+    }
+  ],
+  "events": [
+    { "hop": 1, "at": 156739, "kind": "freezeDenied" },
+    { "hop": 2, "at": 6711512, "step": 182, "kind": "pause" },
+    { "hop": 2, "at": 10689512, "step": 210, "kind": "resume" },
+    { "hop": 2, "at": 18456512, "step": 544, "kind": "hold" },
+    { "hop": 2, "at": 26681512, "step": 620, "kind": "authorizeHandoff" },
+    { "hop": 2, "at": 26709760, "kind": "postSpawnReview" },
+    { "hop": 3, "at": 26872512, "step": 27, "kind": "parallelQuestion" },
+    { "hop": 3, "at": 43743512, "step": 788, "kind": "hold" },
+    { "hop": 3, "at": 45245335, "kind": "finalDenied" },
+    { "hop": 3, "at": 56384512, "step": 883, "kind": "authorizeHandoff" },
+    { "hop": 3, "at": 56426345, "kind": "postSpawnReview" },
+    { "hop": 4, "at": 56530512, "step": 32, "kind": "finalAdded" },
+    { "hop": 4, "at": 56898512, "step": 36, "kind": "parallelQuestion" },
+    { "hop": 4, "at": 66435868, "kind": "postSpawnReview" },
+    { "hop": 5, "at": 70915975, "kind": "postSpawnReview" },
+    { "hop": 6, "at": 75177512, "step": 332, "kind": "handoffNotes", "pending": ["F03 末项独立复核", "路由接线", "P5 实机视觉验收", "P6 全栈终验"] },
+    { "hop": 6, "at": 75213474, "kind": "postSpawnReview" },
+    { "hop": 7, "at": 75270512, "step": 27, "kind": "recheckAdded" },
+    { "hop": 7, "at": 75281512, "step": 28, "kind": "wireAdded" },
+    {
+      "hop": 7,
+      "kind": "suiteResult",
+      "at": 85481804,
+      "total": 30,
+      "passed": 30,
+      "failed": 0
+    },
+    {
+      "hop": 7,
+      "kind": "legacyResult",
+      "at": 85506221,
+      "total": 6,
+      "passed": 5,
+      "failed": 1
+    },
+    {
+      "hop": 7,
+      "step": 401,
+      "at": 85598512,
+      "kind": "missingSampleReported"
+    },
+    {
+      "hop": 7,
+      "at": 86540512,
+      "step": 442,
+      "kind": "reported30",
+      "nonStackReportedSkipped": 2
+    }
+  ]
+}

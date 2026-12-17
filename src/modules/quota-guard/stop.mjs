@@ -11,8 +11,7 @@
 import { existsSync } from 'node:fs';
 import { getConversationHierarchy, getSwarmChildren, readQuotaSamples } from '../../core/antigravity-db.mjs';
 import {
-  getActiveBlueprintPhase,
-  getActiveBlueprintPhases,
+  getIncompleteBlueprintGates,
   inspectBlueprintDelivery,
   getBlueprintBinding,
   readBlueprint,
@@ -32,6 +31,8 @@ import {
 import { evaluateBlueprintStopGate } from './blueprint-guard.mjs';
 import { evaluateDailyReviewStopGate } from './daily-review-guard.mjs';
 import { evaluateLiveVerificationStopGate } from './live-verification-guard.mjs';
+import { engineeringOwnership, currentEngineering, engineeringReminderKey, recordLateWrites } from './engineering-ownership.mjs';
+import { requiresMigration } from '../../core/blueprint-graph.mjs';
 import { evaluateRelayStopGate } from './relay-guard.mjs';
 
 const STOP_DRAFT_RETENTION_NOTICE =
@@ -94,6 +95,16 @@ export function handleStop(payload, ctx) {
   };
   if (getHierarchy().self.isChild) return {};
 
+  const ownership = engineeringOwnership(payload, effectiveCtx);
+  if (ownership.role === 'pending') return {};
+  if (ownership.role === 'retired' && !ownership.newTurn) {
+    recordLateWrites(payload, effectiveCtx, ownership);
+    return {};
+  }
+  const engineering = blueprintGateEnabled && currentEngineering(payload, effectiveCtx);
+  if (engineering && (engineering.paused || /^\/pause(?:\s|$)/i.test(lastUserInput.trim()) ||
+      /^(?:请)?(?:阶段性)?(?:汇报|报告)(?:一下)?(?:当前|整体|阶段性)*(?:进度|情况)(?:[，, ](?:给我|告诉我).{0,16}(?:完成比|百分比|进度))?[。？！? ]*$/u.test(lastUserInput.trim()))) return {};
+
   // 低配额收尾或 Swarm 5% 只收不发态下不再强行续跑审改或接力，避免与禁新派工冲突；BYOK 生效时自动豁免低配额跳过，完整保留 Stop 审改与实机验证门禁
   if (qg.quota.enabled) {
     const quota = readQuotaSamples({
@@ -122,6 +133,12 @@ export function handleStop(payload, ctx) {
   const silentActive = isSilentActive(now, { dataDir });
   let silentSkippedGate = false;
 
+  // 安全边界已到且有未决工作时，先交接责任而非逼旧根把所有阶段标成完成。
+  if (engineering && !requiresMigration(engineering) && relayGateEnabled && !getChildren().runningNonMonitorWorkers?.length) {
+    let atBoundary = false;
+    const handoff = evaluateRelayStopGate(payload, effectiveCtx, { getHierarchy, onBoundary: () => { atBoundary = true; } });
+    if (atBoundary) return handoff ? withStopDraftRetentionNotice(handoff) : {};
+  }
   // 门禁 0：活跃 5 段蓝图精准闭环门禁（若已绑定工程蓝图且当前 Phase 缺 review / verify / land 时优先精准提醒 1 次）
   if (blueprintGateEnabled) {
     const children = getChildren();
@@ -149,6 +166,11 @@ export function handleStop(payload, ctx) {
     }
   }
 
+  // 同一工程已按完整缺口提醒过时，不能再退回按成员名判断的普通 Swarm/日常门禁。
+  const governed = engineering && !requiresMigration(engineering) && !['abandoned','draft','needs_confirmation'].includes(engineering.status);
+  if (governed && engineering.status !== 'completed' && getIncompleteBlueprintGates(engineering).length) {
+    return {};
+  }
   const delivery = !silentActive && blueprintGateEnabled &&
     !hasEscapeHatch(lastUserInput, '#skip-plan') &&
     !hasEscapeHatch(lastUserInput, '#skip-review') &&
@@ -156,14 +178,15 @@ export function handleStop(payload, ctx) {
     (getChildren().runningNonMonitorWorkers || []).length === 0
     ? inspectBlueprintDelivery(payload, effectiveCtx, 'stop') : null;
   if (delivery && !delivery.ok) {
-    const key = conversationId + '::blueprintUnverified::' + delivery.message;
+    const key = engineering ? engineeringReminderKey(engineering, delivery.message) : conversationId + '::blueprintUnverified::' + delivery.message;
     if (!hasStateKey(key, { dataDir, now })) {
       markStateKey(key, {}, { dataDir, now });
       return withStopDraftRetentionNotice({ decision: 'continue', reason: '【天工验收未闭环】' + delivery.message + '。请核实在途状态和证据；确实阻塞则报 PARTIAL，不重复派工。' });
     }
   }
 
-  // 门禁 1：Swarm 未审查防偷懒兜底（自动豁免已登记的纯调研 research 蓝图，或工程蓝图当前阶段 review 已明确 completed/skipped）
+  // 只有已核实的工程交付或纯调研可豁免，不能依赖手写 review.status。
+  if (governed && delivery) return {};
   if (!silentSkippedGate && reviewGateEnabled && !hasEscapeHatch(lastUserInput, '#skip-review')) {
     let exemptedByBlueprint = false;
     const wsHint = resolveWorkspaceHintFromPayload(payload);
@@ -186,44 +209,7 @@ export function handleStop(payload, ctx) {
           (!bp.activeConversationId && bpBinding?.blueprintPath === bpPath)
         )
       );
-      if (belongsToSession) {
-        if (bp.kind === 'research') {
-          exemptedByBlueprint = true;
-        } else if (bp.kind === 'engineering') {
-          if (bp.status === 'completed') {
-            // 仅当全部阶段均已明确完成或跳过 review 时才豁免，防止未审查强行 close 绕过门禁
-            const phases = Array.isArray(bp.phases) ? bp.phases : [];
-            if (
-              phases.length > 0 &&
-              phases.every((p) => {
-                const st = p?.stages?.review?.status;
-                return st === 'completed' || st === 'skipped';
-              })
-            ) {
-              exemptedByBlueprint = true;
-            }
-          } else {
-            const activePhases = getActiveBlueprintPhases(bp);
-            const startedPhases = activePhases.filter((p) => {
-              const st = p?.stages;
-              const anySliceStarted = (st?.build?.waves || []).some((w) =>
-                (w?.slices || []).some((s) => s.status !== 'pending')
-              );
-              return p.status === 'in_progress' || anySliceStarted || st?.build?.status !== 'pending' || st?.freeze?.status === 'completed';
-            });
-            const phasesToCheck = startedPhases.length > 0 ? startedPhases : (activePhases.length > 0 ? [activePhases[0]] : []);
-            if (
-              phasesToCheck.length > 0 &&
-              phasesToCheck.every((p) => {
-                const revStatus = p?.stages?.review?.status;
-                return revStatus === 'completed' || revStatus === 'skipped';
-              })
-            ) {
-              exemptedByBlueprint = true;
-            }
-          }
-        }
-      }
+      exemptedByBlueprint = belongsToSession && bp.kind === 'research' && !bpBinding?.engineeringId;
     }
 
     // 查询本会话派出的 Swarm worker（已自动排除内置及运行期登记的自定义子代理）

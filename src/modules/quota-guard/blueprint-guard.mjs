@@ -16,13 +16,18 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { isSwarmSystemRoleName, readLatestGeneration, READ_ONLY_OR_SANDBOX_SUBAGENTS } from '../../core/antigravity-db.mjs';
 import { isSameNormalizedModel, normalizeModelId } from '../../core/models.mjs';
-import { checkBatchDispatchConflicts, isV2Blueprint } from '../../core/blueprint-graph.mjs';
+import { engineeringReminderKey, currentEngineering } from './engineering-ownership.mjs';
+import { capacityError, dispatchInputs } from '../../core/engineering-runtime.mjs';
+import { readingBrief } from '../../core/engineering-brief.mjs';
+import { verifyStoredDelivery } from '../../core/blueprint-evidence.mjs';
+import { checkBatchDispatchConflicts, isV2Blueprint, requiresMigration, collectBlueprintGraph } from '../../core/blueprint-graph.mjs';
 import {
   BLUEPRINT_REL_PATH,
   checkWriteScopesConflict,
   computeBlueprintHash,
   findBlueprintSlice,
   findBlueprintSliceConflictsForAdd,
+  matchPathToScopes,
   getActiveBlueprintPhase,
   getActiveBlueprintPhases,
   getBlueprintBinding,
@@ -117,12 +122,14 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
     if (live.has(name.toLowerCase())) return { error: `成员 ${name} 仍在途，请点名复用，禁止重派。` };
     const observer = isSwarmSystemRoleName(name);
     const matchedRepair = repairAttempts.find(att => att.memberName.toLowerCase() === name.toLowerCase());
-    if (!direct && !matchedRepair && (observer || REVIEW_ONLY_NAME_RE.test(name))) {
+    const role = /^\[readonly\]\s*\r?\nTG-TASK (review|final|visual|verify) ([\w.-]+)(?:\s|$)/.exec(args.brief || '');
+    if (role && !slices.some(s => s.id === role[2]) && !bp.phases.some(p => p.id === role[2])) return { error:'只读任务未绑定本工程的阶段或切片' };
+    if (!direct && !matchedRepair && (role || observer || REVIEW_ONLY_NAME_RE.test(name))) {
       if (members.length !== 1 || task != null || !readonlyHeader(args.brief) || hasScope(args) ||
           writerNames.has(name.toLowerCase())) {
         return { error: '独立审查和系统观察员须只读单派，brief 首行 [readonly]，不得含写范围或与任意作者/修复者重名。' };
       }
-      const expected = observer ? roles.monitor : /^visual[-_]?\d+$/i.test(name) ? roles.visualReviewer : roles.codeReviewer;
+      const expected = observer ? roles.monitor : (role?.[1] === 'visual' || /^visual[-_]?\d+$/i.test(name)) ? roles.visualReviewer : roles.codeReviewer;
       if (!isSameNormalizedModel(model, expected)) return { error: `只读角色模型档位须为 ${expected}。` };
       return { claims: [] };
     }
@@ -200,7 +207,8 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
       return { error: `同批派工存在范围或资源冲突，整批未派工：${batchCheck.error}` };
     }
   }
-  return { claims };
+  const capacity = capacityError(bp, schedule, ctx.dispatchInputs, claims);
+  return capacity ? { error: capacity } : { claims };
 }
 
 function checkDispatch(bp, members, args, direct, hierarchy, ctx) {
@@ -298,7 +306,7 @@ export function resolveSwarmPlaybookPath() {
 /**
  * 构建 PreInvocation 通道 A 的 Swarm 次级手册 + 蓝图 CLI 与状态锚点（简洁高密度；子成员只给角色级精简提醒）
  */
-export function buildSwarmPlaybookAnchor(payload, ctx, bp, { isChild = false, agentName = '' } = {}) {
+export function buildSwarmPlaybookAnchor(payload, ctx, bp, { isChild = false, agentName = '', schedule: currentSchedule } = {}) {
   const { settings, dataDir, now = Date.now() } = ctx;
   const sw = settings?.modules?.quotaGuard?.swarmWorkflow || {};
   const playbookPath = resolveSwarmPlaybookPath();
@@ -336,25 +344,22 @@ export function buildSwarmPlaybookAnchor(payload, ctx, bp, { isChild = false, ag
   if (bp) {
     if (isV2Blueprint(bp)) {
       const activePhases = getActiveBlueprintPhases(bp);
-      const schedule = getBlueprintSchedule(bp);
+      const schedule = currentSchedule || getBlueprintSchedule(bp);
       const phaseList = activePhases.length > 0 ? activePhases.map(p => `${p.id}(${p.status})`).join('、') : '无';
       const frozenCids = Object.entries(bp.runtime?.contracts || {})
         .filter(([, c]) => c?.status === 'frozen' && !c?.invalidated)
         .map(([cid]) => cid);
       lines.push(
-        `- 当前蓝图 (${BLUEPRINT_REL_PATH} v2): 状态=${bp.status} | 活跃阶段=${phaseList} | 代际=${bp.runtime?.generation || 1} | 主规划写锁=${bp.runtime?.coordinatorWriteLocked ? '已锁(禁直写业务代码)' : '未锁'} | 自动接力=${bp.relay.linked ? '已联动' : '未启用'}`
+        `- 当前蓝图 (${BLUEPRINT_REL_PATH} v${bp.version}): 状态=${bp.status} | 活跃阶段=${phaseList} | 代际=${bp.runtime?.generation || 1} | 主规划写锁=${bp.runtime?.coordinatorWriteLocked ? '已锁(禁直写业务代码)' : '未锁'} | 自动接力=${bp.relay.linked ? '已联动' : '未启用'}`
       );
       if (frozenCids.length > 0) lines.push(`- 已冻结契约：${frozenCids.slice(0, 8).join('、')}`);
       if (bp.orchestration) {
-        if (schedule.ready.length > 0) {
-          lines.push('- 全图就绪：' + schedule.ready.slice(0, 8).map(s => `${s.id}[${s.phaseId}]→${s.owner}`).join('、') + '（跨阶段依赖满足即可派发，不等无关慢线）。');
-        }
-        if (schedule.inProgress.length > 0 || schedule.inReview.length > 0) {
-          lines.push(`- 执行态：在途 ${schedule.inProgress.length}（${schedule.inProgress.map(s => s.id).join('、') || '-'}） | 待独立复核 ${schedule.inReview.length}（${schedule.inReview.map(s => s.id).join('、') || '-'}）`);
-        }
-        if (schedule.blocked.length > 0) {
-          const bTop = schedule.blocked.slice(0, 3).map(b => `${b.id}:${(b.blockedBy || [])[0]?.reason || '受阻'}`).join('；');
-          lines.push(`- 阻塞项（${schedule.blocked.length}）：${bTop}`);
+        if (schedule.report) {
+          lines.push(...schedule.report.lines);
+          if (!bp.paused && ['executing','ready'].includes(bp.status)) {
+            lines.push(...readingBrief(bp, schedule, activePhases[0]?.id));
+            lines.push('跨阶段按最新批次补位，不等无关慢线。拆分先用 revise --dry-run 预演，未批不改图。');
+          }
         }
         lines.push(`- 编排=${bp.orchestration}${bp.paused ? '（已暂停）' : ''}。按 owner 与配置档位派工；主规划者不直接改业务代码，拒绝/超时先对账不重派。`);
       }
@@ -383,11 +388,11 @@ export function buildSwarmPlaybookAnchor(payload, ctx, bp, { isChild = false, ag
 export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHierarchy, prepareReservation } = {}) {
   const { settings, dataDir, now = Date.now() } = ctx;
   const sw = settings?.modules?.quotaGuard?.swarmWorkflow;
-  if (!sw || sw.requireBlueprintGate === false) return null;
+  if ((!sw || sw.requireBlueprintGate === false) && !currentEngineering(payload, ctx)) return null;
 
   const conversationId = String(payload?.conversationId || '');
   const lastUserInput = String(payload?.lastUserInput || '');
-  if (hasEscapeHatch(lastUserInput, '#skip-plan')) return null;
+  if (hasEscapeHatch(lastUserInput, '#skip-plan') && !getBlueprintBinding(conversationId,ctx)?.engineeringId && !currentEngineering(payload, ctx)) return null;
 
   const direct = String(payload?.toolCall?.name || '').trim().toLowerCase() === 'invoke_subagent';
   const workerName = String(args?.name || '').trim();
@@ -436,6 +441,9 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
       `详见 ${playbookPath}；纯调研蜂群用 kind: research。`
     ].join('\n'));
   }
+  if (requiresMigration(bp) || (binding?.engineeringId && (bp.kind !== 'engineering' || bp.id !== binding.engineeringId))) {
+    return deny('工程未启用强制取证或与本地绑定不一致，请先核对原工程并在安全点 migrate，不能按普通计划放行。');
+  }
   if (bp.activeConversationId && bp.activeConversationId !== conversationId) {
     return deny('工作区蓝图归属其他会话，禁止覆盖或代派，请先核对原会话和在途成员。');
   }
@@ -457,7 +465,7 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
           ...(details.length > 0 ? details.map((d) => `- ${d}`) : ['- 蓝图处于 needs_confirmation 态']),
           `请先向用户精准确认上述分叉或降级预期；用户同意后运行以下命令解锁派工：`,
           `  node "${cliPath}" approve --workspace "${wsDisplay}"${convArg}`,
-          '（或由用户在消息中附带 #skip-plan 单次放行）'
+          '（已绑定的工程必须核对授权，跳过提醒不会改变写权）'
         ].join('\n')
       : [
           `【天工 Swarm 蓝图体检未通过】当前蓝图处于 draft 态，请先修复以下校验错误并重新 init：`,
@@ -500,14 +508,15 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
         if (claimItems.length === existingByReq.length && claimItems.every(x => x.slice.status === 'in_progress')) {
           ctx.onReserved?.(
             claimItems.map(x => x.slice),
-            claimItems.map(x => x.phase.stages?.freeze?.sharedFiles || [])
+            claimItems.map(x => x.phase.stages?.freeze?.sharedFiles || []), bp
           );
           return null;
         }
       }
     }
 
-    const check = current => checkDispatch(current, members, args, direct, hierarchy, ctx);
+    const checking = { ...ctx, dispatchInputs: dispatchInputs(bp, ctx) };
+    const check = current => checkDispatch(current, members, args, direct, hierarchy, checking);
     const initial = check(bp);
     if (initial.error) return deny(initial.error);
     if (!initial.claims.length || !prepareReservation) return null;
@@ -543,6 +552,29 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
             return { meta: { error: '派工时切片就绪集已切换，请重新核对调度队列。' } };
           }
           if (!current.runtime) current.runtime = { generation: 1, coordinatorWriteLocked: false, previousRoots: [], baseline: {}, contracts: {}, attempts: [], activeResources: {}, sliceEvidence: {}, phaseEvidence: {} };
+          // 沿实际前置关系核本地检查点，未依赖的并行线不因其它切片过期而停工。
+          const graph = collectBlueprintGraph(current);
+          const required = new Set();
+          const visit = slice => {
+            const phase = current.phases.find(p => p.stages.build.waves.some(w => w.slices.includes(slice)));
+            const deps = [...slice.dependsOn];
+            for (const token of [...slice.requires, ...(slice.kind === 'freeze' ? [] : phase?.requires || [])]) {
+              const [kind,id] = token.split(':');
+              if (kind === 'accepted') deps.push(id);
+              if (kind === 'landed') deps.push(...(graph.phasesById.get(id)?.sliceIds || []));
+              if (kind === 'contract') for (const producer of graph.contractProducers.get(id) || []) if (producer.type === 'slice') deps.push(producer.id);
+            }
+            for (const id of deps) if (!required.has(id)) {
+              required.add(id);
+              const parent = graph.slicesById.get(id)?.slice;
+              if (parent) visit(parent);
+            }
+          };
+          for (const item of claims) visit(item.slice);
+          if (required.size) {
+            const proof = verifyStoredDelivery(current, { dataDir, now, match: matchPathToScopes, sliceIds: required });
+            if (!proof.ok) return {meta:{error:proof.message}};
+          }
           // 原子全量资源预检（全过才占，不部分持有）
           const activeResources = current.runtime.activeResources || {};
           for (const item of claims) {
@@ -625,13 +657,14 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
         current.updatedAt = now;
         return { blueprint: current, meta: { claims: claims.map(slice => slice.id) } };
       });
+      if (result.meta?.ok === false) return deny(result.meta.message || result.meta.code);
       if (result.meta?.error) return deny(result.meta.error);
       if (result.updated) {
         if (isV2Blueprint(result.blueprint)) {
           const claimItems = result.meta.claims.map(({ id }) => findBlueprintSlice(result.blueprint, id)).filter(Boolean);
           ctx.onReserved?.(
             claimItems.map(x => x.slice),
-            claimItems.map(x => x.phase.stages?.freeze?.sharedFiles || [])
+            claimItems.map(x => x.phase.stages?.freeze?.sharedFiles || []), result.blueprint
           );
         } else {
           const phase = getActiveBlueprintPhase(result.blueprint);
@@ -643,7 +676,7 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
         const claimItems = result.meta.claims.map(id => findBlueprintSlice(bp, id)).filter(Boolean);
         ctx.onReserved?.(
           claimItems.map(x => x.slice),
-          claimItems.map(x => x.phase.stages?.freeze?.sharedFiles || [])
+          claimItems.map(x => x.phase.stages?.freeze?.sharedFiles || []), bp
         );
       }
       return null;
@@ -827,11 +860,10 @@ function isCoordinatorAllowedPlanPath(absPath, workspaceRoot) {
 export function evaluateCoordinatorWriteLock(payload, args, ctx, { getHierarchy } = {}) {
   const { settings, dataDir, now = Date.now() } = ctx;
   const sw = settings?.modules?.quotaGuard?.swarmWorkflow;
-  if (!sw || sw.requireBlueprintGate === false) return null;
+  if ((!sw || sw.requireBlueprintGate === false) && !currentEngineering(payload, ctx)) return null;
 
   const conversationId = String(payload?.conversationId || '');
   if (!conversationId) return null;
-  if (hasEscapeHatch(String(payload?.lastUserInput || ''), '#skip-plan')) return null;
 
   const toolName = String(payload?.toolCall?.name || '').trim().toLowerCase();
   if (toolName === 'call_mcp_tool') {
@@ -858,12 +890,22 @@ export function evaluateCoordinatorWriteLock(payload, args, ctx, { getHierarchy 
     now
   });
   const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
-  if (!bp || bp.kind !== 'engineering' || !bp.orchestration || !isV2Blueprint(bp)) return null;
+  if (binding?.engineeringId && (!bp || bp.kind !== 'engineering' || binding.engineeringId !== bp.id)) {
+    return { decision:'deny', reason:'工程蓝图与绑定不一致，不能解除主规划写锁。' };
+  }
+  if (!bp || bp.kind !== 'engineering') return null;
+  if (bp.status === 'completed' && bp.activeConversationId === conversationId && binding?.engineeringId) {
+    if (requiresMigration(bp) || !bp.phases.length || bp.phases.some(p => !bp.runtime.phaseEvidence[p.id]?.landed)) {
+      return { decision:'deny', reason:'工程完成标记未核实，不解除主规划写锁。' };
+    }
+    const confirmed = verifyStoredDelivery(bp, {dataDir, now, match:matchPathToScopes});
+    if (!confirmed.ok) return {decision:'deny', reason:'工程验收凭据不符：' + confirmed.message};
+  }
   if (bp.status === 'completed' || bp.status === 'abandoned' || bp.status === 'draft') return null;
   const isOwnerOrPrevRoot = bp.activeConversationId === conversationId ||
     (Array.isArray(bp.runtime?.previousRoots) && bp.runtime.previousRoots.includes(conversationId));
   if (!isOwnerOrPrevRoot) return null;
-  if (!bp.runtime?.coordinatorWriteLocked && bp.status !== 'executing') return null;
+  if (requiresMigration(bp)) return {decision:'deny', reason:'旧工程待迁移，先核实原写权和验收记录。'};
 
   const targets = extractWriteTargetPaths(toolName, args, bp.workspaceRoot || wsHint);
   const blocked = [];
@@ -904,7 +946,7 @@ export function evaluateCoordinatorWriteLock(payload, args, ctx, { getHierarchy 
 export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
   const { settings, dataDir, now = Date.now() } = ctx;
   const sw = settings?.modules?.quotaGuard?.swarmWorkflow;
-  if (!sw || sw.requireBlueprintGate === false) return null;
+  if ((!sw || sw.requireBlueprintGate === false) && !currentEngineering(payload, ctx)) return null;
 
   const conversationId = String(payload?.conversationId || '');
   if (!conversationId) return null;
@@ -938,6 +980,7 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
     if (hierarchy?.self?.isChild) return null;
   }
 
+  if (bp.paused || requiresMigration(bp)) return null;
   const skipReview = hasEscapeHatch(lastUserInput, '#skip-review');
   const skipVerify = hasEscapeHatch(lastUserInput, '#skip-verify');
   const missing = getIncompleteBlueprintGates(bp).filter((item) => {
@@ -959,7 +1002,7 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
   const stageNames = missing.map((m) => (activePhases.length > 1 ? `${m.phaseId}.${m.stage}` : m.stage));
   const phaseIds = [...new Set(missing.map((m) => m.phaseId).filter(Boolean))];
   const phaseId = phaseIds[0] || activePhase?.id || 'phase';
-  const dedupeKey = `${conversationId}::blueprintStopGate::${phaseIds.join('+')}::${stageNames.join(',')}`;
+  const dedupeKey = engineeringReminderKey(bp, [phaseIds, stageNames]);
   if (hasStateKey(dedupeKey, { dataDir, now })) return null;
 
   markStateKey(dedupeKey, { phaseId, phaseIds, missing: stageNames }, { dataDir, now });
@@ -982,11 +1025,15 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
     ? `多活跃阶段（${phaseIds.join('、')}）`
     : `当前活跃阶段 ${phaseId}（${activePhase?.title || ''}）`;
 
+  const outstanding = bp.phases.flatMap(p => p.stages.build.waves.flatMap(w => w.slices
+    .filter(s => ['in_review','blocked'].includes(s.status)).map(s => s.id + (s.status === 'blocked' ? ' 受阻' : ' 待复核'))));
   const reason = [
+    ...getBlueprintSchedule(bp).report.lines,
+    ...(outstanding.length ? ['未决责任：' + outstanding.join('、')] : []),
     `【天工蓝图闭环门禁】检测到${phaseTitleDesc}尚有未闭环门禁：${missingDesc}。`,
     `请完成剩余环节并运行以下命令更新蓝图状态后再收尾：`,
     `  node "${cliPath}" advance --workspace "${wsDisplay}"${convArg} --phase "${phaseId}" --stage "<stage>" --status completed`,
-    '若确实已全部闭环仅忘记登记状态，请补跑上述 advance 或 close 命令；若因外部阻塞无法完成，请在最终回复显式标注 BLOCKED / PARTIAL 及未闭环清单（逃生口 #skip-plan）。'
+    '交棒只移交责任，不代表验收通过。缺少证据请按缺口处理，受阻则明确标注 BLOCKED / PARTIAL 及未闭环清单（逃生口 #skip-plan）。'
   ].join('\n');
 
   appendEvent({

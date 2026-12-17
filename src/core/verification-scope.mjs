@@ -2,6 +2,7 @@ import { isAbsolute, parse, resolve } from 'node:path';
 import { normalizeWorkspaceRoot, workspaceHash } from './workspace-key.mjs';
 import { requirePlainPath } from './secret-scan.mjs';
 import { withEvolutionWriteTransaction } from './evolution-store.mjs';
+import { syncEngineeringExclusions } from './engineering-experience.mjs';
 
 // 只认本机显式登记的独立验收工作区。项目内文件、路径名称和模型文本都不能切换证据口径。
 const PREFIX = 'verification_workspace:';
@@ -41,6 +42,8 @@ export function registerVerificationWorkspace(workspaceRoot, { dataDir, now = Da
     const hash = workspaceHash(workspaceRoot);
     const result = withEvolutionWriteTransaction(db => {
       const inserted = db.prepare('INSERT OR IGNORE INTO schema_meta(key,value) VALUES (?,?)').run(PREFIX + hash, String(now));
+      // 先同步只含工作区摘要的排除名单，再提交登记；失败时宁可暂缓学习，也不能让前台漏排。
+      syncEngineeringExclusions(db.prepare(VERIFICATION_HASHES_SQL).all().map(r => r.workspace_hash), dataDir);
       return { ok: true, workspaceHash: hash, registered: inserted.changes === 1 };
     }, { dataDir, now });
     return result.value || { ok: false, reason: result.reason };

@@ -921,6 +921,7 @@ export interface FleetBlueprintPhaseSummary {
 }
 
 export interface FleetBlueprintScheduleSummary {
+  lines?: string[];
   ready: Array<{ id: string; phaseId: string; owner: string; kind?: string }>;
   inProgress: Array<{ id: string; phaseId: string; owner: string }>;
   inReview: Array<{ id: string; phaseId: string; owner: string }>;

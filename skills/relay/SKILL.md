@@ -15,6 +15,12 @@ description: >-
 - 临时合盖通勤、回来仍留本会话请用 `/pause` + `/resume`；触达低配额强收尾线时严禁拉起新会话，一律改走 `/handoff` 安全停机。
 - 与 Antigravity v2.39+ 官方「会话分叉（Conversation Forking）」的定位区分：官方分叉保留分叉点前的完整上下文前缀，适合对话中途分叉探索不同分支方案；`/relay` 面向长跑工程跨阶段换棒，会新建零历史前缀的干净会话并仅携带固定宪章、施工蓝图与交接板，彻底消除上下文膨胀与连续被动压缩。
 
+## 工程接班首屏
+
+确认票据、候选与代际后，先查待修、待审和待验的证据。`blueprint-cli.mjs status` 显示当前批次、缺口、解锁条件及调度修订；不要仅按上一棒标题、阶段顺序或提交推断完工。复用核实且未变的证据，原始硬约束完整保留。
+
+宿主原生规范、项目规则和用户指定全文照读。按批准的 `readingPlan` 查当前阶段与切片章节，不在派工前通读所有历史材料或代成员扫描全部源码。没有索引、版本不一致或内容不充分时回查原文。按实时预算先查 `schedule.reading.selected`，其余索引按需展开，`maxLines` 仅为源码分页建议，不能把部分读取报作全文。必读本身超过容量时报告冲突和断点，不绕过上限、不重复创建相同工作集。接班后按本棒水位和剩余额度重算可补名额，不照搬上一棒并发数。
+
 ## 定位天工接力 CLI
 
 先按以下优先级定位已安装的确定性执行器 `relay-cli.mjs`：
@@ -42,7 +48,7 @@ node "<RELAY_CLI>" init --workspace "<项目绝对路径>" --title "<项目简�
 - **被动压缩兜底**：默认 `1` 次（撞过 510K 强压即在当前阶段提交边界坚决换棒，杜绝套娃摘要）；
 - **单会话业务 Worker 上限**：默认 `35` 个（覆盖正常 1–2 阶段完整审改闭环，防止超长会话蜂群失控膨胀）。
 
-每完成一个阶段（构建与测试全绿、打完基线 `git commit`、退役本阶段全部业务 worker、更新 `.tiangong/execution-board.md`）后运行（蓝图会话执行 `blueprint-cli advance --stage land --status completed` 时会自动联动此步）：
+工程阶段只由 `blueprint-cli advance --stage land --status completed` 核验后推进，接力登记不能反向标记完成。以下命令仅用于无工程蓝图的普通接力：
 
 ```powershell
 node "<RELAY_CLI>" complete-stage --workspace "<项目绝对路径>" --stage "<已完成阶段ID>" --summary "<一句话成果>"
@@ -54,7 +60,7 @@ node "<RELAY_CLI>" complete-stage --workspace "<项目绝对路径>" --stage "<�
 ## 步骤 3：确定性拉起下一棒新会话
 
 确认满足以下 4 项安全门：
-1. 工作区已提交基线 commit（`git status` 干净，除 `.tiangong/` 蓝图与交接文件外无未提交代码改动）；
+1. 默认提交基线干净；未获提交授权且差异可核验时，使用 `--allow-dirty` 保存可恢复工作区，不得为换棒擅自提交或标记验收完成；
 2. 全图无任何 `in_progress` 切片或未关闭的可写派工租约，全部业务工程师已收口退役（无并发写冲突；`monitor`/`narrator` 发 `[done]` 休眠）；
 3. `.tiangong/execution-board.md`（与 `.tiangong/swarm-blueprint.json`，如有）已同步最新基线、已冻结契约与可恢复工作集；
 4. 未触达低配额软冻结 / 强收尾线，未命中项目硬停止条件。
@@ -65,8 +71,7 @@ node "<RELAY_CLI>" complete-stage --workspace "<项目绝对路径>" --stage "<�
 node "<RELAY_CLI>" handoff --workspace "<项目绝对路径>"
 ```
 
-- 命令内部自动校验单调防重锁、`maxHops` 上限、配额、工作树与 v2 全图安全边界，递增 `generation` 冻结旧根只读权并保持主规划者代码写锁，随后调用原生 `CreateConversation` 创建同项目同模型新会话（v2 蓝图首条 Prompt 自动附带**可恢复工作集**：审批指纹、已冻结契约、已验收切片、待复核/阻塞项、下一批全图就绪候选及原生 `native_swarm/SKILL.md` / `swarm_pane/SKILL.md` 路径），并轮询 `GetConversation` 确认进入 `RUN_STATE_RUNNING`。
-- 核对命令输出 `ok: true` 及 `conversationId` 与 `runState` 后，向用户简要回报本棒成果与下一棒会话 ID，当前旧会话即可干净结束。
+- 工程换棒先核验代际、批准版本、快照、在途写入与未决责任，复用唯一票据创建后继。`RUN_STATE_RUNNING` 只代表已启动。后继首轮由宿主确认身份；若仍为 `HANDOFF_PENDING`，在原后继会话执行 `node "<RELAY_CLI>" reconcile --workspace "<项目根>"` 对账，不用显式会话参数冒领。未确认前双方只读，确认后旧根只汇报接班结果，未决终审、返修、验收由后继负责。没有新成果时禁止连续空换棒。
 - `LOW_QUOTA` 按 `/handoff` 安全停机。`CREATE_FAILED`、`HANDOFF_PENDING` 或超时不是未启动证明：先查原会话、阶段和登记，原参数再次调用只回查已投递的请求；不得重建计划、手动新开同一任务或强制重发。`HANDOFF_BINDING_INCOMPLETE` 表示已有新会话，须核对交接板和绑定，不得再创下一棒。只有明确确认新会话身份、项目及状态才按已交棒处理，空闲不是任务交付证据。
 
 ## 步骤 4：全工程收官或硬停止

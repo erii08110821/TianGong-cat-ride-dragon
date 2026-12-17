@@ -2501,6 +2501,47 @@ test('Fleet 视图全链路 5 段蓝图卡片渲染与片外改动预警', async
   assert.match(alertText, /src\/outside\/leak\.mjs/, '应提示片外越界改动文件');
   assert.match(bpEl.textContent, /自动接力已联动/);
 
+  const bp = fixture.blueprint;
+  bp.version = 3;
+  bp.scheduleSummary = {
+    lines: ['切片：已交回 2/3，已验收 1/3。', '阶段：独立终审 0/2，验证 0/2，落地 0/2。',
+      '建议同批：A、C', '阻塞 1 项，解锁：冻结契约', '跨片待核：<b>接口</b>', '工程：无进展棒数 暂无数据'],
+    ready: [{ id: 'A' }, { id: 'B' }, { id: 'C' }], inProgress: [], inReview: [],
+    blocked: [{ id: 'B', phaseId: 'P1', reason: '等待契约' }], frozenContracts: [], activeResources: []
+  };
+  await handle.refresh({ forceRefresh: true });
+  const active = container.querySelector('.tg-fleet-blueprint');
+  for (const line of bp.scheduleSummary.lines) assert.ok(active.textContent.includes(line));
+  assert.equal(active.querySelector('b'), null, '摘要只能作为纯文本显示');
+  assert.doesNotMatch(active.textContent, /可派就绪 3/);
+  assert.match(active.textContent, /阻塞原因：B\[P1\].*等待契约/);
+
+  bp.status = 'completed';
+  bp.phases = [bp.phases[0]];
+  const phase = bp.phases[0];
+  phase.status = 'unverified';
+  phase.stages = { freeze: 'completed', build: 'unverified', review: 'unverified', verify: 'unverified', land: 'unverified' };
+  bp.scheduleSummary.lines = ['阶段：独立终审 0/1，验证 0/1，落地 0/1。', '工程：无进展棒数 1'];
+  await handle.refresh({ forceRefresh: true });
+  const ended = container.querySelector('.tg-fleet-blueprint');
+  assert.match(ended.textContent, /已结束 · 未核验.*落地 0\/1.*无进展棒数 1/);
+  assert.doesNotMatch(ended.textContent, /已闭环|轮清零|阻塞原因/);
+  assert.equal(ended.querySelectorAll('.tg-fleet-bp-stage.is-unverified').length, 4);
+
+  phase.status = 'completed';
+  for (const stage of Object.keys(phase.stages)) phase.stages[stage] = 'completed';
+  phase.completedSliceCount = phase.sliceCount;
+  bp.scheduleSummary.lines = ['阶段：独立终审 1/1，验证 1/1，落地 1/1。'];
+  await handle.refresh({ forceRefresh: true });
+  assert.match(container.querySelector('.tg-fleet-blueprint').textContent, /已闭环.*落地 1\/1/);
+  delete bp.scheduleSummary;
+  await handle.refresh({ forceRefresh: true });
+  assert.doesNotMatch(container.querySelector('.tg-fleet-blueprint').textContent, /已闭环|已完成|已验收/);
+  bp.kind = 'research';
+  await handle.refresh({ forceRefresh: true });
+  const research = container.querySelector('.tg-fleet-blueprint');
+  assert.match(research.textContent, /只读调研/);
+  assert.doesNotMatch(research.textContent, /未核验|无进展棒数|已验收/);
   handle.unmount();
   void doc;
 });

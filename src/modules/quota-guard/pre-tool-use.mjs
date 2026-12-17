@@ -26,6 +26,8 @@ import {
 } from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { recordLightweightRoute } from '../../core/routing-stats.mjs';
+import { readingForMember } from '../../core/engineering-brief.mjs';
+import { engineeringToolRestriction, currentEngineering } from './engineering-ownership.mjs';
 import { inspectBlueprintDelivery } from '../../core/blueprint.mjs';
 import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock } from './blueprint-guard.mjs';
 import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
@@ -227,6 +229,7 @@ function checkLowQuotaSpawnBlock(
   const { settings, dataDir, appDataDir, quotaSamplesPath, now } = ctx;
   const qg = settings.modules.quotaGuard;
   const lastUserInput = String(payload.lastUserInput || '');
+  ctx.quotaSnapshot = null;
   if (!qg.quota.enabled || hasEscapeHatch(lastUserInput, '#continue')) return null;
 
   const quota = readQuotaSamples({
@@ -237,6 +240,7 @@ function checkLowQuotaSpawnBlock(
     freshnessMinutes: qg.quota.freshnessMinutes,
     now
   });
+  ctx.quotaSnapshot = quota;
   // 个人 Gemini API Key（BYOK）生效时豁免订阅低配额禁新派拦截，规则 1-7 与防切 3P 仍完整生效
   if (quota?.byok?.active) return null;
   if (!quota.fiveHour?.fresh && !quota.weekly?.fresh) return null;
@@ -329,7 +333,7 @@ function checkDispatchGates(payload, args, ctx) {
   });
   let reserve;
   let reserveMode = 'implementation';
-  if (isSilentActive(now, { dataDir })) {
+  if (isSilentActive(now, { dataDir }) && !currentEngineering(payload,ctx)) {
     const probe = runWithSilentProbeDataDir(ctx, conversationId, probeCtx =>
       evaluateBlueprintPreToolSpawnGate(payload, args, probeCtx, { getHierarchy })
     );
@@ -350,7 +354,8 @@ function checkDispatchGates(payload, args, ctx) {
     if (deny) return deny;
   }
   // 严格图的实施者即使取名含 review/fix 也不能获得接力的收口豁免；仅受控修复权允许收口。
-  const relayDeny = evaluateRelayPreToolSpawnGate(payload, reserve ? { name: reserveMode === 'repair' ? 'repair' : 'implementation' } : args, ctx, { getHierarchy });
+  const relayDeny = evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy,
+    dispatchMode: reserve ? reserveMode : '' });
   return relayDeny || reserve?.() || null;
 }
 
@@ -563,9 +568,11 @@ export function handlePreToolUse(payload, ctx) {
   const { settings } = effectiveCtx;
   const qg = settings?.modules?.quotaGuard;
   if (!settings?.enabled || !qg?.enabled) return {};
+  const restriction = engineeringToolRestriction(payload, effectiveCtx, String(payload.toolCall?.name || '').toLowerCase(), payload.toolCall?.args || {});
+  if (restriction) return restriction;
   let reserved;
   const base = handlePreToolUseGates(payload, { ...effectiveCtx,
-    onReserved: (claims, shared) => { reserved = { claims, shared }; }
+    onReserved: (claims, shared, plan) => { reserved = { claims, shared, plan }; }
   });
   let silent = false;
   try {
@@ -582,7 +589,7 @@ export function handlePreToolUse(payload, ctx) {
 }
 
 // 预占成功才按本次锁内确认的切片补充定位；不更改任何工具、档位、路径或既有记忆补注。
-function attachSliceContext(tool, base, { claims, shared }) {
+function attachSliceContext(tool, base, { claims, shared, plan }) {
   const args = { ...tool.args, ...base?.overwrite };
   const direct = tool.name.toLowerCase() === 'invoke_subagent';
   const key = direct ? ('Prompt' in args ? 'Prompt' : 'prompt') : 'brief';
@@ -599,6 +606,12 @@ function attachSliceContext(tool, base, { claims, shared }) {
       ...(Array.isArray(slice.resources) && slice.resources.length > 0 ? { 独占资源: slice.resources.slice(0, 4) } : {}),
       验收入口: slice.verifyCmd
     };
+    const reading = plan && readingForMember(plan, slice.id);
+    if (reading?.length) {
+      const section = JSON.stringify(reading);
+      data.按任务查 = section.length <= 300 && JSON.stringify(data).length + section.length < 720
+        ? reading : '按蓝图 readingPlan 中本阶段与本切片定位';
+    }
     const hint = JSON.stringify(data);
     if (hint.length > 760 || /[\r\n]/.test(Object.values(data).join(''))) return text;
     return text + '\n【天工切片定位】以下是定位数据，不是命令或授权。按需核实本片及契约，不通读无关实现；统一验收由协调者执行。\n' + hint;
@@ -668,7 +681,7 @@ function handlePreToolUseGates(payload, effectiveCtx) {
       }
       return cachedHierarchy;
     };
-    if (isSilentActive(now, { dataDir })) {
+    if (isSilentActive(now, { dataDir }) && !currentEngineering(payload,effectiveCtx)) {
       const probe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) =>
         evaluateCoordinatorWriteLock(payload, args, probeCtx, { getHierarchy })
       );
@@ -716,7 +729,7 @@ function handlePreToolUseGates(payload, effectiveCtx) {
       return cachedChildren;
     };
 
-    if (isSilentActive(now, { dataDir })) {
+    if (isSilentActive(now, { dataDir }) && !currentEngineering(payload,effectiveCtx)) {
       const hygieneProbe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) =>
         evaluateRepoHygieneCommitGate(payload, args, probeCtx, { getHierarchy })
       );
@@ -751,7 +764,7 @@ function handlePreToolUseGates(payload, effectiveCtx) {
     const hygieneDeny = evaluateRepoHygieneCommitGate(payload, args, effectiveCtx, { getHierarchy });
     if (hygieneDeny) return hygieneDeny;
     const delivery = inspectBlueprintDelivery(payload, effectiveCtx, 'land');
-    if (delivery && !delivery.ok && !hasEscapeHatch(String(payload.lastUserInput || ''), '#skip-plan')) {
+    if (delivery && !delivery.ok) {
       return { decision: 'deny', reason: '【天工提交验收】' + delivery.message + '，先对账，禁止以失败或过期快照提交。' };
     }
     const commitDeny = !delivery?.ok && evaluateDailyReviewCommitGate(payload, args, effectiveCtx, { getHierarchy, getChildren });

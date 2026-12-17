@@ -2251,7 +2251,13 @@ export function mountSessionFleetView(
   function renderBlueprintSection(): void {
     clearNode(blueprintSlot);
     const bp = data?.blueprint;
-    if (!bp || !Array.isArray(bp.phases) || bp.phases.length === 0) return;
+    if (!bp || !Array.isArray(bp.phases)) return;
+    const sch = bp.scheduleSummary;
+    const engineering = bp.kind === 'engineering';
+    const lines = engineering && Array.isArray(sch?.lines) ? sch.lines : [];
+    if (!bp.phases.length && !lines.length) return;
+    const noProof = engineering && !lines.length;
+    const unverified = engineering && (noProof || !bp.phases.length || bp.phases.some(p => p.status !== 'completed'));
 
     const card = makeEl(doc, 'section', 'tg-fleet-section tg-fleet-blueprint');
     const head = makeEl(doc, 'div', 'tg-fleet-section-head tg-fleet-bp-head');
@@ -2266,7 +2272,7 @@ export function mountSessionFleetView(
       needs_confirmation: { label: '待用户确认', cls: 'tg-ctx-badge-warn' },
       ready: { label: '体检就绪', cls: 'tg-ctx-badge-primary' },
       executing: { label: '执行中', cls: 'tg-ctx-badge-cyan' },
-      completed: { label: '已闭环', cls: 'tg-ctx-badge-ok' },
+      completed: unverified ? { label: '已结束 · 未核验', cls: 'tg-ctx-badge-warn' } : { label: '已闭环', cls: 'tg-ctx-badge-ok' },
       abandoned: { label: '已中止', cls: 'tg-ctx-badge-danger' }
     };
     const stMeta = statusMap[bp.status] || { label: bp.status, cls: 'tg-ctx-badge-muted' };
@@ -2299,70 +2305,77 @@ export function mountSessionFleetView(
       for (const p of bp.phases) {
         const isActive = activePhaseIds.has(p.id);
         const reviewHint = p.inReviewSliceCount && p.inReviewSliceCount > 0 ? ` · ${p.inReviewSliceCount}待审` : '';
+        const pendingProof = p.status === 'unverified' || (noProof && p.status === 'completed');
+        const progress = pendingProof ? '（未核验）'
+          : p.sliceCount > 0 && !noProof ? ` (${engineering ? '验收 ' : ''}${p.completedSliceCount}/${p.sliceCount}${reviewHint})` : '';
         const pill = makeEl(
           doc,
           'span',
-          `tg-fleet-bp-phase-pill is-${p.status}${isActive ? ' is-active' : ''}`,
-          `${p.id} ${p.title}${p.sliceCount > 0 ? ` (${p.completedSliceCount}/${p.sliceCount}${reviewHint})` : ''}`
+          `tg-fleet-bp-phase-pill is-${pendingProof ? 'unverified' : p.status}${isActive ? ' is-active' : ''}`,
+          `${p.id} ${p.title}${progress}`
         );
         phaseRow.appendChild(pill);
       }
       card.appendChild(phaseRow);
     }
 
-    const sch = bp.scheduleSummary;
-    if (sch) {
+    for (const line of lines) {
+      card.appendChild(makeEl(doc, 'div', 'tg-fleet-bp-goal', line));
+    }
+    if (sch && bp.status !== 'completed' && bp.status !== 'abandoned') {
       const summaryParts: string[] = [];
-      if (sch.inProgress.length > 0) {
-        summaryParts.push(`在途 ${sch.inProgress.length}：${sch.inProgress.slice(0, 4).map((s) => `${s.id}(${s.owner})`).join('、')}`);
+      if (sch.inProgress?.length) {
+        summaryParts.push(`实施中：${sch.inProgress.slice(0, 4).map((s) => `${s.id}(${s.owner})`).join('、')}`);
       }
-      if (sch.ready.length > 0) {
+      if (!lines.length && sch.ready?.length) {
         summaryParts.push(`可派就绪 ${sch.ready.length}：${sch.ready.slice(0, 4).map((s) => `${s.id}[${s.phaseId}]`).join('、')}`);
       }
-      if (sch.inReview.length > 0) {
+      if (!lines.length && sch.inReview?.length) {
         summaryParts.push(`待独立复核 ${sch.inReview.length}：${sch.inReview.slice(0, 4).map((s) => s.id).join('、')}`);
       }
-      if (sch.frozenContracts.length > 0) {
+      if (sch.frozenContracts?.length) {
         summaryParts.push(`已冻结契约：${sch.frozenContracts.slice(0, 4).join('、')}`);
       }
-      if (sch.activeResources.length > 0) {
+      if (sch.activeResources?.length) {
         summaryParts.push(`资源锁：${sch.activeResources.slice(0, 3).map((r) => `${r.resource}@${r.holderId}`).join('、')}`);
       }
       if (summaryParts.length > 0) {
         card.appendChild(makeEl(doc, 'div', 'tg-fleet-bp-goal', summaryParts.join(' | ')));
       }
-      if (sch.blocked.length > 0) {
+      if (sch.blocked?.length) {
         const blockedText = sch.blocked
           .slice(0, 3)
           .map((b) => `${b.id}[${b.phaseId}]: ${b.reason}`)
           .join('；');
-        card.appendChild(makeEl(doc, 'div', 'tg-fleet-bp-goal', `当前阻塞（${sch.blocked.length}）：${blockedText}`));
+        card.appendChild(makeEl(doc, 'div', 'tg-fleet-bp-goal', `阻塞原因：${blockedText}`));
       }
     }
 
     if (activePhase) {
       const stageBar = makeEl(doc, 'div', 'tg-fleet-bp-stages');
       const stageDefs: Array<{ key: keyof typeof activePhase.stages; label: string }> = [
-        { key: 'freeze', label: '1. 冻结 Freeze' },
-        { key: 'build', label: '2. 实施 Build' },
-        { key: 'review', label: '3. 审改 Review' },
-        { key: 'verify', label: '4. 实机 Verify' },
-        { key: 'land', label: '5. 收口 Land' }
+        { key: 'freeze', label: '1. 冻结' },
+        { key: 'build', label: '2. 实施' },
+        { key: 'review', label: '3. 独立终审' },
+        { key: 'verify', label: '4. 验证' },
+        { key: 'land', label: '5. 落地' }
       ];
       const stageStateLabel: Record<string, string> = {
         pending: '待执行',
         in_progress: '进行中',
         completed: '已完成',
+        unverified: '未核验',
         skipped: '已跳过'
       };
       for (const def of stageDefs) {
-        const stVal = activePhase.stages?.[def.key] || 'pending';
+        const status = activePhase.stages?.[def.key] || 'pending';
+        const stVal = noProof && status === 'completed' ? 'unverified' : status;
         const step = makeEl(doc, 'div', `tg-fleet-bp-stage is-${stVal}`);
         step.appendChild(makeEl(doc, 'span', 'tg-fleet-bp-stage-name', def.label));
         let subText = stageStateLabel[stVal] || stVal;
-        if (def.key === 'build' && activePhase.sliceCount > 0) {
-          subText = `${activePhase.completedSliceCount}/${activePhase.sliceCount} 切片`;
-        } else if (def.key === 'review' && activePhase.reviewRounds > 0) {
+        if (!noProof && stVal !== 'unverified' && def.key === 'build' && activePhase.sliceCount > 0) {
+          subText = `${activePhase.completedSliceCount}/${activePhase.sliceCount} ${engineering ? '已验收' : '切片'}`;
+        } else if (!noProof && stVal !== 'unverified' && def.key === 'review' && activePhase.reviewRounds > 0) {
           subText = activePhase.reviewCleanZero ? `${activePhase.reviewRounds} 轮清零` : `第 ${activePhase.reviewRounds} 轮`;
         } else if (def.key === 'verify' && activePhase.verifyMode === 'degraded') {
           subText = `${subText} · 降级`;

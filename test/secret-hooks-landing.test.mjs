@@ -396,10 +396,12 @@ test('SA-10 接力推进时旧蓝图与接力状态同步保护，保留普通�
   const path = getWorkspaceBlueprintPath(ctx.workspaceRoot);
   const { statePath } = initRelayState({ ...ctx, projectTitle: token, stages: ['P1:检查 ' + other, 'P2:提交'], acceptanceCriteria: ['正常', '口令 ' + password] });
   writeFileSync(path, JSON.stringify({ projectTitle: token, phases: [{ id: 'P1', stages: { land: {} } }] }));
+  const old = readFileSync(path, 'utf8');
   const result = markRelayStageCompleted({ ...ctx, statePath, summary: '密码 ' + password });
   assert.equal(result.state.stages[0].status, 'completed');
   assert.equal(result.state.acceptanceCriteria[0], '正常');
-  clean(result, readFileSync(path, 'utf8'), readFileSync(statePath, 'utf8'));
+  assert.equal(readFileSync(path,'utf8'),old,'接力不能再改写无关旧蓝图');
+  clean(result, readBlueprint(path), readFileSync(statePath, 'utf8'));
 });
 
 test('SA-10 接力提示与异常工作树、会话标题和错误均受保护，不发网络请求', async t => {
@@ -426,9 +428,10 @@ test('SA-10 接力提示与异常工作树、会话标题和错误均受保护�
 test('SA-10 蓝图改写保留 BOM 和换行，拒绝非法编码与执行板目录联接', t => {
   const ctx = env(t);
   const path = getWorkspaceBlueprintPath(ctx.workspaceRoot);
-  const bp = writeBlueprint(path, { workspaceRoot: ctx.workspaceRoot });
+  const bp = writeBlueprint(path, { kind:'research', workspaceRoot: ctx.workspaceRoot });
   writeFileSync(path, '\uFEFF' + JSON.stringify(bp, null, 2).replace(/\n/g, '\r\n') + '\r\n');
   updateBlueprint(path, current => ({ blueprint: { ...current, goal: '更新' } }));
+  assert.equal(readBlueprint(path).goal, '更新');
   assert.ok(readFileSync(path, 'utf8').startsWith('\uFEFF{\r\n'));
   const raw = Buffer.from([0xff, 0xfe, 0x41]);
   writeFileSync(path, raw);

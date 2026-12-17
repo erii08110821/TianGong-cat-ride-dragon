@@ -21,14 +21,14 @@ import {
   invalidateBlueprintTarget,
   manageBlueprintResource,
   matchPathToScopes,
-  migrateBlueprintV1ToV2,
+  migrateBlueprint,
   readBlueprint,
   setBlueprintPaused,
   validateBlueprint
 } from '../src/core/blueprint.mjs';
 import { captureScopedBlueprintSnapshot } from '../src/core/blueprint-snapshot.mjs';
 import { checkSliceDelivery, collectBlueprintReceipts, evaluateBlueprintEvidence } from '../src/core/blueprint-evidence.mjs';
-import { buildRelayPrompt, executeRelayHandoff, readRelayState } from '../src/core/relay.mjs';
+import { buildRelayPrompt, executeRelayHandoff, readRelayState, reconcileRelayOwnership } from '../src/core/relay.mjs';
 import { readSessionFleet } from '../src/core/fleet-view.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { runBlueprintCli } from '../src/cli/blueprint-cli.mjs';
@@ -146,7 +146,7 @@ function makeKABSCDEBlueprint(overrides = {}) {
                     dependsOn: [],
                     requires: [],
                     resources: [],
-                    verifyCmd: 'node -e "process.exit(0)"'
+                    verifyCmd: 'node --test test/contract.test.mjs'
                   },
                   {
                     id: 'A',
@@ -159,7 +159,7 @@ function makeKABSCDEBlueprint(overrides = {}) {
                     dependsOn: [],
                     requires: ['contract:K'],
                     resources: [],
-                    verifyCmd: 'node -e "process.exit(0)"'
+                    verifyCmd: 'node --test test/contract.test.mjs'
                   },
                   {
                     id: 'B',
@@ -172,7 +172,7 @@ function makeKABSCDEBlueprint(overrides = {}) {
                     dependsOn: [],
                     requires: ['contract:K'],
                     resources: [],
-                    verifyCmd: 'node -e "process.exit(0)"'
+                    verifyCmd: 'node --test test/contract.test.mjs'
                   }
                 ]
               }
@@ -180,7 +180,7 @@ function makeKABSCDEBlueprint(overrides = {}) {
           },
           review: { strategy: 'single', invariants: ['无循环依赖'] },
           verify: { mode: 'live', entryPoints: ['src/a.js'], scenarios: ['全链回归'] },
-          land: { regressionCmd: 'node -e "process.exit(0)"', commitStrategy: 'P1 合流提交' }
+          land: { regressionCmd: 'node --test test/contract.test.mjs', commitStrategy: 'P1 合流提交' }
         }
       },
       {
@@ -204,7 +204,7 @@ function makeKABSCDEBlueprint(overrides = {}) {
                     dependsOn: [],
                     requires: [],
                     resources: [],
-                    verifyCmd: 'node -e "process.exit(0)"'
+                    verifyCmd: 'node --test test/contract.test.mjs'
                   },
                   {
                     id: 'C',
@@ -217,7 +217,7 @@ function makeKABSCDEBlueprint(overrides = {}) {
                     dependsOn: ['S'],
                     requires: [],
                     resources: [],
-                    verifyCmd: 'node -e "process.exit(0)"'
+                    verifyCmd: 'node --test test/contract.test.mjs'
                   },
                   {
                     id: 'D',
@@ -230,7 +230,7 @@ function makeKABSCDEBlueprint(overrides = {}) {
                     dependsOn: ['B'],
                     requires: [],
                     resources: [],
-                    verifyCmd: 'node -e "process.exit(0)"'
+                    verifyCmd: 'node --test test/contract.test.mjs'
                   },
                   {
                     id: 'E',
@@ -243,7 +243,7 @@ function makeKABSCDEBlueprint(overrides = {}) {
                     dependsOn: ['A', 'B', 'C', 'D'],
                     requires: [],
                     resources: ['test-db:main'],
-                    verifyCmd: 'node -e "process.exit(0)"'
+                    verifyCmd: 'node --test test/contract.test.mjs'
                   }
                 ]
               }
@@ -251,7 +251,7 @@ function makeKABSCDEBlueprint(overrides = {}) {
           },
           review: { strategy: 'single', invariants: ['合流回归通过'] },
           verify: { mode: 'live', entryPoints: ['src/e.js'], scenarios: ['端到端合流回归'] },
-          land: { regressionCmd: 'node -e "process.exit(0)"', commitStrategy: 'P2 收口提交' }
+          land: { regressionCmd: 'node --test test/contract.test.mjs', commitStrategy: 'P2 收口提交' }
         }
       }
     ],
@@ -263,11 +263,25 @@ test('v2 全图依赖调度（K/A/B/C/D/E/S）：跨阶段并行、契约释放�
   const env = createV2Env();
   t.after(env.cleanup);
   const now = 1_796_200_000_000;
-  // 非 orchestration 模式测试纯调度图状态机流转（独立证据链另由专测完整覆盖）
+  // 独立测图层，不能再通过 advance 手填 accepted。生产验收链另有完整的宿主轨迹回归。
   const raw = makeKABSCDEBlueprint({ orchestration: undefined });
   const initRes = initBlueprint(raw, { workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', dataDir: env.dataDir, now });
   assert.equal(initRes.ok, true);
-  assert.equal(initRes.blueprint.version, 2);
+  assert.equal(initRes.blueprint.version, 3);
+
+  function graphReceipt(id) {
+    const state = readBlueprint(initRes.blueprintPath);
+    const phase = state.phases.find(p => p.stages.build.waves.some(w => w.slices.some(s => s.id === id)));
+    const slice = phase.stages.build.waves.flatMap(w => w.slices).find(s => s.id === id);
+    slice.status = 'accepted';
+    state.runtime.sliceEvidence[id] = { outputDigest:'a'.repeat(64), receiptRef:'b'.repeat(64), authors:['c'.repeat(64)], reviewers:['d'.repeat(64)],
+      reviewStatus:'passed',verifyPassed:true,verifyCmd:slice.verifyCmd,independenceLevel:'new_member_independent_review' };
+    if (id === 'K') {
+      state.runtime.contracts.K = {status:'frozen', versionDigest:'a'.repeat(64), producerSliceId:id};
+      phase.stages.freeze.status = 'completed';
+    }
+    writeFileSync(initRes.blueprintPath, JSON.stringify(state));
+  }
 
   // 1) 初始就绪集：P1 的 K 与 P2 的 S 同时就绪，跨阶段并行！
   let bp = readBlueprint(initRes.blueprintPath);
@@ -285,7 +299,7 @@ test('v2 全图依赖调度（K/A/B/C/D/E/S）：跨阶段并行、契约释放�
   assert.deepEqual(getActiveBlueprintPhases(bp).map(p => p.id), ['P1', 'P2']);
 
   // 3) K accepted -> 冻结契约 K 并立刻释放 A 与 B，无需等待 P2 的 S
-  assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'K', status: 'accepted', dataDir: env.dataDir, now: now + 10 }).ok, true);
+  graphReceipt('K');
   bp = readBlueprint(initRes.blueprintPath);
   assert.equal(bp.runtime.contracts.K.status, 'frozen');
   assert.equal(bp.phases[0].stages.freeze.status, 'completed');
@@ -293,7 +307,7 @@ test('v2 全图依赖调度（K/A/B/C/D/E/S）：跨阶段并行、契约释放�
   assert.deepEqual(sch.ready.map(s => s.id).sort(), ['A', 'B']);
 
   // 4) S accepted -> 释放 P2 切片 C，同时 P1 的 A、B 并行执行
-  assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'S', status: 'accepted', dataDir: env.dataDir, now: now + 20 }).ok, true);
+  graphReceipt('S');
   assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'A', status: 'in_progress', dataDir: env.dataDir, now: now + 21 }).ok, true);
   assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'B', status: 'in_review', dataDir: env.dataDir, now: now + 22 }).ok, true);
   bp = readBlueprint(initRes.blueprintPath);
@@ -303,14 +317,14 @@ test('v2 全图依赖调度（K/A/B/C/D/E/S）：跨阶段并行、契约释放�
   assert.ok(sch.blocked.some(b => b.id === 'D'));
 
   // 5) B accepted -> P2 切片 D 立刻就绪，即使 P1 切片 A 仍在途！
-  assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'B', status: 'accepted', dataDir: env.dataDir, now: now + 30 }).ok, true);
+  graphReceipt('B');
   bp = readBlueprint(initRes.blueprintPath);
   sch = getBlueprintSchedule(bp);
   assert.deepEqual(sch.ready.map(s => s.id).sort(), ['C', 'D']);
 
   // 6) A/C/D 全部 accepted，但外部持有独占资源 test-db:main -> E 阻塞；释放资源后 E 立刻就绪
   for (const sid of ['A', 'C', 'D']) {
-    assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: sid, status: 'accepted', dataDir: env.dataDir, now: now + 40 }).ok, true);
+    graphReceipt(sid);
   }
   assert.equal(manageBlueprintResource({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', action: 'acquire', resource: 'test-db:main', holderId: 'ext-runner', dataDir: env.dataDir, now: now + 41 }).ok, true);
   bp = readBlueprint(initRes.blueprintPath);
@@ -323,7 +337,7 @@ test('v2 全图依赖调度（K/A/B/C/D/E/S）：跨阶段并行、契约释放�
   bp = readBlueprint(initRes.blueprintPath);
   sch = getBlueprintSchedule(bp);
   assert.deepEqual(sch.ready.map(s => s.id), ['E']);
-  assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'E', status: 'accepted', dataDir: env.dataDir, now: now + 45 }).ok, true);
+  graphReceipt('E');
 
   // 7) 反向精准失效 #1：B 内部修改 -> 仅失效下游 D/E（不改 B 自身，不影响无关切片 S、A、C）
   const invB = invalidateBlueprintTarget({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'B', reason: 'B 内部缺陷返工', dataDir: env.dataDir, now: now + 50 });
@@ -540,14 +554,14 @@ test('主规划者零业务代码写锁、原子资源预占、幂等重发与�
   }, { ...env, now: now + 240 });
   assert.equal(childEdit.decision, 'allow');
 
-  // #skip-plan 逃生口放行
+  // #skip-plan 只跳过提醒，不授予主规划写权
   const skipEdit = dispatchHookEvent('PreToolUse', {
     conversationId: 'root-lock',
     workspacePaths: [env.workspaceRoot],
     lastUserInput: '紧急修一行 #skip-plan',
     toolCall: { id: 'w8', name: 'edit_file', args: { Path: join(env.workspaceRoot, 'src/a.js') } }
   }, { ...env, now: now + 250 });
-  assert.equal(skipEdit.decision, 'allow');
+  assert.equal(skipEdit.decision, 'deny');
 
   // 5) unconfirmed_timeout 保守保留占用，绝不自动释放
   assert.equal(setBlueprintPaused({ workspaceRoot: env.workspaceRoot, conversationId: 'root-lock', paused: false, dataDir: env.dataDir, now: now + 260 }).ok, true);
@@ -598,7 +612,7 @@ test('同批资源与读写冲突全量原子拒绝：绝不部分持有资源�
                     dependsOn: [],
                     requires: [],
                     resources: ['port:3000'],
-                    verifyCmd: 'node -e "process.exit(0)"'
+                    verifyCmd: 'node --test test/contract.test.mjs'
                   },
                   {
                     id: 'S2',
@@ -611,7 +625,7 @@ test('同批资源与读写冲突全量原子拒绝：绝不部分持有资源�
                     dependsOn: [],
                     requires: [],
                     resources: ['port:3000', 'test-db:aux'],
-                    verifyCmd: 'node -e "process.exit(0)"'
+                    verifyCmd: 'node --test test/contract.test.mjs'
                   }
                 ]
               }
@@ -619,7 +633,7 @@ test('同批资源与读写冲突全量原子拒绝：绝不部分持有资源�
           },
           review: { strategy: 'single', invariants: ['无资源死锁'] },
           verify: { mode: 'live', entryPoints: ['src/one.js'], scenarios: ['基础'] },
-          land: { regressionCmd: 'node -e "process.exit(0)"', commitStrategy: '合流' }
+          land: { regressionCmd: 'node --test test/contract.test.mjs', commitStrategy: '合流' }
         }
       }
     ]
@@ -762,10 +776,10 @@ test('受控审改转修权（grant-repair）、改过代码禁自证、公告�
     dataDir: env.dataDir,
     now: now + 20
   });
-  assert.equal(repairGrant.ok, true);
+  assert.equal(repairGrant.ok, false, '缺少真实成员退役证据时不能授权');
   const bpRep = readBlueprint(init2.blueprintPath);
-  assert.ok(bpRep.runtime.sliceEvidence.K.repairAuthorized.includes('reviewer-1'));
-  assert.equal(bpRep.runtime.attempts.some(a => a.mode === 'repair' && a.memberName === 'reviewer-1'), true);
+  assert.ok(!bpRep.runtime.sliceEvidence.K.repairAuthorized.includes('reviewer-1'));
+  assert.equal(bpRep.runtime.attempts.some(a => a.mode === 'repair'), false);
 });
 
 test('evaluateBlueprintEvidence：未杀 monitor/narrator/idle browser 允许 land，但未杀业务工程师或主规划写代码必拒', async () => {
@@ -887,7 +901,25 @@ test('evaluateBlueprintEvidence：未杀 monitor/narrator/idle browser 允许 la
   assert.match(unkilledBizFail.message, /未退役/);
 });
 
-test('v1 -> v2 安全迁移、不安全点拒绝、未知未来版本 Fail-Closed 与可恢复备份', (t) => {
+test('不能用查询和空成功验收，不能伪造 accepted 或反向登记 land', t => {
+  const env=createV2Env(); t.after(env.cleanup);
+  const ctx={...env,conversationId:'root-assert'};
+  for (const cmd of ['git status --short','git diff --stat','node -e "process.exit(0)"']) {
+    const input=makeKABSCDEBlueprint(); input.phases[0].stages.build.waves[0].slices[0].verifyCmd=cmd;
+    assert.equal(initBlueprint(input,ctx).ok,false);
+  }
+  const init=initBlueprint(makeKABSCDEBlueprint(),ctx);
+  const bp=init.blueprint;
+  const slice=bp.phases[0].stages.build.waves[0].slices[0];
+  slice.status='accepted';
+  bp.runtime.sliceEvidence.K={verifyPassed:true,reviewStatus:'passed',independenceLevel:'unorchestrated'};
+  assert.equal(getBlueprintSchedule(bp).accepted.length,0);
+  assert.equal(getBlueprintSchedule(bp).ready.some(s=>s.id==='A'),false);
+  writeFileSync(init.blueprintPath, JSON.stringify(bp));
+  assert.equal(advanceBlueprintStage({...ctx,phaseId:'P1',stage:'build',status:'completed'}).ok,false);
+});
+
+test('v1 -> v3 安全迁移、不安全点拒绝、未知未来版本 Fail-Closed 与可恢复备份', (t) => {
   const env = createV2Env();
   t.after(env.cleanup);
   const now = 1_796_240_000_000;
@@ -899,7 +931,7 @@ test('v1 -> v2 安全迁移、不安全点拒绝、未知未来版本 Fail-Close
   const v99Raw = JSON.stringify({ version: 99, id: 'future-bp', kind: 'engineering', phases: [] });
   writeFileSync(bpPath, v99Raw, 'utf8');
   assert.equal(readBlueprint(bpPath), null);
-  const m99 = migrateBlueprintV1ToV2({ workspaceRoot: env.workspaceRoot, conversationId: 'root-mig', dataDir: env.dataDir, now });
+  const m99 = migrateBlueprint({ workspaceRoot: env.workspaceRoot, conversationId: 'root-mig', dataDir: env.dataDir, now });
   assert.equal(m99.ok, false);
   assert.equal(m99.code, 'UNSUPPORTED_VERSION');
   assert.equal(readFileSync(bpPath, 'utf8'), v99Raw);
@@ -938,7 +970,7 @@ test('v1 -> v2 安全迁移、不安全点拒绝、未知未来版本 Fail-Close
     ]
   };
   writeFileSync(bpPath, JSON.stringify(v1InProg, null, 2), 'utf8');
-  const mBusy = migrateBlueprintV1ToV2({ workspaceRoot: env.workspaceRoot, conversationId: 'root-mig', dataDir: env.dataDir, now });
+  const mBusy = migrateBlueprint({ workspaceRoot: env.workspaceRoot, conversationId: 'root-mig', dataDir: env.dataDir, now });
   assert.equal(mBusy.ok, false);
   assert.equal(mBusy.code, 'UNSAFE_MIGRATION_POINT');
   assert.equal(JSON.parse(readFileSync(bpPath, 'utf8')).version, 1);
@@ -946,12 +978,20 @@ test('v1 -> v2 安全迁移、不安全点拒绝、未知未来版本 Fail-Close
   // 3) 安全点迁移：W1 已 completed（无 v2 证据）-> 降为 in_review + needs_confirmation，W2 自动补显式依赖 S1，且生成可恢复备份
   v1InProg.phases[0].stages.build.waves[0].slices[0].status = 'completed';
   writeFileSync(bpPath, JSON.stringify(v1InProg, null, 2), 'utf8');
-  const mOk = migrateBlueprintV1ToV2({ workspaceRoot: env.workspaceRoot, conversationId: 'root-mig', dataDir: env.dataDir, now });
-  assert.equal(mOk.ok, true);
+  env.addConv('root-mig');
+  const options = { ...env, conversationId: 'root-mig', now, mapping:{ orchestration:'swarm' } };
+  const preview = migrateBlueprint({ ...options, dryRun:true });
+  assert.deepEqual(preview.pending,['S1']);
+  assert.equal(JSON.parse(readFileSync(bpPath)).version,1);
+  const noMode = migrateBlueprint({...options,mapping:{}});
+  assert.equal(noMode.ok,false,'未指定且无法推断时不降级');
+  const mOk = migrateBlueprint(options);
+  assert.equal(mOk.ok, true, mOk.message);
   assert.equal(mOk.migrated, true);
   assert.ok(mOk.backupPath && existsSync(mOk.backupPath));
-  assert.equal(mOk.blueprint.version, 2);
+  assert.equal(mOk.blueprint.version, 3);
   assert.equal(mOk.blueprint.status, 'needs_confirmation');
+  assert.equal(mOk.blueprint.runtime.sliceEvidence.S1.verifyPassed,false);
   assert.equal(mOk.blueprint.phases[0].stages.build.waves[0].slices[0].status, 'in_review');
   assert.deepEqual(mOk.blueprint.phases[0].stages.build.waves[1].slices[0].dependsOn, ['S1']);
 });
@@ -995,7 +1035,7 @@ test('跨根接力可恢复工作集移交、代际递增保写锁、子成员�
 
   const fleet = readSessionFleet('root-r1', { dataDir: env.dataDir, appDataDir: env.appDataDir, forceRefresh: true, now: now + 30 });
   assert.equal(fleet.found, true);
-  assert.equal(fleet.blueprint.version, 2);
+  assert.equal(fleet.blueprint.version, 3);
   assert.equal(fleet.blueprint.coordinatorWriteLocked, true);
   assert.deepEqual(fleet.blueprint.activePhaseIds, ['P1', 'P2']);
   assert.equal(fleet.blueprint.scheduleSummary.inProgress.length, 2);
@@ -1021,23 +1061,17 @@ test('跨根接力可恢复工作集移交、代际递增保写锁、子成员�
   assert.equal(blockedHandoff.ok, false);
   assert.equal(blockedHandoff.code, 'BLUEPRINT_IN_PROGRESS');
 
-  // 模拟 K/S 已干净收口并冻结契约 K（无任何 in_progress 切片与活跃租约），且全部在途业务成员已退役
-  const bpBeforeRelay = readBlueprint(initRes.blueprintPath);
-  bpBeforeRelay.phases[0].stages.build.waves[0].slices[0].status = 'accepted';
-  bpBeforeRelay.phases[1].stages.build.waves[0].slices[0].status = 'accepted';
-  bpBeforeRelay.runtime.contracts.K = { status: 'frozen', producerSliceId: 'K', versionDigest: 'deadbeef1234', frozenAt: now + 50, checkedAt: now + 50, files: ['src/contract.js'], generation: 1 };
-  for (const att of bpBeforeRelay.runtime.attempts) {
-    att.status = 'handed_back';
-    att.endedAt = now + 50;
+  env.addConv('eng-other-conv', { agentName: 'eng-other', parentId: 'root-r1', killed:1 });
+  // K/S 交回待审而未通过：可移交，不能借此解锁任意依赖。
+  for (const sliceId of ['K','S']) {
+    const back = advanceBlueprintStage({...env, conversationId:'root-r1', sliceId, status:'in_review', now:now+50});
+    assert.ok(back.ok, back.message);
   }
-  writeFileSync(initRes.blueprintPath, JSON.stringify(bpBeforeRelay, null, 2), 'utf8');
-
-  // 核对可恢复工作集 Prompt 模板包含冻结契约、已验收切片与下一批全图就绪候选
   const relayState = readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json'));
   const promptText = buildRelayPrompt(relayState, { targetStage: relayState.stages[0], appDataDir: env.appDataDir });
   assert.match(promptText, /可恢复工作集/);
-  assert.match(promptText, /K@deadbeef/);
-  assert.match(promptText, /下一批全图就绪候选/);
+  assert.match(promptText, /待.*复核|待审/);
+  assert.doesNotMatch(promptText, /K@deadbeef/);
 
   const okHandoff = await executeRelayHandoff({
     workspaceRoot: env.workspaceRoot,
@@ -1050,7 +1084,14 @@ test('跨根接力可恢复工作集移交、代际递增保写锁、子成员�
     fetchImpl: mockFetch,
     sleepImpl: async () => {}
   });
-  assert.equal(okHandoff.ok, true, okHandoff.message);
+  assert.equal(okHandoff.code,'HANDOFF_PENDING',okHandoff.message);
+  for (const conversationId of ['root-r1','root-r2']) {
+    const pending = dispatchHookEvent('PreToolUse', {conversationId,workspacePaths:[env.workspaceRoot],lastUserInput:'#skip-plan',
+      toolCall:{name:'run_command',args:{CommandLine:'git commit -m bad'}}}, {...env,now:now+60});
+    assert.equal(pending.decision,'deny');
+  }
+  assert.equal(readBlueprint(initRes.blueprintPath).activeConversationId,'root-r1');
+  assert.equal(reconcileRelayOwnership({ conversationId:'root-r2',workspacePaths:[env.workspaceRoot] }, {...env, now:now+61}, {acknowledge:true}).role,'active');
   assert.equal(okHandoff.conversationId, 'root-r2');
 
   const bpAfterRelay = readBlueprint(initRes.blueprintPath);
@@ -1073,7 +1114,17 @@ test('跨根接力可恢复工作集移交、代际递增保写锁、子成员�
     toolCall: { id: 'old-e', name: 'edit_file', args: { Path: join(env.workspaceRoot, 'src/a.js') } }
   }, { ...env, now: now + 75 });
   assert.equal(oldRootEdit.decision, 'deny');
-  assert.match(oldRootEdit.reason, /主规划者代码写锁/);
+  assert.match(oldRootEdit.reason, /旧会话不得|主规划者代码写锁/);
+  const stop = () => dispatchHookEvent('Stop', {conversationId:'root-r1',workspacePaths:[env.workspaceRoot],terminationReason:'NO_TOOL_CALL'}, {...env, now:now+3000});
+  env.addConv('eng-k-old', {agentName:'eng-k',parentId:'root-r1',killed:1});
+  assert.deepEqual(stop(), {}, '旧根交棒后不因缺名称匹配的 reviewer 再次唤醒');
+  env.writeTranscript('root-r1', [
+    {type:'PLANNER_RESPONSE', created_at:new Date(now+1000).toISOString(), tool_calls:[{name:'edit_file',args:{Path:join(env.workspaceRoot,'src/contract.js')}}]},
+    {type:'GENERIC',status:'DONE',created_at:new Date(now+2000).toISOString(),content:'Edited src/contract.js'}
+  ]);
+  assert.deepEqual(stop(), {});
+  assert.equal(readBlueprint(initRes.blueprintPath).runtime.sliceEvidence.K.invalidated,true);
+  assert.deepEqual(stop(), {}, '迟到写入重复事件不重派');
 
   env.addConv('root-r2');
   const newRootEdit = dispatchHookEvent('PreToolUse', {
@@ -1120,13 +1171,13 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
                 dependsOn: [],
                 requires: [],
                 resources: [],
-                verifyCmd: 'node -e "process.exit(0)"'
+                verifyCmd: 'node --test test/contract.test.mjs'
               }]
             }]
           },
           review: { strategy: 'single', invariants: ['导出字段完整'] },
           verify: { mode: 'live', entryPoints: ['src/contract.js'], scenarios: ['契约验证'] },
-          land: { regressionCmd: 'node -e "process.exit(0)"', commitStrategy: 'P1 提交' }
+          land: { regressionCmd: 'node --test test/contract.test.mjs', commitStrategy: 'P1 提交' }
         }
       },
       {
@@ -1148,18 +1199,24 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
                 dependsOn: [],
                 requires: [],
                 resources: [],
-                verifyCmd: 'node -e "process.exit(0)"'
+                verifyCmd: 'node --test test/contract.test.mjs'
               }]
             }]
           },
           review: { strategy: 'single', invariants: ['无回归'] },
           verify: { mode: 'live', entryPoints: ['src/s.js'], scenarios: ['S 验证'] },
-          land: { regressionCmd: 'node -e "process.exit(0)"', commitStrategy: 'P2 提交' }
+          land: { regressionCmd: 'node --test test/contract.test.mjs', commitStrategy: 'P2 提交' }
         }
       }
     ]
   });
 
+  const {createHash} = await import('node:crypto');
+  raw.acceptanceCriteria = ['契约通过独立核验'];
+  raw.requirements = [{ id:'R1', criterionIndex:0, phaseId:'P1', sliceId:'K', source:'验收规范', scope:'local',
+    kind:'test', command:'node verify.mjs', environment:'isolated', reportPath:'reports/contract.json',
+    cases:[{id:'contract',assertions:['readback']}], requiresSignoff:true }];
+  writeFileSync(join(env.workspaceRoot,'.git/info/exclude'), 'reports/\n');
   env.addConv('root-e2e');
   const coordEntries = [
     { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: new Date(now + 1000).toISOString(), tool_calls: [] }
@@ -1253,7 +1310,7 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
     { type: 'GENERIC', status: 'DONE', created_at: new Date(now + 6900).toISOString(), content: 'Posted message.' }
   ]);
   coordEntries.push(
-    { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: new Date(now + 7000).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: 'node -e "process.exit(0)"' } }] },
+    { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: new Date(now + 7000).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: 'node --test test/contract.test.mjs' } }] },
     { type: 'GENERIC', status: 'DONE', created_at: new Date(now + 7100).toISOString(), content: 'Command exited with code 0.\n' }
   );
   env.writeTranscript('root-e2e', coordEntries);
@@ -1298,7 +1355,7 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
     { type: 'GENERIC', status: 'DONE', created_at: new Date(now + 8250).toISOString(), content: 'Posted message.' }
   ]);
   coordEntries.push(
-    { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: new Date(now + 8300).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: 'node -e "process.exit(0)"' } }] },
+    { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: new Date(now + 8300).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: 'node --test test/contract.test.mjs' } }] },
     { type: 'GENERIC', status: 'DONE', created_at: new Date(now + 8350).toISOString(), content: 'Command exited with code 0.\n' }
   );
   env.writeTranscript('root-e2e', coordEntries);
@@ -1331,7 +1388,8 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
     workspaceRoot: env.workspaceRoot, conversationId: 'root-e2e', lsAddress: '127.0.0.1:49999', csrfToken: 'tok',
     allowDirty: true, dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 9000, fetchImpl: mockFetch, sleepImpl: async () => {}
   });
-  assert.equal(handoff.ok, true, handoff.message);
+  assert.equal(handoff.code,'HANDOFF_PENDING',handoff.message);
+  assert.equal(reconcileRelayOwnership({conversationId:'root-e2e-2',workspacePaths:[env.workspaceRoot]}, {...env,now:now+9050}, {acknowledge:true}).role, 'active');
   env.addConv('root-e2e-2');
   const root2Entries = [
     { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: new Date(now + 9500).toISOString(), tool_calls: [] }
@@ -1367,10 +1425,25 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
   assert.equal(p1RevDone.ok, true, p1RevDone.message);
 
   root2Entries.push(
-    { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: new Date(now + 10_400).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: 'node -e "process.exit(0)"' } }] },
+    { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: new Date(now + 10_400).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: 'node --test test/contract.test.mjs' } }] },
     { type: 'GENERIC', status: 'DONE', created_at: new Date(now + 10_450).toISOString(), content: 'Command exited with code 0.\n' }
   );
   env.writeTranscript('root-e2e-2', root2Entries);
+  const verify = () => advanceBlueprintStage({...env,conversationId:'root-e2e-2',phaseId:'P1',stage:'verify',now:now+10499});
+  assert.match(verify().message, /R1.*未运行/);
+  const report = JSON.stringify({version:1,kind:'test',scope:'local',environment:'isolated',startedAt:now+10452,completedAt:now+10460,
+    cases:[{id:'contract',status:'passed',assertions:[{id:'readback',status:'passed'}]}]});
+  const reportDigest = createHash('sha256').update(report).digest('hex');
+  mkdirSync(join(env.workspaceRoot,'reports'));
+  writeFileSync(join(env.workspaceRoot,'reports/contract.json'),report);
+  root2Entries.push(
+    {type:'PLANNER_RESPONSE',model:'gemini-4-neon-xhigh',created_at:new Date(now+10451).toISOString(),tool_calls:[{name:'run_command',args:{Cwd:env.workspaceRoot,CommandLine:'node verify.mjs'}}]},
+    {type:'GENERIC',status:'DONE',created_at:new Date(now+10465).toISOString(),content:'Command exited with code 0.\nTG-ACCEPTANCE-V1 '+reportDigest});
+  env.writeTranscript('root-e2e-2',root2Entries);
+  assert.match(verify().message,/R1.*签认/);
+  root2Entries.push({type:'USER_INPUT',status:'DONE',created_at:new Date(now+10480).toISOString(),
+    content:'<USER_REQUEST>验收签认 R1 '+p1Digest+' '+reportDigest+'</USER_REQUEST>'});
+  env.writeTranscript('root-e2e-2',root2Entries);
   const p1VerDone = advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-e2e-2', phaseId: 'P1', stage: 'verify', status: 'completed', evidence: '契约实机验证通过', dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 10_500 });
   assert.equal(p1VerDone.ok, true, p1VerDone.message);
 
@@ -1380,6 +1453,10 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
 
   const p1LandDone = advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-e2e-2', phaseId: 'P1', stage: 'land', status: 'completed', dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 10_700 });
   assert.equal(p1LandDone.ok, true, p1LandDone.message);
+  assert.equal(p1LandDone.blueprint.runtime.phaseEvidence.P1.checks[0].evidence.reportDigest, reportDigest);
+  // 提交当前阶段并换 HEAD 后，完整重核仍须找到原候选，不得把新 HEAD 当作空基线。
+  execFileSync('git',['-C',env.workspaceRoot,'add','--','src/contract.js'], {stdio:'ignore'});
+  execFileSync('git',['-C',env.workspaceRoot,'commit','-qm','合流已验收契约'], {stdio:'ignore'});
 
   // 5) 最终阶段 P2 收口：若仓库存在超出全部蓝图阶段范围的游离改动（src/rogue.js）或 eng-s 未退役 -> 最终 land 必拒；清理并退役后通过！
   env.addConv('conv-eng-s', { agentName: 'eng-s', parentId: 'root-e2e-2', killed: 0, status: 'CASCADE_RUN_STATUS_IDLE' });
@@ -1394,7 +1471,7 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
     { type: 'GENERIC', status: 'DONE', created_at: new Date(now + 10_890).toISOString(), content: 'Posted message.' }
   ]);
   root2Entries.push(
-    { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: new Date(now + 10_900).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: 'node -e "process.exit(0)"' } }] },
+    { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: new Date(now + 10_900).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: 'node --test test/contract.test.mjs' } }] },
     { type: 'GENERIC', status: 'DONE', created_at: new Date(now + 10_910).toISOString(), content: 'Command exited with code 0.\n' }
   );
   env.writeTranscript('root-e2e-2', root2Entries);
@@ -1414,7 +1491,7 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
   const p2RevDone = advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-e2e-2', phaseId: 'P2', stage: 'review', status: 'completed', dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 11_100 });
   assert.equal(p2RevDone.ok, true, p2RevDone.message);
   root2Entries.push(
-    { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: new Date(now + 11_150).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: 'node -e "process.exit(0)"' } }] },
+    { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: new Date(now + 11_150).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: 'node --test test/contract.test.mjs' } }] },
     { type: 'GENERIC', status: 'DONE', created_at: new Date(now + 11_160).toISOString(), content: 'Command exited with code 0.\n' }
   );
   env.writeTranscript('root-e2e-2', root2Entries);
@@ -1437,6 +1514,11 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
   rmSync(join(env.workspaceRoot, 'src/rogue.js'));
   const p2LandDone = advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-e2e-2', phaseId: 'P2', stage: 'land', status: 'completed', dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 11_350 });
   assert.equal(p2LandDone.ok, true, p2LandDone.message);
+  const ctx = {...env,now:now+11400};
+  const confirm = () => inspectBlueprintDelivery({conversationId:'root-e2e-2',workspacePaths:[env.workspaceRoot]},ctx,'stop');
+  assert.equal(confirm()?.ok,true);
+  writeFileSync(join(env.workspaceRoot,'reports/contract.json'),report+' ');
+  assert.match(confirm().message,/R1.*变化/);
 });
 
 test('phase.requires 成环检测、跨阶段 landed 传递失效与 CLI confirm(--identity)/migrate(--app-data-dir)', async (t) => {
@@ -1461,10 +1543,10 @@ test('phase.requires 成环检测、跨阶段 landed 传递失效与 CLI confirm
         title: '阶段一',
         stages: {
           freeze: { sharedFiles: [], contracts: [] },
-          build: { waves: [{ id: 'W1', slices: [{ id: 'S1', kind: 'implementation', title: 'S1', owner: 'w1', tier: 'L2', writeScopes: ['src/1.js'], inputs: [], dependsOn: [], requires: [], resources: [], verifyCmd: 'node -e "0"' }] }] },
+          build: { waves: [{ id: 'W1', slices: [{ id: 'S1', kind: 'implementation', title: 'S1', owner: 'w1', tier: 'L2', writeScopes: ['src/1.js'], inputs: [], dependsOn: [], requires: [], resources: [], verifyCmd: 'node --test test/contract.test.mjs' }] }] },
           review: { strategy: 'single', invariants: ['ok'] },
           verify: { mode: 'live', entryPoints: ['src/1.js'], scenarios: ['ok'] },
-          land: { regressionCmd: 'node -e "0"', commitStrategy: 'ok' }
+          land: { regressionCmd: 'node --test test/contract.test.mjs', commitStrategy: 'ok' }
         }
       },
       {
@@ -1477,21 +1559,21 @@ test('phase.requires 成环检测、跨阶段 landed 传递失效与 CLI confirm
             waves: [{
               id: 'W1',
               slices: [
-                { id: 'S3', kind: 'implementation', title: 'S3', owner: 'w3', tier: 'L2', writeScopes: ['src/3.js'], inputs: [], dependsOn: [], requires: [], resources: [], verifyCmd: 'node -e "0"' },
-                { id: 'S4', kind: 'implementation', title: 'S4', owner: 'w4', tier: 'L2', writeScopes: ['src/4.js'], inputs: [], dependsOn: ['S3'], requires: [], resources: [], verifyCmd: 'node -e "0"' }
+                { id: 'S3', kind: 'implementation', title: 'S3', owner: 'w3', tier: 'L2', writeScopes: ['src/3.js'], inputs: [], dependsOn: [], requires: [], resources: [], verifyCmd: 'node --test test/contract.test.mjs' },
+                { id: 'S4', kind: 'implementation', title: 'S4', owner: 'w4', tier: 'L2', writeScopes: ['src/4.js'], inputs: [], dependsOn: ['S3'], requires: [], resources: [], verifyCmd: 'node --test test/contract.test.mjs' }
               ]
             }]
           },
           review: { strategy: 'single', invariants: ['ok'] },
           verify: { mode: 'live', entryPoints: ['src/3.js'], scenarios: ['ok'] },
-          land: { regressionCmd: 'node -e "0"', commitStrategy: 'ok' }
+          land: { regressionCmd: 'node --test test/contract.test.mjs', commitStrategy: 'ok' }
         }
       }
     ]
   });
   const initChain = initBlueprint(chainBp, { workspaceRoot: env.workspaceRoot, conversationId: 'root-chain', dataDir: env.dataDir, now });
   assert.equal(initChain.ok, true);
-  assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-chain', sliceId: 'S1', status: 'accepted', dataDir: env.dataDir, now: now + 10 }).ok, true);
+  assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-chain', sliceId: 'S1', status: 'accepted', dataDir: env.dataDir, now: now + 10 }).ok, false, '无快照和审查不得宣布通过');
   const invS1 = invalidateBlueprintTarget({ workspaceRoot: env.workspaceRoot, conversationId: 'root-chain', sliceId: 'S1', reason: 'S1 返工', dataDir: env.dataDir, now: now + 20 });
   assert.equal(invS1.ok, true);
   assert.deepEqual(invS1.impact.affectedSliceIds.slice().sort(), ['S3', 'S4']);
@@ -1572,7 +1654,7 @@ test('blueprint-cli v2 新增子命令端到端冒烟（init/status/resource/inv
 
   const rInit = await runCli(['init', '--workspace', env.workspaceRoot, '--conversation', 'cli-v2', '--file', inputPath, '--data-dir', env.dataDir]);
   assert.equal(rInit.code, 0);
-  assert.equal(rInit.json.blueprint.version, 2);
+  assert.equal(rInit.json.blueprint.version, 3);
 
   const rStatus = await runCli(['status', '--workspace', env.workspaceRoot, '--conversation', 'cli-v2', '--data-dir', env.dataDir]);
   assert.equal(rStatus.code, 0);

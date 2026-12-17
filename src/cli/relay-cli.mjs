@@ -5,7 +5,8 @@
  * - init           初始化 .tiangong/relay-state.json 并绑定当前会话
  * - status         查看当前接力状态、客观水位与换棒判定结果
  * - complete-stage 标记当前阶段完成并评估是否应当换棒
- * - handoff        安全门全检 -> CreateConversation 拉起下一棒 -> 核验 RUN_STATE_RUNNING 并落锁
+ * - handoff        通过安全门后按唯一票据拉起下一棒，工程等待接管回执
+ * - reconcile      核对原票据并由后继宿主会话确认，不新建会话
  * - stop           结束或硬停止当前接力链
  */
 
@@ -18,6 +19,7 @@ import {
   executeRelayHandoff,
   initRelayState,
   markRelayStageCompleted,
+  reconcileRelayOwnership,
   stopRelayChain
 } from '../core/relay.mjs';
 import { loadSettings } from '../core/settings.mjs';
@@ -219,7 +221,8 @@ function emitRelayOutput(payload, exitCode, { compact = false, outcome = '', tex
 function printUsage() {
   process.stdout.write([
     '天工（TianGong）多阶段自动接力 CLI',
-    '用法：node dist/relay-cli.mjs <init|status|complete-stage|handoff|stop> [选项]',
+    '用法：node dist/relay-cli.mjs <init|status|complete-stage|handoff|reconcile|stop> [选项]',
+    '工程接班：在已创建的后继宿主会话中运行 reconcile --workspace <原工作区> 确认；不接受冒用 --conversation。',
     '',
     '常用选项：',
     '  --workspace <路径>          项目根目录（默认当前目录）',
@@ -373,6 +376,21 @@ export async function runRelayCli(argv = process.argv.slice(2)) {
           nextStage: readiness.targetStage?.id || ''
         }
       });
+    }
+
+    if (command === 'reconcile') {
+      const hostId = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+      if (!hostId || conversationId !== hostId || statePath) {
+        const message = '请在原宿主会话执行 reconcile --workspace <原工作区>，不能替换会话身份或指定其他登记文件。';
+        return emitRelayOutput({ command, ok: false, message }, CLI_EXIT_CODES.NEEDS_DECISION,
+          { compact, textLines: [message], doneFields: { code: 'HOST_ID_REQUIRED' } });
+      }
+      const result = reconcileRelayOwnership({ conversationId, workspaceRoot, projectId: process.env.ANTIGRAVITY_PROJECT_ID },
+        { dataDir, appDataDir }, { acknowledge: true });
+      const ok = result.role === 'retired' || result.role === 'active';
+      const message = result.message || (ok ? `已核对工程调度权：${result.role}` : '未找到与当前会话匹配的工程交接票据。');
+      return emitRelayOutput({ command, ok, ...result, message }, ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.NEEDS_DECISION,
+        { compact, textLines: [message], doneFields: { role: result.role, successorId: result.successorId || '' } });
     }
 
     if (command === 'handoff') {

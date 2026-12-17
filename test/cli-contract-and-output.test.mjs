@@ -21,6 +21,7 @@ import {
   formatDevServerLogsResult
 } from '../src/mcp/server.mjs';
 import { formatUiAuditFindings } from '../src/core/ui-static-audit.mjs';
+import { createBlueprintProof } from './helpers/blueprint-proof.mjs';
 import { runBlueprintCli } from '../src/cli/blueprint-cli.mjs';
 import { runRelayCli } from '../src/cli/relay-cli.mjs';
 import { runUiAuditCli } from '../src/cli/ui-audit-cli.mjs';
@@ -337,11 +338,14 @@ test('blueprint-cli & relay-cli: 分层退出码 0/1/2/3/4、内联 --json+--tex
       }
     ]
   };
+  const appDataDir = join(root, 'ag');
+  mkdirSync(appDataDir);
+  const identity = ['--conversation','cli-root','--app-data-dir',appDataDir];
   const bpNeedConfirm = await captureStdout(() => runBlueprintCli([
     'init',
     '--workspace', ws,
     '--data-dir', dataDir,
-    '--json', JSON.stringify(gapBp),
+    ...identity, '--json', JSON.stringify(gapBp),
     '--text'
   ]));
   assert.equal(bpNeedConfirm.code, CLI_EXIT_CODES.NEEDS_DECISION);
@@ -350,16 +354,16 @@ test('blueprint-cli & relay-cli: 分层退出码 0/1/2/3/4、内联 --json+--tex
 
   // 未批准前直接 advance -> exit 4 (NEEDS_DECISION)
   const bpUnapprovedAdv = await captureStdout(() => runBlueprintCli([
-    'advance', '--workspace', ws, '--data-dir', dataDir, '--phase', 'P1', '--stage', 'build', '--status', 'completed'
+    'advance', ...identity, '--workspace', ws, '--data-dir', dataDir, '--phase', 'P1', '--stage', 'build', '--status', 'completed'
   ]));
   assert.equal(bpUnapprovedAdv.code, CLI_EXIT_CODES.NEEDS_DECISION);
   assert.equal(JSON.parse(bpUnapprovedAdv.stdout).code, 'BLUEPRINT_NOT_EXECUTABLE');
 
   // 批准后推进非法阶段名 -> exit 2 (USAGE)
-  const bpApprove = await captureStdout(() => runBlueprintCli(['approve', '--workspace', ws, '--data-dir', dataDir]));
+  const bpApprove = await captureStdout(() => runBlueprintCli(['approve', ...identity, '--workspace', ws, '--data-dir', dataDir]));
   assert.equal(bpApprove.code, CLI_EXIT_CODES.OK);
   const bpBadStage = await captureStdout(() => runBlueprintCli([
-    'advance', '--workspace', ws, '--data-dir', dataDir, '--phase', 'P1', '--stage', 'bogus'
+    'advance', ...identity, '--workspace', ws, '--data-dir', dataDir, '--phase', 'P1', '--stage', 'bogus'
   ]));
   assert.equal(bpBadStage.code, CLI_EXIT_CODES.USAGE);
 
@@ -378,15 +382,21 @@ test('blueprint-cli & relay-cli: 分层退出码 0/1/2/3/4、内联 --json+--tex
   assert.equal(relayUnknown.code, CLI_EXIT_CODES.USAGE);
   assert.match(relayUnknown.stdout, /tg-done cli=relay cmd=badcmd ok=false exit=2 outcome=usage/);
 
+  // 普通接力使用独立工作区，不能反向接管绑定的实施工程。
+  const ordinary = join(root,'ordinary');
+  mkdirSync(ordinary);
+  execFileSync('git',['-C',ordinary,'init','-q','-b','main']);
+  execFileSync('git',['-C',ordinary,'-c','user.email=test@example.com','-c','user.name=Tester','commit','--allow-empty','-qm','init']);
+  writeFileSync(join(ordinary,'dirty.js'),'const dirty = 1;');
   initRelayState({
-    workspaceRoot: ws,
+    workspaceRoot: ordinary,
     projectTitle: '接力退出码验证',
     stages: ['P1:一', 'P2:二'],
     conversationId: 'c-relay-exit',
     dataDir
   });
   const relayDirty = await captureStdout(() => runRelayCli([
-    'handoff', '--workspace', ws, '--conversation', 'c-relay-exit', '--data-dir', dataDir, '--text'
+    'handoff', '--workspace', ordinary, '--conversation', 'c-relay-exit', '--data-dir', dataDir, '--text'
   ]));
   assert.equal(relayDirty.code, CLI_EXIT_CODES.NEEDS_DECISION);
   assert.match(relayDirty.stdout, /\[安全门拦截 · 禁止盲目重试\] DIRTY_WORKTREE/);
@@ -412,8 +422,11 @@ test('blueprint-cli & relay-cli: 分层退出码 0/1/2/3/4、内联 --json+--tex
   assert.equal(JSON.parse(bpJsonForce.stdout).command, 'status');
 
   // --clean-zero=0 必须严格落盘 cleanZero: false（不得反转为 true）
+  rmSync(join(ws,'src','outside'),{recursive:true});
+  const proof = createBlueprintProof({workspaceRoot:ws,conversationId:'cli-root',dataDir,appDataDir,now:Date.now()-100});
+  proof.accept('S1');
   const bpCleanZeroFalse = await captureStdout(() => runBlueprintCli([
-    'advance', '--workspace', ws, '--data-dir', dataDir, '--phase', 'P1', '--stage', 'review', '--status', 'in_progress', '--rounds', '2', '--clean-zero=0'
+    'advance', ...identity, '--workspace', ws, '--data-dir', dataDir, '--phase', 'P1', '--stage', 'review', '--status', 'in_progress', '--rounds', '2', '--clean-zero=0'
   ]));
   assert.equal(bpCleanZeroFalse.code, CLI_EXIT_CODES.OK);
   assert.equal(JSON.parse(bpCleanZeroFalse.stdout).phase.stages.review.cleanZero, false);

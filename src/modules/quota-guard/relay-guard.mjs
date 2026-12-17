@@ -13,6 +13,7 @@ import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { isSwarmSystemRoleName } from '../../core/antigravity-db.mjs';
+import { currentEngineering, openingReadHint } from './engineering-ownership.mjs';
 import { getActiveBlueprintPhase, getBlueprintSchedule, readBlueprint, resolveBlueprintPath } from '../../core/blueprint.mjs';
 import { isV2Blueprint } from '../../core/blueprint-graph.mjs';
 import { appendEvent } from '../../core/events.mjs';
@@ -136,7 +137,16 @@ export function evaluateRelayPreInvocation(payload, ctx, { getHierarchy } = {}) 
     now,
     includeQuotaCheck: true
   });
-  if (!evalRes.active || !evalRes.shouldRelay) return null;
+  if (!evalRes.active) return null;
+  if (!evalRes.shouldRelay) {
+    if (evalRes.blockedBy === 'blueprint_in_progress' && !evalRes.metrics?.activeBusinessWorkers?.length) {
+      try {
+        const hint = openingReadHint(currentEngineering(payload, ctx), payload, ctx, evalRes.metrics?.ctxTokens);
+        if (hint) return { injectSteps: [{ systemMessage: { systemMessage: hint } }] };
+      } catch { /* 宿主记录不完整不影响正常执行。 */ }
+    }
+    return null;
+  }
 
   if (typeof getHierarchy === 'function') {
     const hierarchy = getHierarchy();
@@ -178,7 +188,7 @@ export function evaluateRelayPreInvocation(payload, ctx, { getHierarchy } = {}) 
 /**
  * Stop 防忘拉兜底门禁：满足换棒条件却未拉起下一棒即准备退出时，拦截一次促其执行 handoff
  */
-export function evaluateRelayStopGate(payload, ctx, { getHierarchy } = {}) {
+export function evaluateRelayStopGate(payload, ctx, { getHierarchy, onBoundary } = {}) {
   const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = ctx;
   const sr = settings?.modules?.quotaGuard?.sessionRelay;
   if (!sr?.enabled) return null;
@@ -219,6 +229,7 @@ export function evaluateRelayStopGate(payload, ctx, { getHierarchy } = {}) {
     if (hierarchy?.self?.isChild) return null;
   }
 
+  onBoundary?.();
   // 三重防死循环第 3 重：按棒次与目标阶段持久化去重，每棒最多兜底拦截 1 次
   const stageKey = evalRes.targetStage?.id || 'stage';
   const dedupeKey = `${conversationId}::relayStopGate::${evalRes.metrics.hopCount}::${stageKey}`;
@@ -251,7 +262,7 @@ export function evaluateRelayStopGate(payload, ctx, { getHierarchy } = {}) {
  * - 放行当前仍有在途业务 worker 的同波派工（避免半波中断）
  * - 逃生口：#skip-relay
  */
-export function evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy } = {}) {
+export function evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy, dispatchMode = '' } = {}) {
   const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = ctx;
   const sr = settings?.modules?.quotaGuard?.sessionRelay;
   if (!sr?.enabled) return null;
@@ -263,7 +274,11 @@ export function evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy
   if (hasEscapeHatch(lastUserInput, '#skip-relay')) return null;
 
   const workerName = String(args?.name || '').trim();
-  if (areAllWindDownOrReviewWorkers(args)) return null;
+  // 工程任务必须先通过蓝图范围与角色检查，不能靠名字中含 review/fix 获得实施授权。
+  if (dispatchMode === 'repair') return null;
+  if (!dispatchMode && areAllWindDownOrReviewWorkers(args)) return null;
+  if (!dispatchMode && !args.tasks?.length && Number(args.n ?? 1) === 1 && !args.writeScopes && !args.files &&
+      /^\[readonly\]\s*\r?\nTG-TASK (?:review|final|visual|verify) [\w.-]+(?:\s|$)/.test(args.brief || '')) return null;
 
   const { workspacePaths, workspaceRoot: workspaceHint } = extractPayloadWorkspaceHints(payload);
   const binding = getRelayBinding(conversationId, { dataDir, now });

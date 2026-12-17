@@ -53,7 +53,7 @@ function checkPath(name) {
       name.split('/').some(part => !part || part === '.' || part === '..' || /^\.git$/i.test(part))) throw new Error();
 }
 
-function manifest(git, { collectTracked = false } = {}) {
+function manifest(git, { collectTracked = false, baseHead = '' } = {}) {
   const paths = new Set();
   const required = new Set();
   const changed = new Set();
@@ -103,6 +103,24 @@ function manifest(git, { collectTracked = false } = {}) {
     entryByPath.set(name, row);
     paths.add(name);
     changed.add(name);
+  }
+  // 强制工程相对开工前的提交跟踪差异。纯暂存、提交或跨棒不改变已核实的内容；
+  // 索引与工作树同时变化时仍保留两层差异，不能用磁盘内容掩盖将提交的另一个版本。
+  if (baseHead && baseHead !== '(initial)') {
+    if (!OID.test(baseHead) || !head) throw new Error();
+    if (head !== baseHead) {
+      git('merge-base', '--is-ancestor', baseHead, head);
+      for (const name of git('diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--name-only', '-z', baseHead, head, '--')) {
+        if (!RUNTIME.has(name)) { changed.add(name); paths.add(name); }
+      }
+    }
+    entries.length = 0;
+    for (const name of [...changed].sort()) {
+      const row = entryByPath.get(name);
+      const item = row && /^1 [AMD][AMD] /.test(row) ? row : name;
+      entryByPath.set(name, item);
+      entries.push(item);
+    }
   }
   if (!head || paths.size > MAX_PATHS) throw new Error();
   for (const path of paths) checkPath(path);
@@ -212,6 +230,7 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
   commands = [],
   approvalHash = '',
   coverageRequirements = [],
+  baseHead = '',
   match
 } = {}) {
   try {
@@ -231,7 +250,7 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
     if (mustFallbackFull) {
       const full = captureBlueprintSnapshot(workspaceRoot, {
         environment: createHash('sha256').update(JSON.stringify([environment, approvalHash, coverageRequirements])).digest('hex'),
-        commands
+        commands, baseHead
       });
       if (!full.ok) return full;
       return {
@@ -247,14 +266,14 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
     const root = resolve(workspaceRoot);
     const deadline = Date.now() + 5000;
     const git = gitReader(root, deadline);
-    const rawFirst = manifest(git, { collectTracked: true });
+    const rawFirst = manifest(git, { collectTracked: true, baseHead });
     const first = buildScopedManifestSlice(rawFirst, match, allMatchers);
     if (first.paths.length > MAX_PATHS) throw new Error();
     for (const [name] of first.paths) checkPath(name);
 
     const hash = createHash('sha256');
     hash.update(JSON.stringify([
-      first.head,
+      baseHead || first.head,
       first.relevantEntries,
       first.lockEntries,
       approvalHash,
@@ -287,7 +306,7 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
       revisions.set(name, createHash('sha256').update(record).digest('hex'));
     }
 
-    const rawSecond = manifest(git, { collectTracked: true });
+    const rawSecond = manifest(git, { collectTracked: true, baseHead });
     const second = buildScopedManifestSlice(rawSecond, match, allMatchers);
     if (JSON.stringify([second.head, second.relevantEntries, second.lockEntries, second.relevantTracked]) !==
         JSON.stringify([first.head, first.relevantEntries, first.lockEntries, first.relevantTracked])) {
@@ -300,7 +319,7 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
     }
 
     if (first.head !== '(initial)') {
-      for (const row of git('diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', 'HEAD', '--')) {
+      for (const row of git('diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', baseHead || 'HEAD', '--')) {
         const [added, removed, file] = row.split('\t');
         if (lineCounts.has(file)) lineCounts.set(file, added === '-' ? 501 : Math.max(0, Number(added) - Number(removed)));
       }
@@ -309,21 +328,38 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
     const writeMatchers = [...new Set([...cleanScopes, ...cleanContracts])];
     const inputMatchers = [...new Set([...cleanInputs, ...cleanContracts])];
     const scopedFiles = first.relevantChanged.filter((name) => writeMatchers.length === 0 || match(name, writeMatchers));
-    const inputVersions = {};
+    const inputVersions = new Map();
+    const dependencies = [];
+    const reviewVersions = new Map();
     for (const [name, rev] of revisions.entries()) {
-      if (inputMatchers.length > 0 && match(name, inputMatchers)) {
-        inputVersions[name] = rev;
-      }
+      const input = inputMatchers.length > 0 && match(name, inputMatchers);
+      if (input) inputVersions.set(name, rev);
+      if (input || LOCK.test(name)) dependencies.push(name);
+      // 读回磁盘文件无法证明暂存区的另一版。逐文件比较须包含与局部摘要相同的 Git 层次。
+      const entry = rawFirst.entryByPath.get(name);
+      reviewVersions.set(name, entry ? createHash('sha256').update(JSON.stringify([rev, entry])).digest('hex') : rev);
     }
     const scopedDigest = hash.digest('hex');
+    const targets = new Set(scopedFiles);
     return {
-      ok: true,
+      ok: true, head: first.head,
       digest: scopedDigest,
       scopedDigest,
       files: first.relevantChanged,
       scopedFiles,
       versions: Object.fromEntries(revisions.entries()),
-      inputVersions,
+      inputVersions: Object.fromEntries(inputVersions),
+      review: {
+        dependencies,
+        context: createHash('sha256').update(JSON.stringify([
+          baseHead || first.head, environment, commands, approvalHash, coverageRequirements,
+          cleanScopes, cleanInputs, cleanContracts, dependencies.map(name => reviewVersions.get(name)),
+          [...reviewVersions].filter(([name]) => !targets.has(name))
+        ])).digest('hex'),
+        versions: Object.fromEntries(scopedFiles.map(name => [name, reviewVersions.get(name)])),
+        complete: !first.relevantEntries.some(entry => /^1 [AMD][AMD] /.test(entry)) &&
+          inputMatchers.every(scope => dependencies.some(name => match(name, [scope])))
+      },
       unrelatedChangedFiles: first.unrelatedChanged,
       lineCounts: Object.fromEntries(lineCounts.entries()),
       isFullFallback: false
@@ -333,7 +369,7 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
   }
 }
 
-export function captureBlueprintSnapshot(workspaceRoot, { environment = '', commands = [] } = {}) {
+export function captureBlueprintSnapshot(workspaceRoot, { environment = '', commands = [], baseHead = '' } = {}) {
   try {
     if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim() || !isAbsolute(workspaceRoot) ||
         typeof environment !== 'string' || !Array.isArray(commands) || commands.some(cmd => typeof cmd !== 'string')) {
@@ -342,9 +378,9 @@ export function captureBlueprintSnapshot(workspaceRoot, { environment = '', comm
     const root = resolve(workspaceRoot);
     const deadline = Date.now() + 5000;
     const git = gitReader(root, deadline);
-    const first = manifest(git);
+    const first = manifest(git, { baseHead });
     const hash = createHash('sha256');
-    hash.update(JSON.stringify([first.head, first.entries, environment, commands]));
+    hash.update(JSON.stringify([baseHead || first.head, first.entries, environment, commands]));
     const buffer = Buffer.allocUnsafe(64 * 1024);
     let bytes = 0;
     const stamps = new Map();
@@ -365,7 +401,7 @@ export function captureBlueprintSnapshot(workspaceRoot, { environment = '', comm
       hash.update(record);
       revisions.push(createHash('sha256').update(record).digest('hex'));
     }
-    const second = manifest(git);
+    const second = manifest(git, { baseHead });
     if (JSON.stringify([second.head, second.entries, second.paths, second.files]) !==
         JSON.stringify([first.head, first.entries, first.paths, first.files])) throw new Error();
     for (const [path, expected] of stamps) {
@@ -373,13 +409,13 @@ export function captureBlueprintSnapshot(workspaceRoot, { environment = '', comm
     }
     // 有基线时按 Git 增量计数；新文件、二进制和初始仓库采用保守上界，不放过应终审的大波次。
     if (first.head !== '(initial)') {
-      for (const row of git('diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', 'HEAD', '--')) {
+      for (const row of git('diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', baseHead || 'HEAD', '--')) {
         const [added, removed, file] = row.split('\t');
         if (lineCounts.has(file)) lineCounts.set(file, added === '-' ? 501 : Math.max(0, Number(added) - Number(removed)));
       }
     }
     const versions = Object.fromEntries(first.paths.map(([name], i) => [name, revisions[i]]));
-    return { ok: true, digest: hash.digest('hex'), files: first.files, versions, lineCounts: Object.fromEntries(lineCounts) };
+    return { ok: true, head: first.head, digest: hash.digest('hex'), files: first.files, versions, lineCounts: Object.fromEntries(lineCounts) };
   } catch {
     // 不回传异常正文：Git、系统错误和路径都可能夹带敏感输入。
     return { ok: false, reason: '无法取得完整、稳定的 Git 工作树证据，请重新核验' };

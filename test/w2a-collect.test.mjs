@@ -79,7 +79,8 @@ test('Stop 三种 continue 全采，静默与无关 continue 不采，轮转和�
 function blueprint(f, status = 'pending') {
   const path = join(f.workspaceRoot, BLUEPRINT_REL_PATH);
   writeBlueprint(path, {
-    id: 'bp-sample', workspaceRoot: f.workspaceRoot, status: 'executing', createdAt: now - 1000, updatedAt: now,
+    // 只读调研的真实降级记录，不借旧工程的 completed 标记绕过核验。
+    kind: 'research', id: 'bp-sample', workspaceRoot: f.workspaceRoot, status: 'executing', createdAt: now - 1000, updatedAt: now,
     activeConversationId: cid, envCheck: { degradationPlan: '缺少数据库 ' + secret },
     phases: [
       { id: 'A', stages: { verify: { mode: 'degraded', status, degradedReason: '缺少真机设备 ' + secret } } },

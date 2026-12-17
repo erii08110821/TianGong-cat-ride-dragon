@@ -59,7 +59,8 @@ function fixture(t) {
         id, stages: { verify: { mode: 'degraded', status, degradedReason: '缺少数据库' } }
       });
       writeBlueprint(join(a, BLUEPRINT_REL_PATH), {
-        id: 'scope', workspaceRoot: a, activeConversationId: cid, status: 'executing', createdAt: now - 800,
+        // 只读调研的降级事件也须校验宿主工作区；不能用旧工程手填验收模拟采集。
+        kind: 'research', id: 'scope', workspaceRoot: a, activeConversationId: cid, status: 'executing', createdAt: now - 800,
         phases: [stage('one', 'pending'), stage('two', 'completed')]
       });
       assert.ok(advanceBlueprintStage({

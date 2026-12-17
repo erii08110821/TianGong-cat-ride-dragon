@@ -15,6 +15,7 @@ import { readRoutingStats } from '../src/core/routing-stats.mjs';
 import { markStateKey } from '../src/core/state.mjs';
 import { initBlueprint } from '../src/core/blueprint.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
+import { createBlueprintProof } from './helpers/blueprint-proof.mjs';
 
 function createFixtureEnv() {
   const root = mkdtempSync(join(tmpdir(), 'tg-hooks-'));
@@ -2600,7 +2601,7 @@ test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、�
     const wsSwarmUi = join(env.root, 'ws-swarm-ui');
     mkdirSync(wsSwarmUi, { recursive: true });
     const convSwarmUi = 'c-uc-swarm-bp';
-    initBlueprint({
+    const uiPlan = {
       kind: 'engineering',
       projectTitle: '前端改造工程',
       goal: '重构列表组件',
@@ -2620,7 +2621,8 @@ test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、�
           land: { regressionCmd: 'npm test' }
         }
       }]
-    }, { workspaceRoot: wsSwarmUi, conversationId: convSwarmUi, dataDir: env.dataDir, now: now + 900 });
+    };
+    assert.ok(initBlueprint(uiPlan, { workspaceRoot: wsSwarmUi, conversationId: convSwarmUi, dataDir: env.dataDir, now: now + 900 }).ok);
 
     const swarmUiOut = dispatchHookEvent('PreInvocation', {
       conversationId: convSwarmUi,
@@ -2636,31 +2638,13 @@ test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、�
 
     // 8.1) M3：4% 低配额保护区下，通道 A 注入 Swarm 配表但不得附带 ui-craft 路径提示
     const convSwarmUiLowQ = 'c-uc-swarm-bp-lowq4';
-    initBlueprint({
-      kind: 'engineering',
-      projectTitle: '前端改造工程',
-      goal: '重构列表组件',
-      envCheck: { checked: true, available: ['node'] },
-      phases: [{
-        id: 'P1',
-        title: '界面切片',
-        stages: {
-          build: {
-            waves: [{
-              id: 'W1',
-              slices: [{ id: 'W1-S1', owner: 'ui-worker', writeScopes: ['src/components/Panel.vue'], verifyCmd: 'npm test' }]
-            }]
-          },
-          review: { invariants: ['无回归'] },
-          verify: { mode: 'live', entryPoints: ['web'], scenarios: ['打开面板'] },
-          land: { regressionCmd: 'npm test' }
-        }
-      }]
-    }, { workspaceRoot: wsSwarmUi, conversationId: convSwarmUiLowQ, dataDir: env.dataDir, now: now + 920 });
+    const wsSwarmUiLowQ = join(env.root, 'ws-swarm-ui-lowq');
+    mkdirSync(wsSwarmUiLowQ, { recursive: true });
+    assert.ok(initBlueprint(uiPlan, { workspaceRoot: wsSwarmUiLowQ, conversationId: convSwarmUiLowQ, dataDir: env.dataDir, now: now + 920 }).ok);
     env.setQuota({ fiveHourPct: 4.0, weeklyPct: 80, fiveHourReset: now + 3600_000, now: now + 930 });
     const swarmUiLowQOut = dispatchHookEvent('PreInvocation', {
       conversationId: convSwarmUiLowQ,
-      workspacePaths: [wsSwarmUi],
+      workspacePaths: [wsSwarmUiLowQ],
       invocationNum: 0,
       lastUserInput: '/swarm 优化前端弹窗样式'
     }, { ...env, now: now + 930 });
@@ -3005,7 +2989,7 @@ test('Stop 门禁 1 回归: final-auditor 识别、防业务 audit 词误放行�
     }, { ...env, now: now + 1000 });
     assert.equal(resAuditBiz.decision, 'continue', '含 audit/preview/review-ui/fixer 的业务实施员绝不能被误判为审查员跳过门禁');
 
-    // 3) 已 close 为 completed 且全部阶段 review 已 completed 的本会话蓝图，即使末位 worker 为 fixer 也应豁免 Gate 1
+    // 3) 旧工程只手填全阶段 completed，不能替代本批末位 fixer 的独立复审。
     const wsClosedOk = join(env.root, 'ws-bp-closed-ok');
     mkdirSync(join(wsClosedOk, '.tiangong'), { recursive: true });
     const convBpClosedOk = 'c-stop-bp-closed-ok';
@@ -3038,7 +3022,7 @@ test('Stop 门禁 1 回归: final-auditor 识别、防业务 audit 词误放行�
       executionNum: 0,
       lastUserInput: '收尾'
     }, { ...env, now: now + 2000 });
-    assert.deepEqual(resBpClosedOk, {}, '已正式 close 且全阶段完成 review 的蓝图应豁免 Gate 1');
+    assert.equal(resBpClosedOk.decision, 'continue', '历史完成标记不能用作审查豁免');
 
     // 4) 反向对照：蓝图 status=completed 但存在 review=pending（未审强关）严禁豁免，必须拦截提醒
     const wsClosedSkip = join(env.root, 'ws-bp-closed-unreviewed');
@@ -3074,6 +3058,39 @@ test('Stop 门禁 1 回归: final-auditor 识别、防业务 audit 词误放行�
       lastUserInput: '收尾'
     }, { ...env, now: now + 3000 });
     assert.equal(resBpClosedSkip.decision, 'continue', '未完成 review 即强制 close 的蓝图绝不可绕过 Gate 1');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Stop 已核验工程：同一候选的末位 fixer 退役较晚也不触发普通成员名门禁', () => {
+  const env = createFixtureEnv();
+  const now = Date.now();
+  try {
+    const workspaceRoot = join(env.root, 'ws-bp-verified');
+    const conversationId = 'c-stop-bp-verified';
+    mkdirSync(workspaceRoot);
+    const proof = createBlueprintProof({ ...env, workspaceRoot, conversationId, now: now + 4000 });
+    const started = initBlueprint({
+      kind: 'engineering', goal: '核实收尾豁免', envCheck: { checked: true },
+      phases: [{ id: 'P1', stages: {
+        build: { waves: [{ id: 'W1', slices: [{ id: 'S1', owner: 'fixer-final', writeScopes: ['src/a.mjs'], verifyCmd: 'npm test' }] }] },
+        review: { invariants: ['导出值正确'] }, verify: { entryPoints: ['cli'] }, land: { regressionCmd: 'npm test' }
+      } }]
+    }, proof.opts());
+    assert.equal(started.ok, true, JSON.stringify(started.validation));
+    assert.equal(proof.land('P1').blueprintStatus, 'completed');
+    const db = new DatabaseSync(join(env.appDataDir, 'conversation_summaries.db'));
+    try {
+      const changed = db.prepare('UPDATE conversation_summaries SET last_modified_time=? WHERE parent_conversation_id=? AND agent_name=?')
+        .run(new Date(now + 5000).toISOString(), conversationId, 'fixer-final');
+      assert.equal(changed.changes, 1);
+    } finally { db.close(); }
+    const resVerified = dispatchHookEvent('Stop', {
+      conversationId, workspacePaths: [workspaceRoot], terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true, continuationActive: false, executionNum: 0, lastUserInput: '收尾'
+    }, { ...env, now: now + 6000 });
+    assert.deepEqual(resVerified, {}, '有真实凭据的 completed 工程不应重复唤起补审');
   } finally {
     env.cleanup();
   }

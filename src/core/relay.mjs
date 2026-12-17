@@ -6,13 +6,19 @@
  * 2. 客观水位评估：直接读取 Antigravity 本地 SQLite（ctxTokens/idle）、transcript.jsonl（增量 CHECKPOINT 计数）
  *    与 members.json（业务 worker 计数），按质量优先的可配置阈值输出精确决策
  * 3. 确定性拉起执行：校验单调防重锁、配额、工作树、在途 worker 后调用 ConversationService/CreateConversation，
- *    回查 GetConversation 确认 RUN_STATE_RUNNING 后落盘交棒并自动绑定下一棒会话
+ *    普通接力回查宿主运行态；工程接力必须取得后继接管回执，不能凭运行态改变调度权
  */
 
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import { dirname, join, relative, resolve } from 'node:path';
+import { recoveryBrief } from './engineering-brief.mjs';
+import { getBlueprintSchedule } from './blueprint.mjs';
+import {
+  findIssuedHandoff, isEngineeringRelay, reconcileRelayOwnership, recordTransferTarget, relayBoundary,
+  reserveTransfer, transferWorkset
+} from './relay-transfer.mjs';
+export { reconcileRelayOwnership };
 import { execFileSync } from 'node:child_process';
 import { readFileSyncWithRetry } from './atomic-fs.mjs';
 import { cleanPlanRecord, readPlanJson, requirePlanTarget, withPlanFileLock } from './plan-file.mjs';
@@ -21,12 +27,11 @@ import { detectCredentialLabel, redactCredentialText } from './privacy-redact.mj
 import {
   getAntigravityRoot,
   isSwarmSystemRoleName,
-  readConversationSummaries,
   readLatestGeneration,
   readQuotaSamples
 } from './antigravity-db.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
-import { evaluateBlueprintSchedule, isV2Blueprint } from './blueprint-graph.mjs';
+import { hasLandedPhase, isV2Blueprint } from './blueprint-graph.mjs';
 import { appendEvent } from './events.mjs';
 import { loadSettings } from './settings.mjs';
 import { getStateKey, markStateKey } from './state.mjs';
@@ -198,7 +203,11 @@ export function sanitizeRelayState(raw) {
         stageId: String(h.stageId || '').trim(),
         baselineCommit: String(h.baselineCommit || '').trim(),
         model: String(h.model || '').trim(),
-        spawnedAt: Number(h.spawnedAt || 0) || 0
+        spawnedAt: Number(h.spawnedAt || 0) || 0,
+        ...(h.handoffAt ? {
+          handoffAt: Number(h.handoffAt), blueprintId: String(h.blueprintId || ''), createdAt: Number(h.createdAt),
+          sourceGeneration: Number(h.sourceGeneration), workset: String(h.workset || ''), ticketStamp: String(h.ticketStamp || '')
+        } : {})
       }))
     : [];
   const mode = String(raw.mode || 'swarm').trim().toLowerCase() === 'single' ? 'single' : 'swarm';
@@ -226,7 +235,8 @@ export function sanitizeRelayState(raw) {
       stageId: String(raw.pendingHandoff.stageId || ''),
       fingerprint: String(raw.pendingHandoff.fingerprint || ''),
       toConversationId: String(raw.pendingHandoff.toConversationId || ''),
-      at: Number(raw.pendingHandoff.at || 0)
+      at: Number(raw.pendingHandoff.at || 0),
+      ...(raw.pendingHandoff.transfer ? { transfer: raw.pendingHandoff.transfer } : {})
     } } : {}),
     hardStopped: Boolean(raw.hardStopped),
     hardStopReason: String(raw.hardStopReason || '').trim(),
@@ -289,6 +299,14 @@ export function initRelayState({
   const resolvedWorkspace = resolve(requirePlanTarget(workspaceRoot || process.cwd()));
   requirePlanTarget(statePath);
   const targetStatePath = statePath ? resolve(statePath) : getWorkspaceRelayStatePath(resolvedWorkspace);
+  const prior = readRelayState(targetStatePath);
+  if (prior) {
+    const plan = readPlanJson(getRepoTiangongPath(resolvedWorkspace, 'blueprint'));
+    if (plan?.relay?.linked && isEngineeringRelay(plan, prior, { dataDir, now }) &&
+        !['completed', 'abandoned'].includes(plan.status)) {
+      throw new Error('工程已有接力登记，请在原目标对账，不能用 init 重建或抢占。');
+    }
+  }
   const normalizedStages = stages.map(normalizeStageItem).filter(Boolean);
   if (normalizedStages.length === 0) {
     throw new Error('初始化接力计划至少需要 1 个阶段（--stages）');
@@ -357,20 +375,13 @@ export function markRelayStageCompleted({
     throw new Error('未找到接力状态文件 .tiangong/relay-state.json');
   }
 
-  if (syncBlueprint !== false) {
-    const state = readRelayState(resolvedPath);
-    const target = state?.workspaceRoot && getRepoTiangongPath(state.workspaceRoot, 'blueprint');
-    if (target && existsSync(target)) {
-      const plan = readPlanJson(target);
-      if (plan?.orchestration && plan.status !== 'abandoned' && plan.status !== 'completed') {
-        throw new Error('当前阶段由工程蓝图接管，请通过 blueprint-cli advance --stage land 先完成验收');
-      }
-    }
-  }
   let completedStage = null;
   const nextState = updateRelayState(resolvedPath, (cur) => {
     if (!cur) return null;
     if (cur.pendingHandoff) throw new Error('接力投递待核实，先回查新会话，不能越过阶段边界。');
+    if (syncBlueprint !== false && isEngineeringRelay(readPlanJson(getRepoTiangongPath(cur.workspaceRoot, 'blueprint')), cur, { dataDir, now })) {
+      throw new Error('当前阶段由工程蓝图接管，请通过 blueprint-cli advance --stage land 先完成验收。');
+    }
     const target = stageId
       ? cur.stages.find((s) => s.id === safeSignalIdentifier(stageId))
       : (cur.stages.find((s) => s.status === 'in_progress') || cur.stages.find((s) => s.status === 'pending'));
@@ -386,41 +397,7 @@ export function markRelayStageCompleted({
     return cur;
   });
 
-  // 直接通过 relay-cli complete-stage 收口阶段时，反向同步同工作区蓝图的对应 Phase land 状态，消除蓝图与接力双源漂移
-  if (syncBlueprint !== false && completedStage && nextState?.workspaceRoot) {
-    try {
-      const bpPath = getRepoTiangongPath(nextState.workspaceRoot, 'blueprint');
-      if (existsSync(bpPath)) {
-        withPlanFileLock(bpPath, (write, rawBp) => {
-          if (!rawBp) return;
-          const parsedBp = cleanPlanRecord(JSON.parse(rawBp));
-          if (!parsedBp || !Array.isArray(parsedBp.phases)) return;
-          const phase = parsedBp.phases.find((p) => p && p.id === completedStage.id);
-          if (!phase || !phase.stages || !phase.stages.land) return;
-          if (phase.stages.land.status !== 'completed') {
-            phase.stages.land.status = 'completed';
-            if (baselineCommit) phase.stages.land.commitHash = String(baselineCommit).trim();
-            if (summary) phase.stages.land.summary = completedStage.summary;
-            phase.stages.land.updatedAt = now;
-          }
-          if (baselineCommit) phase.baselineCommit = String(baselineCommit).trim();
-          if (summary) phase.summary = completedStage.summary;
-          phase.status = 'completed';
-          const nextPending = parsedBp.phases.find((p) => p && p.status === 'pending');
-          if (nextPending && !parsedBp.phases.some((p) => p && p.status === 'in_progress')) {
-            nextPending.status = 'in_progress';
-          }
-          if (parsedBp.phases.every((p) => p && (p.status === 'completed' || p.status === 'skipped'))) {
-            parsedBp.status = 'completed';
-          }
-          parsedBp.updatedAt = now;
-          write(parsedBp);
-        }, nextState.workspaceRoot);
-      }
-    } catch {
-      // 反向同步 Fail-Open，不阻断接力阶段记录
-    }
-  }
+  // 接力登记只是投影视图；阶段落地只能由蓝图验收入口推进。
 
   return { statePath: resolvedPath, state: nextState, completedStage };
 }
@@ -539,11 +516,11 @@ export function inspectSwarmBusinessWorkers(conversationId, { appDataDir } = {})
   }
   try {
     const raw = readFileSyncWithRetry(membersPath);
-    if (raw === null) return { hasSwarm: true, totalWorkers: 0, activeWorkers: [] };
-    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
-    const membersObj = parsed?.members && typeof parsed.members === 'object' && !Array.isArray(parsed.members)
-      ? parsed.members
-      : {};
+    const parsed = JSON.parse(raw?.replace(/^\uFEFF/, '') || 'null');
+    const membersObj = parsed?.members;
+    if (!membersObj || typeof membersObj !== 'object' || Array.isArray(membersObj)) {
+      return { hasSwarm: true, totalWorkers: 0, activeWorkers: [], unknown: true };
+    }
     let totalWorkers = 0;
     const activeWorkers = [];
     for (const [name, info] of Object.entries(membersObj)) {
@@ -559,7 +536,7 @@ export function inspectSwarmBusinessWorkers(conversationId, { appDataDir } = {})
     }
     return { hasSwarm: true, totalWorkers, activeWorkers };
   } catch {
-    return { hasSwarm: true, totalWorkers: 0, activeWorkers: [] };
+    return { hasSwarm: true, totalWorkers: 0, activeWorkers: [], unknown: true };
   }
 }
 
@@ -574,59 +551,15 @@ export function getTargetNextStage(state) {
   return inProgress || incomplete[0];
 }
 
-// 编排的换棒窗口：
-// - v1：仅在上一阶段已验收、下一阶段尚未派工时打开；
-// - v2：全图无任何 in_progress 切片、无在途/待核实可写租约、本代际已产出至少一项可恢复成果且仍有未完成切片时打开。
-function atBlueprintBoundary(state, conversationId) {
+function inspectBoundary(state, id, ctx) {
   try {
-    const file = state.workspaceRoot && getRepoTiangongPath(state.workspaceRoot, 'blueprint');
-    if (!file || !existsSync(file)) return true;
-    const bp = readPlanJson(file);
-    if (!bp?.orchestration) return true;
-    if (bp.status !== 'executing' || bp.paused || !bp.relay?.linked || !conversationId ||
-        bp.activeConversationId !== conversationId || state.activeConversationId !== conversationId) return false;
-
-    if (isV2Blueprint(bp)) {
-      const allSlices = (bp.phases || []).flatMap(p => (p?.stages?.build?.waves || []).flatMap(w => w?.slices || []));
-      if (allSlices.some(s => s.status === 'in_progress')) return false;
-      const activeAttempts = (bp.runtime?.attempts || []).filter(
-        att => ['implement', 'freeze', 'repair'].includes(att?.mode) &&
-          ['reserved', 'confirmed', 'unconfirmed_timeout'].includes(att?.status)
-      );
-      if (activeAttempts.length > 0) return false;
-      const hasRemaining = allSlices.some(s => !['accepted', 'skipped'].includes(s.status)) ||
-        (bp.phases || []).some(p => !['completed', 'skipped'].includes(p.status));
-      if (!hasRemaining) return false;
-
-      const curGen = Math.max(1, Number(bp.runtime?.generation || 1));
-      const arrivedViaHop = (state.hops || []).some(h => h.toConversationId === conversationId);
-      const evValues = Object.values(bp.runtime?.sliceEvidence || {});
-      const phaseEvValues = Object.values(bp.runtime?.phaseEvidence || {});
-      const contractValues = Object.values(bp.runtime?.contracts || {});
-      if (arrivedViaHop) {
-        const progressedInGen = evValues.some(e => Number(e?.generation || 0) >= curGen && e?.reviewStatus === 'passed') ||
-          phaseEvValues.some(e => Number(e?.generation || 0) >= curGen) ||
-          contractValues.some(c => Number(c?.generation || 0) >= curGen && c?.status === 'frozen');
-        return progressedInGen;
-      }
-      const hasAnyProgress = (bp.phases || []).some(p => p.status === 'completed' && p.stages?.land?.status === 'completed') ||
-        allSlices.some(s => s.status === 'accepted') ||
-        contractValues.some(c => c?.status === 'frozen');
-      return hasAnyProgress;
-    }
-
-    const target = getTargetNextStage(state);
-    const i = bp.phases.findIndex(p => p.id === target?.id);
-    if (i <= 0 || state.hops.some(h => h.toConversationId === conversationId && h.stageId === target.id)) return false;
-    const previous = bp.phases[i - 1];
-    const current = bp.phases[i];
-    return previous.status === 'completed' && previous.checkpoint?.reviewers?.length > 0 &&
-      previous.stages.land.status === 'completed' && current.status === 'in_progress' &&
-      current.stages.freeze.status === 'pending' && current.stages.build.waves.every(w => w.slices.every(s => s.status === 'pending'));
-  } catch { return false; }
+    return relayBoundary(state, id, ctx);
+  } catch {
+    return { allowed: false, engineering: true, message: '无法核实蓝图与接力归属，请检查原计划。' };
+  }
 }
 
-function checkQuotaBlockedForRelay(settings, { quotaSamplesPath, dataDir, appDataDir, now }) {
+export function checkQuotaBlockedForRelay(settings, { quotaSamplesPath, dataDir, appDataDir, now }) {
   const qg = settings?.modules?.quotaGuard;
   if (!qg?.quota?.enabled) return { blocked: false, reason: '' };
   const quota = readQuotaSamples({
@@ -753,9 +686,10 @@ export function evaluateRelayReadiness(conversationId, {
     };
   }
 
-  if (!atBlueprintBoundary(state, effectiveConvId)) {
-    return { active: true, shouldRelay: false, blockedBy: 'blueprint_in_progress', reasons: [],
-      statePath: resolvedPath, state, targetStage, lastCompletedStage, metrics };
+  const boundary = inspectBoundary(state, effectiveConvId, { dataDir, now });
+  if (!boundary.allowed || (boundary.engineering && (state.pendingHandoff || workersInfo.unknown))) {
+    return { active: true, shouldRelay: false, blockedBy: state.pendingHandoff ? 'handoff_pending' : 'blueprint_in_progress',
+      reasons: boundary.message ? [boundary.message] : [], statePath: resolvedPath, state, targetStage, lastCompletedStage, metrics };
   }
 
   if (includeQuotaCheck) {
@@ -847,7 +781,8 @@ function inspectGitWorkspace(workspaceRoot) {
       timeout: 5000
     }).trim();
   } catch {
-    return result;
+    // 新仓库尚无 HEAD 但已有分支与未跟踪文件，仍须核实差异，不能按非 Git 工作区放行。
+    if (!branch) return result;
   }
 
   try {
@@ -928,22 +863,34 @@ export function buildRelayPrompt(state, {
     }
   }
 
+  const engineering = v2Blueprint?.kind === 'engineering';
   const lines = [];
   const prefix = state.mode === 'swarm' ? '/swarm ' : '';
   lines.push(`${prefix}你是「${state.projectTitle}」的第 ${hopNext} 棒接力主规划者，负责从全新干净上下文接续推进剩余工程工作集。`);
+  if (engineering) {
+    const ticket = state.pendingHandoff;
+    lines.push(`- 接班前只读：核对宿主身份、仓库、分支和候选，只有确认 active 后才可派工。若未确认，执行 ${cliCmd} reconcile --workspace "${ws}"，不得另建接力或抢占。`);
+    if (ticket?.transfer) lines.push(`- 原票据 [${ticket.nonce}]，候选 ${ticket.transfer.candidate}，工作集 ${ticket.transfer.workset}`);
+    lines.push('- 交接不等于交付，不得用状态标记代替独立取证；提交及生产操作仍须各自授权。');
+  }
   lines.push('');
   lines.push('【工作位置与最新基线】');
   lines.push(`- 仓库路径：${ws}`);
   if (branch) lines.push(`- 当前分支：${branch}`);
   if (baselineCommit) lines.push(`- 最新基线提交：${baselineCommit}`);
-  lines.push(`- 已完成阶段：${completedIds.length > 0 ? completedIds.join('、') : '无'}`);
+  const landed = engineering ? v2Blueprint.phases.filter(p => hasLandedPhase(v2Blueprint, p)).map(p => p.id) : completedIds;
+  lines.push(`- 已完成阶段：${landed.length > 0 ? landed.join('、') : '无'}`);
   lines.push(`- 本棒首要目标：${targetStage ? `${targetStage.id}（${targetStage.title}）` : '按依赖图推进剩余就绪切片'}`);
-  lines.push(`- 全部剩余阶段：${remainingList.join(' -> ')}`);
-  if (v2Blueprint) {
-    const schedule = evaluateBlueprintSchedule(v2Blueprint, { checkWriteScopesConflict: () => [] });
+  if (!engineering) lines.push(`- 全部剩余阶段：${remainingList.join(' -> ')}`);
+  if (engineering) {
+    const schedule = getBlueprintSchedule(v2Blueprint);
+    const pack = v2Blueprint.runtime ? transferWorkset(v2Blueprint) : { outstanding: [], frozenContracts: [] };
+    lines.push(...recoveryBrief(v2Blueprint, schedule, pack, targetStage?.id, state.charterFiles));
+  } else if (v2Blueprint) {
+    const schedule = getBlueprintSchedule(v2Blueprint);
     const frozenContracts = Object.entries(v2Blueprint.runtime?.contracts || {})
       .filter(([, c]) => c?.status === 'frozen' && !c?.invalidated)
-      .map(([cid, c]) => `${cid}@${String(c?.versionDigest || '').slice(0, 8)}`);
+      .map(([cid, c]) => cid + '@' + String(c?.versionDigest || '').slice(0, 8));
     lines.push('');
     lines.push('【可恢复工作集（v2 依赖图快照）】');
     lines.push(`- 审批指纹：${String(v2Blueprint.approvalHash || '').slice(0, 16) || '-'} | 交接代际：${(v2Blueprint.runtime?.generation || 1) + 1} | 主规划写锁：${v2Blueprint.runtime?.coordinatorWriteLocked ? '已锁定（严禁直写业务代码）' : '按编排规则生效'}`);
@@ -960,7 +907,7 @@ export function buildRelayPrompt(state, {
     }
   }
   lines.push('');
-  const acceptanceCriteria = dedupeStrings(state?.acceptanceCriteria);
+  const acceptanceCriteria = dedupeStrings(engineering ? v2Blueprint.acceptanceCriteria : state?.acceptanceCriteria);
   if (acceptanceCriteria.length > 0) {
     lines.push('【原始硬性验收锚点（严禁漂移或遗漏）】');
     for (const criterion of acceptanceCriteria) {
@@ -968,17 +915,19 @@ export function buildRelayPrompt(state, {
     }
     lines.push('');
   }
-  lines.push('【开局必读（严格按顺序读完再动手，不可跳过）】');
+  lines.push(engineering ? '【宿主必读与按需查询入口】' : '【开局必读（严格按顺序读完再动手，不可跳过）】');
   if (state.mode === 'swarm') {
     lines.push(`- Antigravity 原生蜂群协调者指南（HTTP CreateConversation 不会自动展开斜杠技能，首步必须 read_file）：${nativeSwarmSkillPath}`);
     lines.push(`- Antigravity Swarm UI 总览指南：${swarmPaneSkillPath}`);
   }
-  if (state.charterFiles.length > 0) {
+  if (!engineering && state.charterFiles.length > 0) {
     for (const cf of state.charterFiles) {
       lines.push(`- 宪章/规范文件：${normalizeSlashPath(cf)}`);
     }
   }
-  if (hasBlueprintFile && !state.charterFiles.some((f) => normalizeSlashPath(f).endsWith('.tiangong/swarm-blueprint.json'))) {
+  if (engineering) {
+    lines.push('- 查全量缺口、拆分建议与候选：blueprint-cli.mjs status；仅按需读取 .tiangong/swarm-blueprint.json，禁止直接改写。');
+  } else if (hasBlueprintFile && !state.charterFiles.some((f) => normalizeSlashPath(f).endsWith('.tiangong/swarm-blueprint.json'))) {
     lines.push('- 全链路施工蓝图：.tiangong/swarm-blueprint.json');
   }
   lines.push(`- 当前交接板：${normalizeSlashPath(state.boardFile)}`);
@@ -998,10 +947,10 @@ export function buildRelayPrompt(state, {
     lines.push('- 每完成一个阶段并通过门禁提交基线后，先更新交接板，再运行：');
     lines.push(`  ${cliCmd} complete-stage --workspace "${ws}" --stage "<已完成阶段ID>"`);
   }
-  lines.push('- 若收到天工换棒提醒（或上述命令提示应换棒），在当前阶段/任务卡提交干净且全部 worker 退役后，运行：');
+  lines.push(engineering ? '- 若收到换棒提醒，先交回写权、结束所有委托并释放资源；待审、待修、待验均须随票移交，无提交授权时不得自行提交。保留可核实的未提交差异时显式追加 --allow-dirty。然后运行：' : '- 若收到天工换棒提醒（或上述命令提示应换棒），在当前阶段/任务卡提交干净且全部 worker 退役后，运行：');
   lines.push(`  ${cliCmd} handoff --workspace "${ws}"`);
   lines.push('- 全部阶段彻底完成后运行 `stop` 结束接力链；若触发低配额强收尾或项目硬停止，立即按 /handoff 安全停机，不要拉起新会话。');
-  lines.push('- 读完上述必读文档后直接推进，无需复述，无需等待确认。');
+  lines.push(engineering ? '- 接管确认前保持只读；确认后按蓝图接续未决责任。' : '- 读完上述必读文档后直接推进，无需复述，无需等待确认。');
 
   return redactCredentialText(lines.join('\n'));
 }
@@ -1026,16 +975,6 @@ async function callConversationApi(lsAddress, csrfToken, method, body, fetchImpl
     // 保留原文便于排错
   }
   return { ok: res.ok, status: res.status, text, json };
-}
-
-function findIssuedHandoff(ticket, projectId, workspaceRoot, appDataDir) {
-  if (!/^[0-9a-f-]{36}$/.test(ticket.nonce) || !ticket.at) return '';
-  const candidates = readConversationSummaries({ appDataDir, sinceModifiedMs: ticket.at - 2000 }).filter(row => {
-    if (row.parentConversationId || (projectId && row.projectId !== projectId) || row.conversationId === ticket.source ||
-        !row.title.endsWith('[' + ticket.nonce + ']') || row.workspaceUris?.length !== 1) return false;
-    try { return !relative(workspaceRoot, fileURLToPath(row.workspaceUris[0])); } catch { return false; }
-  });
-  return candidates.length === 1 && isSafeConversationId(candidates[0].conversationId) ? candidates[0].conversationId : '';
 }
 
 function sleep(ms) {
@@ -1089,26 +1028,27 @@ export async function executeRelayHandoff({
   // CLI 未透传 ANTIGRAVITY_CONVERSATION_ID 时，回退使用状态中登记的 activeConversationId 兜底幂等锁、在途 worker 检查与模型探测
   const effectiveConvId = conversationId || state.activeConversationId || '';
 
-  // 1) 单调防重幂等锁：同一源会话只允许拉起 1 个后继会话（含未传 conversationId 时核对蓝图与最新交棒状态）
-  if (!forceSpawn && effectiveConvId) {
+  const ctx = { dataDir, appDataDir, now, quotaSamplesPath, settings: resolvedSettings };
+  const boundary = inspectBoundary(state, effectiveConvId, ctx);
+  const { engineering } = boundary;
+  const engineeringResult = (target = '', alreadySpawned = false) => {
+    const ownership = reconcileRelayOwnership({ conversationId: effectiveConvId, workspaceRoot: state.workspaceRoot }, ctx);
+    if (ownership.role === 'retired' && (!target || ownership.successorId === target)) {
+      const hop = readRelayState(resolvedPath)?.hops.find(h => h.fromConversationId === effectiveConvId);
+      return { ok: true, alreadySpawned, conversationId: ownership.successorId, hopIndex: hop?.hopIndex,
+        stageId: hop?.stageId, handoffAt: ownership.handoffAt, message: '后继已确认接管，旧根已退役。' };
+    }
+    return { ok: false, code: 'HANDOFF_PENDING', conversationId: ownership.successorId || target,
+      message: ownership.message || '交接尚未核实，请在原后继会话执行 relay-cli reconcile 对账。' };
+  };
+  if (engineering && (state.pendingHandoff || state.hops.some(h => h.fromConversationId === effectiveConvId))) {
+    return engineeringResult('', true);
+  }
+
+  // 1) 单调防重幂等锁：同一源会话只允许拉起 1 个后继会话
+  if (!engineering && !forceSpawn && effectiveConvId) {
     const existingHop = state.hops.find((h) => h.fromConversationId === effectiveConvId && h.toConversationId);
     if (existingHop) {
-      const bpPathCheck = state.workspaceRoot ? getRepoTiangongPath(state.workspaceRoot, 'blueprint') : '';
-      if (bpPathCheck && existsSync(bpPathCheck)) {
-        try {
-          const curBp = readPlanJson(bpPathCheck);
-          if (curBp?.orchestration && curBp.activeConversationId !== existingHop.toConversationId) {
-            return {
-              ok: false,
-              code: 'HANDOFF_BINDING_INCOMPLETE',
-              conversationId: existingHop.toConversationId,
-              message: '新会话已启动，但蓝图归属尚未同步，请先对账修复归属，禁止再次创建。'
-            };
-          }
-        } catch {
-          // 读取失败继续校验
-        }
-      }
       return {
         ok: true,
         alreadySpawned: true,
@@ -1116,17 +1056,6 @@ export async function executeRelayHandoff({
         hopIndex: existingHop.hopIndex,
         stageId: existingHop.stageId,
         message: `当前会话已拉起过第 ${existingHop.hopIndex} 棒接力会话 ${existingHop.toConversationId}，幂等返回。`
-      };
-    }
-    if (!conversationId && state.hops.length > 0 && state.hops.at(-1)?.toConversationId === effectiveConvId && !atBlueprintBoundary(state, effectiveConvId)) {
-      const lastHop = state.hops.at(-1);
-      return {
-        ok: true,
-        alreadySpawned: true,
-        conversationId: lastHop.toConversationId,
-        hopIndex: lastHop.hopIndex,
-        stageId: lastHop.stageId,
-        message: `当前最新棒次会话 ${lastHop.toConversationId} 已拉起且尚未产生新阶段边界，幂等返回。`
       };
     }
   }
@@ -1150,12 +1079,12 @@ export async function executeRelayHandoff({
     };
   }
 
-  if (!atBlueprintBoundary(state, effectiveConvId)) {
-    return { ok: false, code: 'BLUEPRINT_IN_PROGRESS', message: '当前不在已验收的阶段边界，先核对蓝图归属、暂停状态和在途成员。' };
+  if (!boundary.allowed || (engineering && (!conversationId || relative(resolvedPath, getRepoTiangongPath(state.workspaceRoot, 'relayState'))))) {
+    return { ok: false, code: 'BLUEPRINT_IN_PROGRESS', message: boundary.message || '请从原工程主会话及其绑定目录交接。' };
   }
 
   // 4) 配额硬门禁
-  if (!forceQuota) {
+  if (engineering || !forceQuota) {
     const quotaGate = checkQuotaBlockedForRelay(resolvedSettings, { quotaSamplesPath, dataDir, appDataDir, now });
     if (quotaGate.blocked) {
       return {
@@ -1170,7 +1099,7 @@ export async function executeRelayHandoff({
   // 5) 在途业务 worker 检查（严禁旧会话仍有 worker 写文件时新会话同时启动）
   if (effectiveConvId) {
     const workersInfo = inspectSwarmBusinessWorkers(effectiveConvId, { appDataDir });
-    if (workersInfo.activeWorkers.length > 0) {
+    if (workersInfo.activeWorkers.length > 0 || (engineering && workersInfo.unknown)) {
       return {
         ok: false,
         code: 'ACTIVE_WORKERS',
@@ -1219,20 +1148,7 @@ export async function executeRelayHandoff({
       || (!modelOverride && !state.model && detectCredentialLabel(latestGen?.modelName))) {
     return { ok: false, code: 'UNSAFE_TARGET', message: '接力执行路径或标识含疑似凭据，已取消本次拉起。' };
   }
-  const promptText = buildRelayPrompt(state, {
-    targetStage,
-    branch: gitInfo.branch,
-    baselineCommit,
-    cliPath,
-    appDataDir
-  });
-
-  const createPayload = {
-    title,
-    model: targetModel,
-    tags: state.tags,
-    prompt: [{ text: promptText }]
-  };
+  const createPayload = { title, model: targetModel, tags: state.tags };
   if (projectId) createPayload.projectId = projectId;
 
   // 先在计划锁内独占投递，再离锁调用非幂等接口。连接断开不表示宿主没有受理。
@@ -1247,8 +1163,10 @@ export async function executeRelayHandoff({
   // 工程内状态可编辑，不能据它单独认领任意宿主会话。独立本机索引只存本次绑定摘要。
   const receiptKey = (effectiveConvId || 'relay') + '::handoff::' + fingerprint.slice(0, 24);
   const stamp = id => createHash('sha256').update(JSON.stringify([ticket.nonce, ticket.at, fingerprint, id, state.conversationGroupId])).digest('hex');
-  const local = getStateKey(receiptKey, { dataDir, now });
-  if ((state.pendingHandoff && local?.receipt !== stamp(ticket.toConversationId)) || (!state.pendingHandoff && local)) return pending();
+  if (!engineering) {
+    const local = getStateKey(receiptKey, { dataDir, now });
+    if ((state.pendingHandoff && local?.receipt !== stamp(ticket.toConversationId)) || (!state.pendingHandoff && local)) return pending();
+  }
   const owns = cur => cur?.enabled && !cur.hardStopped && cur.activeConversationId === state.activeConversationId &&
     cur.hopCount === state.hopCount && getTargetNextStage(cur)?.id === targetStage.id &&
     cur.workspaceRoot === state.workspaceRoot && cur.pendingHandoff?.nonce === ticket.nonce &&
@@ -1260,18 +1178,23 @@ export async function executeRelayHandoff({
   let newConvId = ticket.toConversationId;
   let confirmedRunState = '';
   if (!state.pendingHandoff) {
-    const reserved = updateRelayState(resolvedPath, cur => {
+    const reserved = engineering ? reserveTransfer(state, ticket, boundary, {
+      ...ctx, projectId, model: targetModel, baselineCommit, branch: gitInfo.branch
+    }) : updateRelayState(resolvedPath, cur => {
       if (!cur || cur.pendingHandoff || JSON.stringify(cur) !== JSON.stringify(state)) return null;
       if (!markStateKey(receiptKey, { receipt: stamp('') }, { dataDir, now })) return null;
       cur.pendingHandoff = ticket;
       return cur;
     });
-    if (!reserved) return pending();
+    if (!reserved) return pending('准备交接失败，请核对原票据、分支与可恢复工作树，禁止盲目重建。');
     createPayload.title = title + ' [' + ticket.nonce + ']';
+    createPayload.prompt = [{ text: buildRelayPrompt({ ...state, pendingHandoff: ticket }, {
+      targetStage, branch: gitInfo.branch, baselineCommit, cliPath, appDataDir
+    }) }];
     let res;
     try {
       res = await callConversationApi(lsAddress, csrfToken, 'CreateConversation', createPayload, fetchImpl);
-    } catch { return pending(); }
+    } catch { return engineering ? engineeringResult() : pending(); }
     if (!res.ok) {
       return { ok: false, code: 'CREATE_FAILED', message: '创建返回 HTTP ' + res.status + '，保留本次登记。仅回查，不自动重发。' };
     }
@@ -1283,6 +1206,10 @@ export async function executeRelayHandoff({
     newConvId = findIssuedHandoff(ticket, projectId, state.workspaceRoot, appDataDir);
   }
   if (!newConvId || newConvId === effectiveConvId || !isSafeConversationId(newConvId) || detectCredentialLabel(newConvId)) return pending();
+  if (engineering) {
+    recordTransferTarget(state.workspaceRoot, ticket, newConvId, ctx);
+    return { ...engineeringResult(newConvId), runState: redactCredentialText(confirmedRunState || 'UNKNOWN') };
+  }
   if (!ticket.toConversationId && !updateRelayState(resolvedPath, cur => {
     if (!owns(cur) || (cur.pendingHandoff.toConversationId && cur.pendingHandoff.toConversationId !== newConvId)) return null;
     if (!markStateKey(receiptKey, { receipt: stamp(newConvId) }, { dataDir, now })) return null;
@@ -1311,15 +1238,11 @@ export async function executeRelayHandoff({
     }
   }
 
-  // 11) 原子写回状态锁 + 同步蓝图归属（统一采用 blueprint -> relay-state 规范双锁序，消除与 initBlueprint 反向死锁并避免双文件状态分裂）
-  const bpPath = getRepoTiangongPath(state.workspaceRoot, 'blueprint');
-  const hasBlueprint = Boolean(bpPath && existsSync(bpPath));
-  if (!['RUN_STATE_RUNNING', 'RUN_STATE_IDLE'].includes(confirmedRunState) || !atBlueprintBoundary(state, effectiveConvId)) return pending();
-  let blueprintSyncFailed = false;
-  let adopted = null;
-  const commitRelayUpdate = () => updateRelayState(resolvedPath, (cur) => {
+  // 仅普通接力按运行态落登记，绝不改动同仓调研或工程蓝图。
+  if (!['RUN_STATE_RUNNING', 'RUN_STATE_IDLE'].includes(confirmedRunState)) return pending();
+  const adopted = updateRelayState(resolvedPath, (cur) => {
     if (!owns(cur) || cur.pendingHandoff.toConversationId !== newConvId) return null;
-    if (!atBlueprintBoundary(cur, effectiveConvId)) return null;
+    if (inspectBoundary(cur, effectiveConvId, ctx).engineering) return null;
     delete cur.pendingHandoff;
     cur.activeConversationId = newConvId;
     cur.hopCount = Number(cur.hopCount || 0) + 1;
@@ -1340,66 +1263,8 @@ export async function executeRelayHandoff({
     cur.updatedAt = now;
     return cur;
   });
-  if (hasBlueprint) {
-    try {
-      withPlanFileLock(bpPath, (writeBp, rawBp) => {
-        let nextBp = null;
-        if (rawBp) {
-          const parsedBp = cleanPlanRecord(JSON.parse(rawBp));
-          if (parsedBp?.orchestration && (parsedBp.paused || parsedBp.status !== 'executing' ||
-              parsedBp.activeConversationId !== state.activeConversationId)) {
-            blueprintSyncFailed = true;
-            return;
-          }
-          if (parsedBp && typeof parsedBp === 'object') {
-            const prevRoot = String(parsedBp.activeConversationId || '').trim();
-            if (isV2Blueprint(parsedBp)) {
-              if (!parsedBp.runtime || typeof parsedBp.runtime !== 'object') {
-                parsedBp.runtime = {};
-              }
-              const prevRoots = Array.isArray(parsedBp.runtime.previousRoots) ? [...parsedBp.runtime.previousRoots] : [];
-              if (prevRoot && !prevRoots.includes(prevRoot)) prevRoots.push(prevRoot);
-              parsedBp.runtime.previousRoots = prevRoots;
-              parsedBp.runtime.generation = Math.max(1, Number(parsedBp.runtime.generation || 1)) + 1;
-              // 严禁在换棒时解除主规划者写锁
-              parsedBp.runtime.coordinatorWriteLocked = Boolean(parsedBp.runtime.coordinatorWriteLocked);
-            }
-            parsedBp.activeConversationId = newConvId;
-            parsedBp.updatedAt = now;
-            nextBp = parsedBp;
-          }
-        }
-        adopted = commitRelayUpdate();
-        if (!adopted) return;
-        if (nextBp) writeBp(nextBp);
-      }, state.workspaceRoot);
-    } catch {
-      blueprintSyncFailed = true;
-    }
-  } else {
-    adopted = commitRelayUpdate();
-  }
-
-  if (blueprintSyncFailed) {
-    return {
-      ok: false,
-      code: 'HANDOFF_BINDING_INCOMPLETE',
-      conversationId: newConvId,
-      message: '新会话已启动，但蓝图归属或状态已并发变化，已保留待核实接力记录，请先对账修复，禁止再次创建。'
-    };
-  }
   if (!adopted) return pending('交棒期间原计划已变化，保留投递记录，先核对状态和新成员。');
-  bindRelayConversation(newConvId, state.workspaceRoot, {
-    statePath: resolvedPath,
-    dataDir,
-    now
-  });
-  if (hasBlueprint) {
-    markStateKey(`${newConvId}::blueprintBinding`, {
-      workspaceRoot: resolve(state.workspaceRoot),
-      blueprintPath: bpPath
-    }, { dataDir, now });
-  }
+  bindRelayConversation(newConvId, state.workspaceRoot, { statePath: resolvedPath, dataDir, now });
 
   // 可选：归组到同一 conversationGroupId（若已配置）
   if (state.conversationGroupId) {
@@ -1457,6 +1322,10 @@ export function stopRelayChain({
   }
   const nextState = updateRelayState(resolvedPath, (cur) => {
     if (!cur) return null;
+    if (cur.activeConversationId !== conversationId &&
+        isEngineeringRelay(readPlanJson(getRepoTiangongPath(cur.workspaceRoot, 'blueprint')), cur, { dataDir, now })) {
+      throw new Error('仅当前执棒的工程主会话可以终止接力链。');
+    }
     cur.enabled = false;
     if (hardStop) {
       cur.hardStopped = true;

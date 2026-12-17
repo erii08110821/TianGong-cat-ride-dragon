@@ -22,7 +22,8 @@ import {
 import { resolveWorkspaceHintFromPayload } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { appendPendingSignal } from '../../core/friction-log.mjs';
-import { hasStateKey, markStateKey } from '../../core/state.mjs';
+import { engineeringOwnership } from './engineering-ownership.mjs';
+import { getStateKey, hasStateKey, markStateKey } from '../../core/state.mjs';
 import { workspaceHash } from '../../core/workspace-key.mjs';
 import {
   buildAutomationWindDownMessage,
@@ -102,6 +103,16 @@ export function handlePreInvocation(payload, ctx) {
   }
 
   const earlyInjectSteps = [];
+  if (conversationId && qg.sessionRelay?.enabled) {
+    const ownership = engineeringOwnership(payload, effectiveCtx, true);
+    const late = getStateKey(conversationId + '::lateWriteNotice', effectiveCtx);
+    if (ownership.role === 'pending') earlyInjectSteps.push(ctx.prepareSystemMessage(ownership.message));
+    if (ownership.role === 'retired' && !ownership.newTurn) earlyInjectSteps.push(ctx.prepareSystemMessage('本工程已交出调度权。仅告知接班结果，不重做审查或重派。'));
+    if (late?.reason && !hasStateKey(conversationId + '::lateWriteSeen::' + late.at, effectiveCtx)) {
+      earlyInjectSteps.push(ctx.prepareSystemMessage(late.reason));
+      markStateKey(conversationId + '::lateWriteSeen::' + late.at, { seen: true }, effectiveCtx);
+    }
+  }
 
   // 规则 8：冷启动分治熔断/提醒闸（严格仅在 invocationNum === 0 且顶层主会话触发；子会话豁免防切模型/收口死锁）
   if (
@@ -490,7 +501,7 @@ export function handlePreInvocation(payload, ctx) {
   if (!inQuotaWindDown) {
     if (isSilentActive(now, { dataDir })) {
       const probe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) => {
-        const od = evaluateOnDemandConfigInject(payload, probeCtx, { getHierarchy, quotaSnapshot });
+        const od = evaluateOnDemandConfigInject(payload, { ...probeCtx, dryRun: true }, { getHierarchy, quotaSnapshot });
         const dr = evaluateSwarmPlanDriftReminder(payload, probeCtx, { getHierarchy });
         return {
           hasOd: Array.isArray(od?.injectSteps) && od.injectSteps.length > 0,

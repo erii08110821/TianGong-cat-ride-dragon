@@ -12,14 +12,17 @@
  * - close        标记蓝图完结或放弃，并同步清理绑定与关联接力链
  */
 
+import { liveSchedule } from '../core/engineering-runtime.mjs';
+import { readEngineeringMetrics } from '../core/engineering-metrics.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-redact.mjs';
 import { decodeUtf8Text } from '../core/text-file-encoding.mjs';
+import { checkBlueprintDelivery } from '../core/blueprint-evidence.mjs';
 import {
-  advanceBlueprintStage,
+  advanceBlueprintStage, computeBlueprintHash, matchPathToScopes,
   approveBlueprint,
   checkBlueprintWorkspaceScope,
   closeBlueprint,
@@ -32,9 +35,9 @@ import {
   initBlueprint,
   invalidateBlueprintTarget,
   manageBlueprintResource,
-  migrateBlueprintV1ToV2,
+  migrateBlueprint,
   readBlueprint,
-  reassignBlueprintSlice,
+  reassignBlueprintSlice, reviseBlueprint,
   resolveBlueprintPath,
   sanitizeBlueprint,
   setBlueprintPaused,
@@ -59,6 +62,7 @@ const BOOL_FLAGS = new Set([
   'help',
   'require-approval',
   'save-draft',
+  'dry-run',
   'reject-degradation',
   'clean-zero',
   'abandoned',
@@ -94,6 +98,7 @@ const VALUE_FLAGS = new Set([
   'identity',
   'action',
   'resource',
+  'scope',
   'holder',
   'contract'
 ]);
@@ -248,8 +253,14 @@ function appendAcceptanceCriteriaTextLines(textLines, criteria) {
   }
 }
 
-function emitBlueprintOutput(payload, exitCode, { compact = false, outcome = '', textLines = [], doneFields = {} } = {}) {
+function outputBlueprint(payload, exitCode, { compact = false, outcome = '', textLines = [], doneFields = {} } = {}, ctx) {
   const resolvedOutcome = outcome || exitCodeToOutcome(exitCode);
+  if (payload.ok && payload.blueprint?.kind === 'engineering' && !payload.schedule && payload.command !== 'validate') {
+    const sch = liveSchedule(payload.blueprint, ctx, { inspectRecovery: false });
+    payload.dispatch = { report: sch.report, batch: sch.batch.map(s => s.id), suggestions: sch.suggestions,
+      policy: sch.policy, reading: sch.reading, experience: sch.experience, deferred: sch.deferred };
+    if (compact) textLines.push(...sch.report.lines, ...(sch.experience || []));
+  }
   if (compact) {
     const lines = [];
     for (const raw of textLines) {
@@ -276,14 +287,16 @@ function emitBlueprintOutput(payload, exitCode, { compact = false, outcome = '',
 
 function printUsage() {
   process.stdout.write([
-    '天工（TianGong）依赖驱动工程施工蓝图 CLI（v2 / 兼容 v1）',
-    '用法：node dist/blueprint-cli.mjs <init|validate|approve|migrate|pause|resume|reassign|grant-repair|confirm|resource|invalidate|advance|check-scope|status|render-board|close> [选项]',
+    '天工（TianGong）依赖驱动工程施工蓝图 CLI（v3 / v1、v2 只读迁移）',
+    '用法：node dist/blueprint-cli.mjs <init|validate|approve|migrate|revise|pause|resume|reassign|grant-repair|confirm|resource|invalidate|advance|check-scope|check-acceptance|status|render-board|close> [选项]',
     '',
     '常用选项：',
     '  --workspace <路径>          项目根目录（默认当前目录）',
     '  --file <JSON路径>           init / validate 读取的蓝图 JSON 文件（亦可用 --stdin）',
     '  --kind <engineering|research> 快捷覆盖蓝图类型',
     '  --require-approval          强制进入 needs_confirmation 等用户拍板',
+    '  revise --dry-run --file <修订JSON>  仅调整未开工切片；根会话用户批准摘要后去掉 --dry-run 应用',
+    '  migrate --dry-run [--file <验收映射JSON>]  安全点预演；去掉 --dry-run 才备份并迁移，之后须批准',
     '  --phase <ID>                advance / check-scope 指定阶段 ID（v2 切片推进自动按全图定位）',
     '  --stage <freeze|build|review|verify|land>  advance 要推进的阶段门',
     '  --slice <ID>                advance / grant-repair / confirm / invalidate 指定切片 ID',
@@ -340,7 +353,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
 
   const compact = Boolean((flags.text || flags.compact) && flags.json !== true);
   if (parseError) {
-    return emitBlueprintOutput(
+    return outputBlueprint(
       { ok: false, command, error: parseError },
       CLI_EXIT_CODES.USAGE,
       { compact, textLines: [`! ${parseError}`], doneFields: { code: 'INVALID_USAGE' } }
@@ -358,16 +371,29 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
     ? flags['app-data-dir']
     : (process.env.ANTIGRAVITY_APP_DATA_DIR || undefined);
 
+  const context = { dataDir, appDataDir, conversationId, workspaceRoot };
+  const emitBlueprintOutput = (payload, exitCode, opts) => outputBlueprint(payload, exitCode, opts, context);
   try {
+    if (process.env.ANTIGRAVITY_CONVERSATION_ID && conversationId !== process.env.ANTIGRAVITY_CONVERSATION_ID &&
+        !['status','validate','check-scope'].includes(command)) throw new CliUsageError('禁止代其他会话修改工程');
+    if (command === 'revise') {
+      const revision = await readBlueprintInputFromFlags(flags);
+      const res = reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, dataDir, appDataDir, revision, dryRun: Boolean(flags['dry-run']) });
+      return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, {
+        compact, textLines: !res.ok ? ['! ' + (res.message || res.code)] : [res.before + ' → ' + res.after + '：' + res.reason,
+          ...res.changes.map(c => JSON.stringify(c)), res.dryRun ? '待根会话用户单独输入：批准调度修订 ' + res.signature : '调度修订已应用。']
+      });
+    }
     if (command === 'migrate') {
-      const res = migrateBlueprintV1ToV2({ workspaceRoot, blueprintPath, conversationId, dataDir, appDataDir });
+      const mapping = flags.file || flags.stdin ? await readBlueprintInputFromFlags(flags) : {};
+      const res = migrateBlueprint({ workspaceRoot, blueprintPath, conversationId, dataDir, appDataDir, mapping, dryRun: Boolean(flags['dry-run']) });
       const exitCode = !res.ok
         ? CLI_EXIT_CODES.ERROR
-        : (res.blueprint?.status === 'needs_confirmation' ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.OK);
+        : (!res.dryRun && res.blueprint?.status === 'needs_confirmation' ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.OK);
       const textLines = res.ok
-        ? [res.migrated
-            ? `蓝图已安全迁移至 v2（原版备份：${res.backupPath || '-'}，状态：${res.blueprint?.status || ''}）`
-            : '蓝图已是 v2，无需迁移。']
+        ? [res.dryRun ? ['只读预演，待核实：' + res.pending?.join('、'), ...(res.issues || [])].join('；') : res.migrated
+            ? `蓝图已安全迁移至 v3（原版备份：${res.backupPath || '-'}，状态：${res.blueprint?.status || ''}）`
+            : '蓝图已是 v3，无需迁移。']
         : [`! ${res.message || res.code || '蓝图迁移失败'}`];
       return emitBlueprintOutput({ command, ...res }, exitCode, {
         compact,
@@ -527,8 +553,12 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       } else {
         textLines.push('蓝图确定性体检通过（无错误、无需阻塞确认）。');
       }
+      const planning = validation.ok && sanitized?.kind === 'engineering' && sanitized.version === 3
+        ? getBlueprintSchedule({ ...sanitized, status: 'draft' }).suggestions : [];
+      for (const s of planning) textLines.push('计划建议（未批准）：' + s.summary);
       appendAcceptanceCriteriaTextLines(textLines, criteria);
       return emitBlueprintOutput({
+        ...(planning.length ? { suggestions: planning } : {}),
         ok: validation.ok,
         command: 'validate',
         acceptanceCriteria: criteria,
@@ -547,6 +577,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
 
     if (command === 'approve') {
       const res = approveBlueprint({
+        appDataDir,
         workspaceRoot,
         blueprintPath,
         conversationId,
@@ -660,6 +691,18 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       });
     }
 
+    if (command === 'check-acceptance') {
+      const bp = readBlueprint(resolveBlueprintPath(conversationId, {workspaceRoot,blueprintPath,dataDir}));
+      const phase = bp?.phases.find(p => p.id === flags.phase);
+      if (!phase || bp.version !== 3 || bp.approvalHash !== computeBlueprintHash(bp) || !validateBlueprint(bp).ok ||
+          !['local','production'].includes(flags.scope || 'local')) throw new CliUsageError('请核实已批准的工程、--phase 与 --scope local|production');
+      const result = checkBlueprintDelivery(bp,phase,flags.scope === 'production' ? 'production' : 'verify',
+        {dataDir,appDataDir,now:Date.now(),match:matchPathToScopes});
+      const checks = result.checks || result.acceptance?.items || [];
+      const lines = checks.map(x => x.id + '：' + x.status + '（原始 ' + x.rawStatus + '）' + (x.evidence ? ' ' + x.evidence.reportDigest : ''));
+      return emitBlueprintOutput({command,scope:flags.scope || 'local',candidateDigest:phase.checkpoint?.digest, ...result},
+        result.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, {compact,textLines:[result.message || '当前候选核实通过',...lines]});
+    }
     if (command === 'status') {
       const resolved = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir });
       const bp = readBlueprint(resolved);
@@ -673,13 +716,21 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       const validation = validateBlueprint(bp);
       const activePhase = getActiveBlueprintPhase(bp);
       const activePhases = getActiveBlueprintPhases(bp);
-      const schedule = getBlueprintSchedule(bp);
+      const schedule = liveSchedule(bp, context, { review: true });
       const incompleteGates = getIncompleteBlueprintGates(bp);
       const criteria = bp.acceptanceCriteria || [];
       const activeIdsText = activePhases.length > 0 ? activePhases.map((p) => `${p.id}(${p.title})`).join('、') : '无';
       const textLines = [
         `蓝图状态：${bp.status}（v${bp.version || 1} ${bp.kind}），活跃阶段：${activeIdsText}，未闭环门禁：${incompleteGates.length}`
       ];
+      const metrics = schedule.report ? readEngineeringMetrics(bp, { dataDir, appDataDir }) : null;
+      if (schedule.report) {
+        textLines.push('批准指纹：' + (bp.approvalHash || '未批准'), ...schedule.report.lines, ...metrics.lines,
+          ...(schedule.recovery?.lines || []), ...(schedule.review?.lines || []), ...(schedule.experience || []));
+        for (const s of schedule.suggestions) textLines.push('待批准拆分：' + s.summary);
+        for (const s of schedule.deferred) textLines.push('同批暂缓 ' + s.id + '：' + s.reason + '；' + s.nextTrigger);
+      } else if (schedule.globalBlockReason) textLines.push(schedule.globalBlockReason);
+      if (bp.requirements?.length) textLines.push('验收要求：' + bp.requirements.map(r => r.id + '[' + r.scope + ']').join('、'));
       if (schedule.ready.length > 0) {
         textLines.push(`就绪切片（${schedule.ready.length}）：${schedule.ready.slice(0, 8).map((s) => `${s.id}[${s.phaseId}]->${s.owner}`).join('、')}`);
       }
@@ -692,6 +743,9 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       }
       appendAcceptanceCriteriaTextLines(textLines, criteria);
       const publicSchedule = {
+        ...(schedule.report ? { batch: schedule.batch.map(s => s.id), deferred: schedule.deferred,
+          suggestions: schedule.suggestions, report: schedule.report, metrics, policy: schedule.policy,
+          recovery: schedule.recovery, review: schedule.review, experience: schedule.experience, reading: schedule.reading } : {}),
         ready: schedule.ready.map(({ slice, ...rest }) => rest),
         inProgress: schedule.inProgress.map(({ slice, ...rest }) => rest),
         inReview: schedule.inReview.map(({ slice, ...rest }) => rest),
@@ -757,6 +811,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
 
     if (command === 'close') {
       const res = closeBlueprint({
+        appDataDir,
         workspaceRoot,
         blueprintPath,
         conversationId,

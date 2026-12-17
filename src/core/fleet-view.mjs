@@ -40,7 +40,10 @@ import {
   readBlueprint,
   resolveBlueprintPath
 } from './blueprint.mjs';
-import { isV2Blueprint } from './blueprint-graph.mjs';
+import { hasAcceptedSlice, isV2Blueprint, requiresMigration } from './blueprint-graph.mjs';
+import { liveSchedule } from './engineering-runtime.mjs';
+import { readEngineeringMetrics } from './engineering-metrics.mjs';
+import { redactSensitiveText } from './privacy-redact.mjs';
 import {
   estimateUsageCostUsd,
   formatModelLabel,
@@ -1678,8 +1681,7 @@ function enforceFleetResponseBudget(payload, maxResponseBytes) {
 const blueprintScopeMetaBySnapshot = new WeakMap();
 
 // 复用编队现有成员快照。静默等待、长命令和未确认的缺失均不是卡死证据（v2 覆盖全部活跃阶段）。
-export function observeBlueprintFleet(bp, members) {
-  const activePhases = getActiveBlueprintPhases(bp);
+export function observeBlueprintFleet(bp, members, schedule, activePhases = getActiveBlueprintPhases(bp)) {
   const phasesToScan = activePhases.length > 0 ? activePhases : (getActiveBlueprintPhase(bp) ? [getActiveBlueprintPhase(bp)] : []);
   const waiting = bp.paused || bp.status === 'needs_confirmation';
   const observations = [];
@@ -1692,9 +1694,9 @@ export function observeBlueprintFleet(bp, members) {
         const state = waiting ? 'paused' : live.length > 1 ? 'duplicate' : !matches.length ? 'unconfirmed'
           : !live.length ? 'retired_before_merge' : live[0].isRunning ? 'running' : 'waiting';
         observations.push({
-          slice: slice.id,
-          phaseId: phase.id,
-          owner: slice.owner,
+          slice: blueprintText(slice.id),
+          phaseId: blueprintText(phase.id),
+          owner: blueprintText(slice.owner),
           state,
           needsReconciliation: ['duplicate', 'retired_before_merge'].includes(state)
         });
@@ -1720,9 +1722,9 @@ export function observeBlueprintFleet(bp, members) {
   }
   const v2Meta = isV2Blueprint(bp)
     ? (() => {
-        const sch = getBlueprintSchedule(bp);
+        const sch = schedule ?? getBlueprintSchedule(bp);
         return {
-          activePhaseIds: activePhases.map(p => p.id),
+          activePhaseIds: activePhases.map(p => blueprintText(p.id)),
           coordinatorWriteLocked: Boolean(bp.runtime?.coordinatorWriteLocked),
           generation: bp.runtime?.generation || 1,
           readyCount: sch.ready.length,
@@ -1743,7 +1745,24 @@ export function observeBlueprintFleet(bp, members) {
   };
 }
 
-function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, members, skipSyncGitScope = false }) {
+// 只展示摘要；阻塞说明、拆分建议等自由文本可能夹带本机路径或凭据。
+function blueprintText(value, maxLen = 240) {
+  if (typeof value !== 'string') return '';
+  const text = value.replace(/(?:file:\/\/|[a-z]:[\\/]|\\\\|(?<![\p{L}\p{N}._/-])~?\/(?=\S))[^，；。\n|、]*/giu, '[本地路径]');
+  return truncateText(redactSensitiveText(text), maxLen);
+}
+
+function engineeringLines(bp, report, options) {
+  const lines = [...(report?.lines || [])];
+  try {
+    lines.push(...readEngineeringMetrics(bp, options).lines);
+  } catch {
+    lines.push('工程效率暂不可用');
+  }
+  return lines.map(line => blueprintText(line)).filter(Boolean);
+}
+
+function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, appDataDir, now, members, skipSyncGitScope = false }) {
   try {
     let workspaceRoot = '';
     const uris = Array.isArray(rootRow?.workspaceUris) ? rootRow.workspaceUris : [];
@@ -1794,48 +1813,60 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, members, s
       }
     }
 
+    const engineering = bp.kind === 'engineering';
+    const legacy = requiresMigration(bp);
+    const sch = engineering ? liveSchedule(bp, { dataDir, appDataDir, now, conversationId: rootId })
+      : isV2 ? getBlueprintSchedule(bp) : null;
+    const phaseStates = new Map(sch?.report?.phaseStates?.map(s => [s.id, s]));
     const phases = bp.phases.map((p) => {
       const allSlices = (p.stages?.build?.waves || []).flatMap((w) => w.slices || []);
-      const completedSlices = allSlices.filter((s) => s.status === 'accepted' || s.status === 'completed' || s.status === 'skipped').length;
+      const completedSlices = allSlices.filter((s) => engineering ? hasAcceptedSlice(bp, s)
+        : ['accepted', 'completed', 'skipped'].includes(s.status)).length;
       const inReviewSlices = allSlices.filter((s) => s.status === 'in_review').length;
+      const proof = phaseStates.get(p.id);
+      const confirmed = { freeze: !legacy, build: !legacy && allSlices.length > 0 && completedSlices === allSlices.length,
+        review: proof?.reviewed, verify: proof?.verified, land: proof?.landed };
       const stagesMap = {};
       for (const key of BLUEPRINT_STAGES) {
-        stagesMap[key] = p.stages?.[key]?.status || 'pending';
+        const status = p.stages?.[key]?.status || 'pending';
+        stagesMap[key] = engineering && status === 'completed' && !confirmed[key] ? 'unverified' : status;
       }
       return {
-        id: p.id,
-        title: p.title,
-        status: p.status,
-        baselineCommit: p.baselineCommit || p.stages?.land?.commitHash || '',
+        id: blueprintText(p.id),
+        title: blueprintText(p.title),
+        status: engineering && p.status === 'completed' && !proof?.landed ? 'unverified' : p.status,
+        baselineCommit: blueprintText(p.baselineCommit || p.stages?.land?.commitHash || ''),
         sliceCount: allSlices.length,
         completedSliceCount: completedSlices,
         inReviewSliceCount: inReviewSlices,
         reviewRounds: Number(p.stages?.review?.rounds || 0),
-        reviewCleanZero: Boolean(p.stages?.review?.cleanZero),
+        reviewCleanZero: Boolean(p.stages?.review?.cleanZero && (!engineering || proof?.reviewed)),
         verifyMode: p.stages?.verify?.mode || 'live',
         stages: stagesMap
       };
     });
 
     let scheduleSummary = null;
-    if (isV2) {
-      const sch = getBlueprintSchedule(bp);
+    if (sch) {
       const frozenContracts = Object.entries(bp.runtime?.contracts || {})
         .filter(([, c]) => c?.status === 'frozen' && !c?.invalidated)
-        .map(([cid]) => cid);
+        .map(([cid]) => blueprintText(cid));
+      const member = s => ({ id: blueprintText(s.id), phaseId: blueprintText(s.phaseId), owner: blueprintText(s.owner) });
       scheduleSummary = {
-        ready: sch.ready.slice(0, 8).map(s => ({ id: s.id, phaseId: s.phaseId, owner: s.owner, kind: s.kind })),
-        inProgress: sch.inProgress.slice(0, 8).map(s => ({ id: s.id, phaseId: s.phaseId, owner: s.owner })),
-        inReview: sch.inReview.slice(0, 8).map(s => ({ id: s.id, phaseId: s.phaseId, owner: s.owner })),
+        ...(engineering ? { lines: engineeringLines(bp, { lines: [...sch.report.lines,
+          ...(sch.recovery?.lines || []), ...(sch.experience || [])] }, { dataDir, appDataDir, now }) } : {}),
+        ready: sch.ready.slice(0, 8).map(s => ({ ...member(s), kind: s.kind })),
+        inProgress: sch.inProgress.slice(0, 8).map(member),
+        inReview: sch.inReview.slice(0, 8).map(member),
         blocked: sch.blocked.slice(0, 6).map(b => ({
-          id: b.id,
-          phaseId: b.phaseId,
-          reason: (b.blockedBy || [])[0]?.reason || '等待前置依赖或资源'
+          id: blueprintText(b.id),
+          phaseId: blueprintText(b.phaseId),
+          reason: blueprintText(b.blockedBy?.[0]?.reason) || '等待前置依赖或资源'
         })),
         activeResources: Object.entries(sch.activeResources || {}).slice(0, 8).map(([res, h]) => ({
-          resource: res,
-          holderId: h?.holderId || '',
-          owner: h?.owner || ''
+          resource: blueprintText(res),
+          holderId: blueprintText(h?.holderId),
+          owner: blueprintText(h?.owner)
         })),
         frozenContracts: frozenContracts.slice(0, 8)
       };
@@ -1843,22 +1874,22 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, members, s
 
     const snapshot = {
       version: bp.version || 1,
-      id: bp.id,
+      id: blueprintText(bp.id),
       kind: bp.kind,
       status: bp.status,
-      projectTitle: bp.projectTitle,
-      goal: truncateText(bp.goal, 220),
+      projectTitle: blueprintText(bp.projectTitle),
+      goal: blueprintText(bp.goal, 220),
       workspaceMode: bp.workspaceMode,
       relayLinked: Boolean(bp.relay?.linked),
       coordinatorWriteLocked: Boolean(bp.runtime?.coordinatorWriteLocked),
       generation: bp.runtime?.generation || 1,
-      confirmationReasons: (bp.confirmationReasons || []).slice(0, 5),
-      envGaps: (bp.envCheck?.gaps || []).slice(0, 5),
-      activePhaseId: activePhase?.id || '',
-      activePhaseIds: activePhases.map(p => p.id),
-      incompleteGates,
+      confirmationReasons: (bp.confirmationReasons || []).slice(0, 5).map(s => blueprintText(s)),
+      envGaps: (bp.envCheck?.gaps || []).slice(0, 5).map(s => blueprintText(s)),
+      activePhaseId: blueprintText(activePhase?.id),
+      activePhaseIds: activePhases.map(p => blueprintText(p.id)),
+      incompleteGates: incompleteGates.map(s => blueprintText(s)),
       ...(scheduleSummary ? { scheduleSummary } : {}),
-      ...(bp.orchestration ? { coordination: observeBlueprintFleet(bp, members) } : {}),
+      ...(bp.orchestration ? { coordination: observeBlueprintFleet(bp, members, sch, activePhases) } : {}),
       scopeAudit,
       phases
     };
@@ -2142,7 +2173,7 @@ export function readSessionFleet(
     const anyDataTruncated = Boolean(messagesTruncated || members.some((m) => m.dataTruncated));
     const summary = buildFleetSummary(members, memberMetaById, anyDataTruncated);
     const blueprint = buildFleetBlueprintSnapshot(rootId, rootRow, {
-      dataDir, members,
+      dataDir, appDataDir, members,
       now: safeNow,
       skipSyncGitScope
     });

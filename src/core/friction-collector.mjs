@@ -7,7 +7,8 @@
  * - 全链路 Fail-Open、零第三方依赖、UTF-8 无 BOM、遇 CLI 独占锁自动跳过
  */
 
-import { readVerificationScope } from './verification-scope.mjs';
+import { readVerificationScope, VERIFICATION_HASHES_SQL } from './verification-scope.mjs';
+import { engineeringDrafts, syncEngineeringExclusions } from './engineering-experience.mjs';
 import { createHash } from 'node:crypto';
 import {
   closeSync,
@@ -56,6 +57,7 @@ import {
   checkExclusiveLockSkip,
   consumeMemoryFeedbackSignals,
   createInboxProposal,
+  createInboxProposalInTx,
   insertFrictionSignals,
   listConversationsMissingWorkspace,
   listInboxProposals,
@@ -95,10 +97,8 @@ import { assertManagedFile, isManagedHomePath, resolveTiangongHomeForData } from
 export const DEFAULT_MAX_SESSIONS = 20;
 export const DEFAULT_WINDOW_MS = 24 * 3600 * 1000;
 export const DEFAULT_REPEAT_EDIT_THRESHOLD = 4;
-const MAX_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
-// 首次扫描只取尾页。已有游标时逐页追赶，超过本轮预算的完整行留给下一轮。
-const MAX_INCREMENTAL_PAGES = 4;
-const MAX_TRANSCRIPT_LINE_BYTES = MAX_TRANSCRIPT_TAIL_BYTES * MAX_INCREMENTAL_PAGES;
+import { MAX_TRANSCRIPT_LINE_BYTES, MAX_TRANSCRIPT_TAIL_BYTES, readTranscriptIncrementalChunk } from './transcript-chunk.mjs';
+export { parseTranscriptLine, readTranscriptIncrementalChunk } from './transcript-chunk.mjs';
 const MAX_EVENTS_CHUNK_BYTES = 512 * 1024;
 const MAX_STORED_SESSIONS = 200;
 const SESSION_STATE_TTL_MS = 7 * 24 * 3600 * 1000;
@@ -1430,82 +1430,6 @@ export function extractTranscriptFrictionSignals(
   return signals;
 }
 
-/** 已结束的损坏行或超长行可能恰好是一条回执。保留断点，让采集与回放放弃该批的无编号匹配。 */
-export function parseTranscriptLine(line, complete = true) {
-  if (Buffer.byteLength(line) >= MAX_TRANSCRIPT_LINE_BYTES) return { type: 'TRANSCRIPT_GAP' };
-  const text = line.toString('utf8').trim();
-  if (!text) return null;
-  try {
-    const value = JSON.parse(text);
-    if (value && typeof value === 'object' && !Array.isArray(value)) return value;
-  } catch {
-    // 尚未写完的文件尾半行留待下轮。
-    if (!complete) return undefined;
-  }
-  return { type: 'TRANSCRIPT_GAP' };
-}
-
-/**
- * 首次读取只扫文件尾。增量从上次游标逐页读，跨页原始字节拼好再解码。
- * 仅单行本身超过上限时才跨轮丢弃至其换行符，既不把半行当成记录，也不阻塞其后的明确回执。
- */
-export function readTranscriptIncrementalChunk(filePath, prevOffset = 0, maxBytes = MAX_TRANSCRIPT_TAIL_BYTES, discardLine = false) {
-  const empty = { entries: [], nextOffset: prevOffset, fileSize: 0, discardLine, catchingUp: true };
-  if (!filePath || !Number.isSafeInteger(maxBytes) || maxBytes <= 0) return empty;
-  let fd;
-  try {
-    const fileSize = statSync(filePath).size;
-    const resume = Number.isSafeInteger(prevOffset) && prevOffset > 0 && prevOffset <= fileSize;
-    const start = resume ? prevOffset : Math.max(0, fileSize - maxBytes);
-    let skipping = resume ? discardLine : start > 0;
-    const limit = Math.min(fileSize, start + (resume ? MAX_INCREMENTAL_PAGES : 1) * maxBytes);
-    let cursor = start;
-    let nextOffset = start;
-    const entries = [];
-    const fragments = [];
-    const parse = (complete) => {
-      const record = parseTranscriptLine(fragments.length === 1 ? fragments[0] : Buffer.concat(fragments), complete);
-      if (record) entries.push(record);
-      fragments.length = 0;
-      return record !== undefined;
-    };
-    fd = openSync(filePath, 'r');
-    while (cursor < limit) {
-      const page = Buffer.allocUnsafe(Math.min(maxBytes, limit - cursor));
-      const bytes = readSync(fd, page, 0, page.length, cursor);
-      if (!bytes) return empty;
-      const buf = page.subarray(0, bytes);
-      let pos = 0;
-      while (pos < bytes) {
-        const nl = buf.indexOf(0x0a, pos);
-        if (!skipping) fragments.push(buf.subarray(pos, nl < 0 ? bytes : nl));
-        if (nl < 0) break;
-        if (!skipping) parse(true);
-        skipping = false;
-        pos = nl + 1;
-        nextOffset = cursor + pos;
-      }
-      cursor += bytes;
-    }
-    if (skipping || (cursor === fileSize && fragments.length && parse(false))) {
-      nextOffset = cursor;
-    } else if (cursor > nextOffset && nextOffset === start && cursor < fileSize) {
-      // 整个读取预算都未见换行。清空顺序槽位，下次从断点开始找行尾。
-      entries.push({ type: 'TRANSCRIPT_GAP' });
-      skipping = true;
-      nextOffset = cursor;
-    }
-    // 文件尾半行不推进水位，但已读至文件末尾，空闲收口不必永久等待。
-    return { entries, nextOffset, fileSize, discardLine: skipping, catchingUp: cursor < fileSize };
-  } catch {
-    return empty;
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* noop */ }
-    }
-  }
-}
-
 /**
  * 将单条 events.jsonl 记录分类为门禁、降级或逃生口摩擦信号
  */
@@ -2818,6 +2742,40 @@ function recheckPendingFallbacks(ctx, { dataDir, appDataDir, skipIfLocked, now }
   }, { dataDir, skipIfLocked, now }).value;
 }
 
+// 旧安装首次采集时补齐验收隔离名单。文件扫描在写事务外做，提案在事务内再次核登记。
+function collectEngineeringDrafts({ dataDir, now, skipIfLocked }, enabled) {
+  const opts = { dataDir, now, skipIfLocked };
+  const scope = withEvolutionWriteTransaction(db => {
+    const hashes = new Set(db.prepare(VERIFICATION_HASHES_SQL).all().map(r => r.workspace_hash));
+    syncEngineeringExclusions(hashes, dataDir);
+    const pending = db.prepare(`SELECT 1 FROM evolution_inbox WHERE status='pending' AND target_kind='memory_private'
+      AND json_valid(evidence_json) AND json_extract(evidence_json,'$.source')='engineering_experience' LIMIT 1`).get();
+    return { hashes, pending };
+  }, opts).value;
+  if (!scope) return;
+  const drafts = engineeringDrafts(resolvePluginDataDir(dataDir), now, scope.hashes);
+  if (!scope.pending && (!enabled || !drafts.length)) return;
+  const byKey = new Map(drafts.map(p => [p.dedupeKey, p]));
+  const inboxSoftCap = loadSettings({ dataDir }).modules.quotaGuard.evolution.inboxSoftCap;
+  withEvolutionWriteTransaction(db => {
+    const rows = db.prepare(`SELECT id, dedupe_key, status, evidence_json FROM evolution_inbox WHERE target_kind='memory_private'
+      AND json_valid(evidence_json) AND json_extract(evidence_json,'$.source')='engineering_experience'`).all();
+    const withdraw = db.prepare(`DELETE FROM evolution_inbox WHERE id=? AND status='pending'
+      AND NOT EXISTS (SELECT 1 FROM schema_meta WHERE key='inbox_file_intent:' || evolution_inbox.id)`);
+    for (const row of rows) {
+      const draft = byKey.get(row.dedupe_key);
+      // 只撤回本来源待审草稿。已作决定的同类经验不再打扰；重复扫描不叠加计数。
+      const evidence = JSON.parse(row.evidence_json);
+      if (row.status === 'pending' && (!draft || Object.entries(draft.evidence).some(([k, v]) => evidence[k] !== v))) {
+        withdraw.run(row.id);
+      } else byKey.delete(row.dedupe_key);
+    }
+    if (enabled) for (const proposal of byKey.values()) {
+      if (createInboxProposalInTx(db, proposal, { now, inboxSoftCap }).reason === 'inbox_full') break;
+    }
+  }, opts);
+}
+
 /**
  * 执行一次确定性摩擦采集：
  * 1. 若存在 CLI 独占锁（skipIfLocked=true），直接跳过
@@ -3258,6 +3216,9 @@ export function collectFrictionSignalsOnce({
         baseResult.fallbackReview = { failed: true };
       }
     }
+
+    try { collectEngineeringDrafts({ dataDir, now: nowMs, skipIfLocked }, fallbackEnabled); }
+    catch { /* 工程经验未能核验时下一轮重试，不影响会话采集水位。 */ }
 
     const heldResult = updateHeldSignals({ held, reviewed, restore, dataDir, nowMs, skipIfLocked });
     if (heldResult.skipped) return { ...baseResult, skipped: true, reason: 'exclusive_lock', mergedPending };

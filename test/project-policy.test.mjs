@@ -583,15 +583,12 @@ test('临时静默 1h: 激活/过期/取消/损坏容错、放行质量门禁并
       }]
     }, { workspaceRoot: bpWs, conversationId: convBpStop, dataDir: env.dataDir, now });
     assert.equal(bpInit.ok, true);
-    advanceBlueprintStage({
-      workspaceRoot: bpWs,
-      conversationId: convBpStop,
-      phaseId: 'P1',
-      stage: 'build',
-      status: 'completed',
-      dataDir: env.dataDir,
-      now
+    execFileSync('git', ['-C', bpWs, 'init', '-q'], {
+      env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
     });
+    const bpCtx = { workspaceRoot: bpWs, conversationId: convBpStop, phaseId: 'P1', dataDir: env.dataDir, appDataDir: env.appDataDir, now };
+    assert.equal(advanceBlueprintStage({ ...bpCtx, stage: 'freeze' }).ok, true);
+    assert.equal(advanceBlueprintStage({ ...bpCtx, stage: 'build', status: 'in_progress' }).ok, true);
     const silentStopBp = dispatchHookEvent('Stop', {
       conversationId: convBpStop,
       workspaceRoot: bpWs,

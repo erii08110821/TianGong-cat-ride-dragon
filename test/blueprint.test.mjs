@@ -16,6 +16,7 @@ import {
   checkWriteScopesConflict,
   closeBlueprint,
   computeBlueprintHash,
+  grantSliceRepair,
   initBlueprint,
   matchPathToScopes,
   readBlueprint,
@@ -33,6 +34,7 @@ import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import { runBlueprintCli } from '../src/cli/blueprint-cli.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
+import { createBlueprintProof } from './helpers/blueprint-proof.mjs';
 
 function createBlueprintFixtureEnv() {
   const root = mkdtempSync(join(tmpdir(), 'tg-bp-'));
@@ -64,7 +66,7 @@ function createBlueprintFixtureEnv() {
     quotaSamplesPath: join(dataDir, 'quota-samples.json'),
     addConv(convId, agentName = '', parentId = '', killed = 0, status = 'CASCADE_RUN_STATUS_IDLE') {
       const db = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
-      db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)').run(
+      db.prepare('INSERT OR REPLACE INTO conversation_summaries (conversation_id, agent_name, parent_conversation_id, killed, status, last_modified_time) VALUES (?, ?, ?, ?, ?, ?)').run(
         convId, agentName, parentId, killed, status, '2026-12-09 12:00:00'
       );
       db.close();
@@ -404,10 +406,15 @@ test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、W
     assert.equal(waitConfirm.decision, 'deny');
     assert.match(waitConfirm.reason, /蓝图待确认/);
 
-    // 3) 批准后进入 ready，但 Wave 0（freeze）仍是 pending -> 拦普通并行 worker，放行 wave0-freeze
+    // 3) 批准后进入 ready；不能仅靠 wave0-* 角色名绕过冻结或认领计划外写权。
+    const proof = createBlueprintProof({ ...env, conversationId: convId, now: now + 110 });
     const approved = approveBlueprint({ workspaceRoot: env.workspaceRoot, conversationId: convId, dataDir: env.dataDir, now: now + 40 });
     assert.equal(approved.ok, true);
     assert.equal(approved.blueprint.status, 'ready');
+    assert.equal(approved.blueprint.version, 3);
+    assert.equal(approved.blueprint.acceptanceVersion, 1);
+    assert.equal(approved.blueprint.orchestration, 'swarm');
+    assert.deepEqual(approved.blueprint.phases[1].stages.build.waves[0].slices[0].requires, ['landed:P1']);
 
     const blockWave0 = dispatchHookEvent('PreToolUse', {
       conversationId: convId,
@@ -416,27 +423,19 @@ test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、W
       toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-a', model: 'gemini-4-hydrogen-xhigh', brief: '做 A' } }
     }, { ...env, now: now + 50 });
     assert.equal(blockWave0.decision, 'deny');
-    assert.match(blockWave0.reason, /Wave 0 冻结门禁/);
+    assert.match(blockWave0.reason, /共享基线冻结（freeze）/);
 
-    const allowWave0 = dispatchHookEvent('PreToolUse', {
+    const unplannedFreeze = dispatchHookEvent('PreToolUse', {
       conversationId: convId,
       workspacePaths: [env.workspaceRoot],
       lastUserInput: '先做 Wave 0',
       toolCall: { name: 'swarm', args: { action: 'add', name: 'wave0-contracts', model: 'gemini-4-neon-xhigh', brief: '冻结契约' } }
     }, { ...env, now: now + 55 });
-    assert.equal(allowWave0.decision, 'allow');
+    assert.equal(unplannedFreeze.decision, 'deny');
+    assert.match(unplannedFreeze.reason, /owner/);
 
     // 4) 推进 freeze 完成 -> 放行普通并行切片 worker-a
-    advanceBlueprintStage({
-      workspaceRoot: env.workspaceRoot,
-      conversationId: convId,
-      phaseId: 'P1',
-      stage: 'freeze',
-      status: 'completed',
-      summary: 'types.mjs 已冻结',
-      dataDir: env.dataDir,
-      now: now + 60
-    });
+    proof.advance({ phaseId: 'P1', stage: 'freeze', summary: 'types.mjs 已冻结', now: now + 60 });
     const allowBuild = dispatchHookEvent('PreToolUse', {
       conversationId: convId,
       workspacePaths: [env.workspaceRoot],
@@ -444,6 +443,12 @@ test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、W
       toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-a', model: 'gemini-4-hydrogen-xhigh', brief: '做 A' } }
     }, { ...env, now: now + 70 });
     assert.equal(allowBuild.decision, 'allow');
+    assert.match(allowBuild.overwrite.brief, /src\/mod-a/);
+    const parallel = dispatchHookEvent('PreToolUse', {
+      conversationId: convId, workspacePaths: [env.workspaceRoot], lastUserInput: '并行做 B',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-b', model: 'gemini-4-hydrogen-xhigh', brief: '做 B' } }
+    }, { ...env, now: now + 75 });
+    assert.equal(parallel.decision, 'allow', parallel.reason);
 
     // 5) PreInvocation 注入次级手册与蓝图锚点，且压缩发生后自动重注 1 次
     const preFirst = dispatchHookEvent('PreInvocation', {
@@ -507,23 +512,13 @@ test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、W
     assert.deepEqual(scopeRes.inScope, ['src/shared/types.mjs', 'src/mod-a/core.mjs']);
     assert.deepEqual(scopeRes.outOfScope, ['src/unauthorized/hack.mjs']);
 
-    // 8) 推进 P1 的 build -> review -> verify -> land 完成，验证自动同步 relay 完成 P1 并切入 P2
-    advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: convId, phaseId: 'P1', stage: 'build', status: 'completed', dataDir: env.dataDir, now: now + 110 });
-    advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: convId, phaseId: 'P1', stage: 'review', status: 'completed', rounds: 2, cleanZero: true, dataDir: env.dataDir, now: now + 120 });
-    advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: convId, phaseId: 'P1', stage: 'verify', status: 'completed', evidence: '实机 CLI 跑通', dataDir: env.dataDir, now: now + 130 });
-    const landRes = advanceBlueprintStage({
-      workspaceRoot: env.workspaceRoot,
-      conversationId: convId,
-      phaseId: 'P1',
-      stage: 'land',
-      status: 'completed',
-      commitHash: 'abc1234',
-      summary: 'P1 收官',
-      dataDir: env.dataDir,
-      appDataDir: env.appDataDir,
-      quotaSamplesPath: env.quotaSamplesPath,
-      now: now + 140
-    });
+    // 8) 主规划的完成声明不能落地，独立取证通过后才同步 relay。
+    for (const stage of ['build', 'review', 'verify', 'land']) {
+      const claimed = advanceBlueprintStage({ ...proof.opts(), phaseId: 'P1', stage, status: 'completed',
+        rounds: 2, cleanZero: true, evidence: '实机 CLI 跑通', commitHash: 'abc1234' });
+      assert.equal(claimed.ok, false, stage);
+    }
+    const landRes = proof.land('P1');
     assert.equal(landRes.ok, true);
     assert.equal(landRes.relaySync?.synced, true);
     assert.equal(landRes.relaySync?.shouldRelay, true, '已触发 1 次压缩且尚有 P2，应立即提示换棒');
@@ -541,16 +536,19 @@ test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、W
     assert.equal(fleet.blueprint.relayLinked, true);
     assert.equal(fleet.blueprint.phases[0].stages.land, 'completed');
 
-    // 10) closeBlueprint 完结并同步关闭接力链
-    const closed = closeBlueprint({ workspaceRoot: env.workspaceRoot, conversationId: convId, dataDir: env.dataDir, now: now + 160 });
+    // 10) 换棒提醒不等于交付；P2 未做时只能明确放弃并停用接力链。
+    assert.equal(closeBlueprint(proof.opts()).ok, false);
+    assert.equal(readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json')).enabled, true);
+    const closed = closeBlueprint({ ...proof.opts(), abandoned: true, reason: '明确放弃二期' });
     assert.equal(closed.ok, true);
-    assert.equal(readBlueprint(join(env.workspaceRoot, BLUEPRINT_REL_PATH)).status, 'completed');
+    assert.equal(readBlueprint(join(env.workspaceRoot, BLUEPRINT_REL_PATH)).status, 'abandoned');
     assert.equal(readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json')).enabled, false);
 
-    // 审计事件已记录关键规则
-    const rules = new Set(readEvents({ dataDir: env.dataDir, limit: 50 }).map((e) => e.rule));
+    // 审计事件已记录关键规则，新图冻结阻塞属于整批派工检查。
+    const events = readEvents({ dataDir: env.dataDir, limit: 50 });
+    const rules = new Set(events.map(e => e.rule));
     assert.ok(rules.has('require_swarm_blueprint'));
-    assert.ok(rules.has('block_blueprint_wave0_unfrozen'));
+    assert.ok(events.some(e => e.action === 'deny' && /共享基线冻结/.test(e.reason)));
     assert.ok(rules.has('stop_blueprint_incomplete'));
   } finally {
     env.cleanup();
@@ -578,21 +576,28 @@ test('blueprint-cli: 端到端命令行 init -> status -> advance -> close 闭�
       }
     };
 
-    const r1 = await capture(['init', '--workspace', env.workspaceRoot, '--file', inputPath, '--data-dir', env.dataDir]);
+    const conversationId = 'c-cli-owner';
+    const proof = createBlueprintProof({ ...env, conversationId });
+    const args = ['--workspace', env.workspaceRoot, '--conversation', conversationId, '--data-dir', env.dataDir, '--app-data-dir', env.appDataDir];
+    const r1 = await capture(['init', ...args, '--file', inputPath]);
     assert.equal(r1.code, 0);
     assert.equal(r1.json.ok, true);
     assert.equal(r1.json.status, 'ready');
 
-    const r2 = await capture(['status', '--workspace', env.workspaceRoot, '--data-dir', env.dataDir]);
+    const r2 = await capture(['status', ...args]);
     assert.equal(r2.code, 0);
     assert.equal(r2.json.status, 'ready');
     assert.equal(r2.json.activePhase.id, 'P1');
 
-    const r3 = await capture(['advance', '--workspace', env.workspaceRoot, '--phase', 'P1', '--stage', 'freeze', '--status', 'completed', '--data-dir', env.dataDir]);
+    const r3 = await capture(['advance', ...args, '--phase', 'P1', '--stage', 'freeze', '--status', 'completed']);
     assert.equal(r3.code, 0);
     assert.equal(r3.json.phase.stages.freeze.status, 'completed');
 
-    const r4 = await capture(['close', '--workspace', env.workspaceRoot, '--data-dir', env.dataDir]);
+    const refused = await capture(['close', ...args]);
+    assert.notEqual(refused.code, 0);
+    assert.equal(refused.json.ok, false);
+    proof.land('P1');
+    const r4 = await capture(['close', ...args]);
     assert.equal(r4.code, 0);
     assert.equal(r4.json.blueprint.status, 'completed');
   } finally {
@@ -617,9 +622,11 @@ test('blueprint 盲审回归(Major-1..4 & Minor-1..5): 分段 glob、Wave0 in_pr
     env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
 
     // Minor-4: 会话在首次 /swarm 注入前已有 CHECKPOINT 时，首注不得误标「压缩后锚点重注」
-    env.writeTranscript(conv1, [{ type: 'CHECKPOINT', content: '# old' }]);
+    const compacted = 'c-bp-reg-compacted';
+    env.addConv(compacted);
+    env.writeTranscript(compacted, [{ type: 'CHECKPOINT', content: '# old' }]);
     const firstInject = dispatchHookEvent('PreInvocation', {
-      conversationId: conv1,
+      conversationId: compacted,
       workspacePaths: [env.workspaceRoot],
       invocationNum: 0,
       lastUserInput: '/swarm 首注检查'
@@ -659,20 +666,14 @@ test('blueprint 盲审回归(Major-1..4 & Minor-1..5): 分段 glob、Wave0 in_pr
       now: now + 20
     });
     assert.equal(rejectUnapproved.ok, false);
-    assert.equal(rejectUnapproved.code, 'BLUEPRINT_NOT_EXECUTABLE');
+    assert.equal(rejectUnapproved.code, 'BLUEPRINT_NOT_EXECUTABLE', '待批准属于需要用户决策，不是已批准版本漂移');
+    assert.equal(readBlueprint(bpInit.blueprintPath).status, 'needs_confirmation');
 
-    approveBlueprint({ workspaceRoot: env.workspaceRoot, conversationId: conv1, dataDir: env.dataDir, now: now + 30 });
+    const proof = createBlueprintProof({ ...env, conversationId: conv1, now: now + 60 });
+    assert.ok(approveBlueprint({ workspaceRoot: env.workspaceRoot, conversationId: conv1, dataDir: env.dataDir, now: now + 30 }).ok);
 
-    // Major-4: Wave 0 处于 in_progress 时，仍必须拦截普通并行 worker（仅放行 wave0-*）
-    advanceBlueprintStage({
-      workspaceRoot: env.workspaceRoot,
-      conversationId: conv1,
-      phaseId: 'P1',
-      stage: 'freeze',
-      status: 'in_progress',
-      dataDir: env.dataDir,
-      now: now + 40
-    });
+    // Major-4: Wave 0 处于 in_progress 时，仍必须拦截普通并行 worker。
+    proof.advance({ phaseId: 'P1', stage: 'freeze', status: 'in_progress', now: now + 40 });
     const blockDuringInProgress = dispatchHookEvent('PreToolUse', {
       conversationId: conv1,
       workspacePaths: [env.workspaceRoot],
@@ -680,24 +681,27 @@ test('blueprint 盲审回归(Major-1..4 & Minor-1..5): 分段 glob、Wave0 in_pr
       toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-a', model: 'gemini-4-hydrogen-xhigh', brief: '抢跑' } }
     }, { ...env, now: now + 50 });
     assert.equal(blockDuringInProgress.decision, 'deny');
-    assert.match(blockDuringInProgress.reason, /Wave 0 冻结门禁/);
+    assert.match(blockDuringInProgress.reason, /共享基线冻结（freeze）/);
 
-    // Minor-3: 单切片全完成后再回退 pending，build.status 须同步回落
-    advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: conv1, phaseId: 'P1', stage: 'freeze', status: 'completed', dataDir: env.dataDir, now: now + 60 });
-    advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: conv1, phaseId: 'P1', sliceId: 'S1', status: 'completed', dataDir: env.dataDir, now: now + 65 });
-    advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: conv1, phaseId: 'P1', sliceId: 'S2', status: 'completed', dataDir: env.dataDir, now: now + 70 });
+    // Minor-3: 全部切片独立验收后不得手填 pending；授予返修权后 build 必须同步回落。
+    proof.advance({ phaseId: 'P1', stage: 'freeze' });
+    proof.accept('S1');
+    proof.accept('S2');
     assert.equal(readBlueprint(bpInit.blueprintPath).phases[0].stages.build.status, 'completed');
-    advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: conv1, phaseId: 'P1', sliceId: 'S2', status: 'pending', dataDir: env.dataDir, now: now + 75 });
+    assert.equal(advanceBlueprintStage({ ...proof.opts(), sliceId: 'S2', status: 'pending' }).code, 'RECONCILE_REQUIRED');
+    const repair = grantSliceRepair({ ...proof.opts(), sliceId: 'S2', memberName: 'fixer-b',
+      model: 'gemini-4-hydrogen-xhigh', reason: '补齐 B 的导出边界' });
+    assert.equal(repair.ok, true, repair.message);
     assert.equal(readBlueprint(bpInit.blueprintPath).phases[0].stages.build.status, 'in_progress');
 
     // Major-1 & Minor-5: 推进全部 Phase 到 land 完成 -> 蓝图 completed、自动停用旧 relay-state.json、Fleet 不再扫描 scopeAudit
-    advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: conv1, phaseId: 'P1', stage: 'land', status: 'completed', dataDir: env.dataDir, now: now + 80 });
-    const finalLand = advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: conv1, phaseId: 'P2', stage: 'land', status: 'completed', dataDir: env.dataDir, now: now + 90 });
+    proof.land('P1');
+    const finalLand = proof.land('P2');
     assert.equal(finalLand.blueprintStatus, 'completed');
     assert.equal(finalLand.relaySync?.relayClosed, true);
     assert.equal(readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json')).enabled, false);
 
-    const fleetCompleted = readSessionFleet(conv1, { dataDir: env.dataDir, appDataDir: env.appDataDir, forceRefresh: true, now: now + 95 });
+    const fleetCompleted = readSessionFleet(conv1, { ...proof.opts(), forceRefresh: true });
     assert.equal(fleetCompleted.blueprint?.status, 'completed');
     assert.equal(fleetCompleted.blueprint?.scopeAudit, null, '已闭环蓝图不得继续触发 git 片外扫描');
 
@@ -708,10 +712,10 @@ test('blueprint 盲审回归(Major-1..4 & Minor-1..5): 分段 glob、Wave0 in_pr
       projectTitle: '二期新任务',
       phases: [
         { ...makeSampleEngineeringBlueprint().phases[0], id: 'N1', title: '新段一' },
-        { ...makeSampleEngineeringBlueprint().phases[0], id: 'N2', title: '新段二', stages: { ...makeSampleEngineeringBlueprint().phases[0].stages, build: { waves: [{ id: 'W1', slices: [{ id: 'N2-S1', owner: 'wn2', writeScopes: ['src/n2.mjs'], verifyCmd: 'npm test' }] }] } } }
+        { ...makeSampleEngineeringBlueprint().phases[0], id: 'N2', title: '新段二', stages: { ...makeSampleEngineeringBlueprint().phases[0].stages, freeze: { sharedFiles: [], contracts: [] }, build: { waves: [{ id: 'W1', slices: [{ id: 'N2-S1', owner: 'wn2', writeScopes: ['src/n2.mjs'], verifyCmd: 'npm test' }] }] } } }
       ]
-    }), { workspaceRoot: env.workspaceRoot, conversationId: conv2, dataDir: env.dataDir, now: now + 100 });
-    assert.equal(reinit.ok, true);
+    }), { ...proof.opts(), conversationId: conv2 });
+    assert.equal(reinit.ok, true, reinit.message || JSON.stringify(reinit.validation));
     const newRelay = readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json'));
     assert.equal(newRelay.enabled, true);
     assert.equal(newRelay.activeConversationId, conv2);
@@ -735,8 +739,16 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       dataDir: env.dataDir,
       now
     });
-    assert.equal(bpEmpty.ok, true);
-    advanceBlueprintStage({
+    assert.equal(bpEmpty.ok, false, '新工程不能使用空会话身份初始化');
+    const unboundPath = join(env.workspaceRoot, BLUEPRINT_REL_PATH);
+    assert.equal(existsSync(unboundPath), false);
+    mkdirSync(join(env.workspaceRoot, '.tiangong'), { recursive: true });
+    const raw = JSON.stringify(makeSampleEngineeringBlueprint({
+      version: 1, workspaceRoot: env.workspaceRoot, status: 'ready', activeConversationId: ''
+    }));
+    writeFileSync(unboundPath, raw);
+    assert.equal(readBlueprint(unboundPath).activeConversationId, '');
+    const unboundAdvance = advanceBlueprintStage({
       workspaceRoot: env.workspaceRoot,
       conversationId: '',
       phaseId: 'P1',
@@ -745,6 +757,8 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       dataDir: env.dataDir,
       now: now + 5
     });
+    assert.equal(unboundAdvance.ok, false);
+    assert.equal(readFileSync(unboundPath, 'utf8'), raw);
     const unrelatedStop = dispatchHookEvent('Stop', {
       conversationId: convInitEmpty,
       workspacePaths: [env.workspaceRoot],
@@ -796,13 +810,13 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
     assert.equal(resolvedForResearch, resInit.blueprintPath, '多工作区必须优先解析当前会话绑定蓝图而非列表首仓库');
 
     // 4) 工程蓝图：P1 完成后在热缓存中推进 P2 Wave 2（build=in_progress）即使上下文 310K 也不得被接力硬闸半途误杀；
-    // 且 verifier/final-audit 放行，同会话重 init 保留 hops 历史，markRelayStageCompleted 反向同步蓝图
+    // 同会话重 init 保留 hops 历史；接力登记不得反向落地工程。
     const wsEng = join(env.root, 'ws-eng2');
     mkdirSync(wsEng, { recursive: true });
     const convEng = 'c-bp-eng2';
-    env.addConv(convEng);
+    const proof = createBlueprintProof({ ...env, workspaceRoot: wsEng, conversationId: convEng, now: now + 60 });
     env.setConvGen(convEng, { ctxTokens: 310_000, lastRequestMs: now });
-    const twoPhaseBp = makeSampleEngineeringBlueprint({
+    const threePhaseBp = makeSampleEngineeringBlueprint({
       phases: [
         makeSampleEngineeringBlueprint().phases[0],
         {
@@ -811,7 +825,10 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
           status: 'pending',
           stages: {
             freeze: { status: 'skipped', sharedFiles: [], contracts: [] },
-            build: { waves: [{ id: 'W1', slices: [{ id: 'P2-S1', owner: 'worker-c', writeScopes: ['src/mod-c/**'], verifyCmd: 'npm test' }] }] },
+            build: { waves: [{ id: 'W1', slices: [
+              { id: 'P2-S1', owner: 'worker-c', writeScopes: ['src/mod-c/**'], verifyCmd: 'npm test' },
+              { id: 'P2-S2', owner: 'worker-d', writeScopes: ['src/mod-d/**'], verifyCmd: 'npm test' }
+            ] }] },
             review: { strategy: 'single', invariants: ['无回归'] },
             verify: { mode: 'live', entryPoints: ['npm test'], scenarios: ['P2主流程'] },
             land: { regressionCmd: 'npm test', commitStrategy: '阶段提交' }
@@ -819,7 +836,15 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
         }
       ]
     });
-    const engBp = initBlueprint(twoPhaseBp, {
+    // P2 不是最后一项，310K 应走预防水位而不是末项上限；P3 必须在批准前写入。
+    const nextPhase = id => ({
+      id, title: `${id} 收口`,
+      stages: { ...structuredClone(threePhaseBp.phases[1].stages), build: { waves: [{ id: 'W1', slices: [
+        { id: `${id}-S1`, owner: `worker-${id}`, writeScopes: [`src/${id}.mjs`], verifyCmd: 'npm test' }
+      ] }] } }
+    });
+    threePhaseBp.phases.push(nextPhase('P3'));
+    const engBp = initBlueprint(threePhaseBp, {
       workspaceRoot: wsEng,
       conversationId: convEng,
       dataDir: env.dataDir,
@@ -848,44 +873,32 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       return cur;
     });
     const reInitMerge = initBlueprint({
-      ...twoPhaseBp,
-      projectTitle: '增量调整项目',
-      phases: [
-        ...twoPhaseBp.phases,
-        {
-          id: 'P3',
-          title: '第三阶段',
-          status: 'pending',
-          stages: {
-            freeze: { status: 'skipped', sharedFiles: [], contracts: [] },
-            build: { waves: [{ id: 'W1', slices: [{ id: 'P3-S1', owner: 'worker-p3', writeScopes: ['src/p3.mjs'], verifyCmd: 'npm test' }] }] },
-            review: { strategy: 'single', invariants: ['无回归'] },
-            verify: { mode: 'live', entryPoints: ['npm test'], scenarios: ['主流程'] },
-            land: { regressionCmd: 'npm test', commitStrategy: '阶段提交' }
-          }
-        }
-      ]
+      ...threePhaseBp,
+      phases: [...threePhaseBp.phases, nextPhase('P4')]
     }, { workspaceRoot: wsEng, conversationId: convEng, dataDir: env.dataDir, now: now + 50 });
-    assert.equal(reInitMerge.ok, true);
+    assert.equal(reInitMerge.ok, false, '不能通过 init 擅自增加已批准阶段');
+    assert.equal(reInitMerge.code, 'PLAN_IN_PROGRESS');
+    const resumed = initBlueprint(threePhaseBp, proof.opts());
+    assert.equal(resumed.resumed, true);
     const mergedRelay = readRelayState(relayPath);
     assert.equal(mergedRelay.hopCount, 1, '同活跃链重 init 不得清零 hopCount');
     assert.equal(mergedRelay.hops.length, 1, '同活跃链重 init 不得清零 hops');
     assert.deepEqual(mergedRelay.stages.map((s) => s.id), ['P1', 'P2', 'P3']);
 
-    // 通过 markRelayStageCompleted 反向同步 P1 的蓝图 land=completed
-    markRelayStageCompleted({
-      workspaceRoot: wsEng,
-      stageId: 'P1',
-      baselineCommit: 'deadbeef',
-      summary: 'relay 侧收口 P1',
-      conversationId: convEng,
-      dataDir: env.dataDir,
-      now: now + 60
-    });
+    // 接力状态只接受蓝图验收的正向同步，不得靠 baselineCommit 反向制造通过。
+    const beforeMark = readBlueprint(engBp.blueprintPath);
+    assert.throws(() => markRelayStageCompleted({
+      ...proof.opts(), stageId: 'P1', baselineCommit: 'deadbeef', summary: 'relay 侧收口 P1'
+    }), /工程蓝图.*验收/);
+    assert.deepEqual(readBlueprint(engBp.blueprintPath), beforeMark);
+    assert.deepEqual(readRelayState(relayPath), mergedRelay);
+    proof.land('P1');
     const syncedBp = readBlueprint(engBp.blueprintPath);
     assert.equal(syncedBp.phases[0].stages.land.status, 'completed');
     assert.equal(syncedBp.phases[0].status, 'completed');
-    assert.equal(syncedBp.phases[1].status, 'in_progress');
+    assert.equal(readRelayState(relayPath).stages[0].status, 'completed');
+    assert.equal(syncedBp.phases[1].stages.build.status, 'pending');
+    const boundaryAt = proof.opts().now;
 
     // 此时处于 P1->P2 边界（P2 尚未开始）且 ctx=310K -> 接力硬闸应拦截新开实施 worker，但放行 verifier/final-audit
     const boundaryDeny = dispatchHookEvent('PreToolUse', {
@@ -893,7 +906,7 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       workspacePaths: [wsEng],
       lastUserInput: '继续 P2',
       toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-c', model: 'gemini-4-hydrogen-xhigh', brief: '开 P2' } }
-    }, { ...env, now: now + 70 });
+    }, { ...env, now: boundaryAt });
     assert.equal(boundaryDeny.decision, 'deny');
     assert.match(boundaryDeny.reason, /接力换棒硬闸/);
     assert.match(boundaryDeny.reason, /--conversation/);
@@ -902,27 +915,25 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       conversationId: convEng,
       workspacePaths: [wsEng],
       lastUserInput: '收尾验证',
-      toolCall: { name: 'swarm', args: { action: 'add', name: 'final-audit-l1', model: 'gemini-4-neon-xhigh', brief: '终审' } }
-    }, { ...env, now: now + 72 });
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'final-p1', model: 'gemini-4-neon-xhigh', brief: '[readonly]\nTG-TASK final P1\n独立核对 P1 契约' } }
+    }, { ...env, now: boundaryAt + 2 });
     assert.deepEqual(verifierPass, { decision: 'allow' });
 
-    // 一旦 P2 已进入 build=in_progress（热缓存推进 P2 Wave 2），未撞压缩时接力硬闸绝不半途误杀
-    advanceBlueprintStage({
-      workspaceRoot: wsEng,
-      conversationId: convEng,
-      phaseId: 'P2',
-      stage: 'build',
-      status: 'in_progress',
-      dataDir: env.dataDir,
-      now: now + 75
-    });
+    // 用户在边界明确要求继续，P2 实际存在在途切片后，后续派工不再需要逃生口。
+    proof.advance({ phaseId: 'P2', stage: 'freeze', now: boundaryAt + 4 });
+    const startP2 = dispatchHookEvent('PreToolUse', {
+      conversationId: convEng, workspacePaths: [wsEng], lastUserInput: '本棒继续 P2 #skip-relay',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-d', model: 'gemini-4-hydrogen-xhigh', brief: '开 P2' } }
+    }, { ...env, now: boundaryAt + 5 });
+    assert.equal(startP2.decision, 'allow', startP2.reason);
     const midPhasePass = dispatchHookEvent('PreToolUse', {
       conversationId: convEng,
       workspacePaths: [wsEng],
       lastUserInput: '派发 P2 Wave 2',
       toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-c', model: 'gemini-4-hydrogen-xhigh', brief: 'P2 W2' } }
-    }, { ...env, now: now + 80 });
-    assert.deepEqual(midPhasePass, { decision: 'allow' }, 'P2 已开始实施且未撞压缩时不得误杀同阶段后续波次');
+    }, { ...env, now: boundaryAt + 10 });
+    assert.equal(midPhasePass.decision, 'allow', 'P2 已开始实施且未撞压缩时不得误杀同阶段后续波次');
+    assert.match(midPhasePass.overwrite.brief, /src\/mod-c/);
 
     // 5) 异步范围巡检 checkBlueprintWorkspaceScopeAsync & readSessionFleetAsync 正常回填 scopeAudit
     const asyncScope = await checkBlueprintWorkspaceScopeAsync({
@@ -931,7 +942,7 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       conversationId: convEng,
       phaseId: 'P2',
       dataDir: env.dataDir,
-      now: now + 90,
+      now: boundaryAt + 20,
       gitChangedFilesAsyncFn: async () => ['src/mod-c/index.mjs', 'src/outside.mjs']
     });
     assert.equal(asyncScope.ok, true);
@@ -942,7 +953,7 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       dataDir: env.dataDir,
       appDataDir: env.appDataDir,
       forceRefresh: true,
-      now: now + 95
+      now: boundaryAt + 25
     });
     assert.equal(fleetAsync.found, true);
     assert.ok(fleetAsync.blueprint);
@@ -953,7 +964,7 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       workspacePaths: [wsEng],
       invocationNum: 1,
       lastUserInput: '/swarm 启动'
-    }, { ...env, now: now + 100 });
+    }, { ...env, now: boundaryAt + 30 });
     assert.ok(preFirst.injectSteps?.some((s) => s.systemMessage?.systemMessage?.includes('天工实时配置表')));
     env.writeTranscript(convEng, [{ type: 'CHECKPOINT', step_index: 99 }]);
     const preAfterCompact = dispatchHookEvent('PreInvocation', {
@@ -961,7 +972,7 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       workspacePaths: [wsEng],
       invocationNum: 2,
       lastUserInput: '继续 P2'
-    }, { ...env, now: now + 110 });
+    }, { ...env, now: boundaryAt + 40 });
     assert.ok(
       preAfterCompact.injectSteps?.some((s) => s.systemMessage?.systemMessage?.includes('天工压缩后锚点重注')),
       '波间全员退役压缩后须借助绑定蓝图自动重注 Swarm 配表与手册'
@@ -1014,8 +1025,15 @@ test('blueprint acceptanceCriteria: 向后兼容、指纹感知、执行板渲�
     assert.ok(boardMd.includes(`- [ ] ${criteria[1]}`));
 
     // 3) blueprint-cli: init / validate / status 的 JSON 与 --text 输出透出 acceptanceCriteria
+    const mapRequirements = anchors => anchors.map((_, criterionIndex) => ({
+      id: `R${criterionIndex + 1}`, criterionIndex, source: `§${criterionIndex + 1}`,
+      phaseId: 'P1', sliceId: criterionIndex === 1 ? 'S2' : 'S1',
+      scope: 'local', kind: 'test', command: 'npm test', environment: 'ci', reportPath: 'artifacts/test.json',
+      cases: [{ id: `T${criterionIndex + 1}`, assertions: ['A1'] }], requiresSignoff: false
+    }));
     const twoPhaseInput = makeSampleEngineeringBlueprint({
       acceptanceCriteria: criteria,
+      requirements: mapRequirements(criteria),
       phases: [
         makeSampleEngineeringBlueprint().phases[0],
         {
@@ -1062,6 +1080,10 @@ test('blueprint acceptanceCriteria: 向后兼容、指纹感知、执行板渲�
     assert.match(valTextRes.stdout, /acceptanceCriteriaCount=2/);
 
     const convId = 'c-bp-criteria-1';
+    const ctx = { workspaceRoot: env.workspaceRoot, conversationId: convId, dataDir: env.dataDir, now, saveDraftOnError: false };
+    const incomplete = initBlueprint({ ...twoPhaseInput, requirements: twoPhaseInput.requirements.slice(0, 1) }, ctx);
+    assert.equal(incomplete.ok, false);
+    assert.match(incomplete.validation.errors.join(' '), /锚点\[1\]尚未映射/);
     const initJsonRes = await captureCli(['init', '--workspace', env.workspaceRoot, '--file', inputPath, '--conversation', convId, '--data-dir', env.dataDir]);
     assert.equal(initJsonRes.code, 0);
     const initJson = JSON.parse(initJsonRes.stdout);
@@ -1083,7 +1105,7 @@ test('blueprint acceptanceCriteria: 向后兼容、指纹感知、执行板渲�
 
     const initTextWs = join(env.root, 'ws-cli-text');
     mkdirSync(initTextWs, { recursive: true });
-    const initTextRes = await captureCli(['init', '--workspace', initTextWs, '--file', inputPath, '--data-dir', env.dataDir, '--text']);
+    const initTextRes = await captureCli(['init', '--workspace', initTextWs, '--file', inputPath, '--conversation', 'c-bp-criteria-text', '--data-dir', env.dataDir, '--text']);
     assert.equal(initTextRes.code, 0);
     assert.match(initTextRes.stdout, /原始验收锚点（2 项）：/);
     assert.ok(initTextRes.stdout.includes(`- [ ] ${criteria[0]}`));
@@ -1113,11 +1135,17 @@ test('blueprint acceptanceCriteria: 向后兼容、指纹感知、执行板渲�
       return cur;
     });
     const updatedCriteria = [...criteria, '新增第三条不可漂移硬约束'];
+    const beforeUpdate = readBlueprint(join(env.workspaceRoot, BLUEPRINT_REL_PATH));
+    const rewritten = mapRequirements(updatedCriteria);
+    rewritten[0].environment = 'another';
+    assert.equal(initBlueprint({ ...twoPhaseInput, acceptanceCriteria: updatedCriteria, requirements: rewritten }, ctx).ok, false);
     const reInitRes = initBlueprint({
       ...twoPhaseInput,
-      acceptanceCriteria: updatedCriteria
-    }, { workspaceRoot: env.workspaceRoot, conversationId: convId, dataDir: env.dataDir, now: now + 10 });
-    assert.equal(reInitRes.ok, true);
+      acceptanceCriteria: updatedCriteria, requirements: mapRequirements(updatedCriteria)
+    }, { ...ctx, now: now + 10 });
+    assert.equal(reInitRes.ok, true, reInitRes.message);
+    assert.notEqual(reInitRes.blueprint.approvalHash, beforeUpdate.approvalHash);
+    assert.deepEqual(reInitRes.blueprint.requirements, mapRequirements(updatedCriteria));
     const syncedRelay = readRelayState(relayStatePath);
     assert.equal(syncedRelay.hopCount, 1);
     assert.deepEqual(syncedRelay.acceptanceCriteria, updatedCriteria);

@@ -7,12 +7,13 @@ import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'node:child_process';
 import {
-  advanceBlueprintStage, approveBlueprint, clearBlueprintBinding, initBlueprint, readBlueprint, updateBlueprint
+  advanceBlueprintStage, approveBlueprint, clearBlueprintBinding, closeBlueprint, initBlueprint, readBlueprint, updateBlueprint
 } from '../src/core/blueprint.mjs';
 import { loadSettings } from '../src/core/settings.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { buildSwarmPlaybookAnchor, evaluateBlueprintPreToolSpawnGate } from '../src/modules/quota-guard/blueprint-guard.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
+import { createBlueprintProof } from './helpers/blueprint-proof.mjs';
 
 const L1 = 'gemini-4-neon-xhigh';
 const L2 = 'gemini-4-hydrogen-xhigh';
@@ -58,7 +59,7 @@ function fixture(t) {
   };
   const init = (input = plan(), args) => {
     // 新图真实执行 freeze 时要从独立工作树读取基线。只在合成临时目录初始化空仓，不写索引。
-    if (input.orchestration) execFileSync('git', ['-C', workspaceRoot, 'init', '-q'], {
+    execFileSync('git', ['-C', workspaceRoot, 'init', '-q'], {
       windowsHide: true, env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
     });
     const result = initBlueprint(input, { ...opts, ...args });
@@ -93,7 +94,7 @@ for (const [label, tool] of [['self', sub('job-1')], ['自定义', sub('job-1', 
     const path = init(input, { requireApproval: true });
     deny(tool, /待确认/);
     assert.ok(approveBlueprint(opts).ok);
-    deny(tool, /Wave 0/);
+    deny(tool, /共享基线冻结（freeze）/);
     assert.ok(advanceBlueprintStage({ ...opts, stage: 'freeze' }).ok);
     setStatus(path, bp => { bp.paused = true; });
     deny(tool, /暂停/);
@@ -164,23 +165,42 @@ test('W2 n 批量、对象显式名字、跨波依赖和已完成切片', t => {
   const { init, deny, allow, opts } = fixture(t);
   const path = init();
   allow(swarm('bundle', { tasks: [{ name: 'job-1' }, { name: 'job-2' }] }));
-  for (const sliceId of ['b', 'c']) assert.ok(advanceBlueprintStage({ ...opts, sliceId, status: 'completed' }).ok);
+  const proof = createBlueprintProof(opts);
+  for (const sliceId of ['b', 'c']) {
+    assert.equal(advanceBlueprintStage({ ...opts, sliceId, status: 'completed' }).ok, false);
+    proof.accept(sliceId);
+  }
   deny(swarm('job-2'), /切片|完成/);
-  setStatus(path, bp => { bp.phases[0].stages.build.waves[0].slices[0].status = 'skipped'; });
-  deny(swarm('next'), /依赖/);
-  assert.ok(advanceBlueprintStage({ ...opts, sliceId: 'a' }).ok);
+  const before = readFileSync(path, 'utf8');
+  for (const status of ['skipped', 'completed', 'accepted']) {
+    const tampered = JSON.parse(before);
+    tampered.phases[0].stages.build.waves[0].slices[0].status = status;
+    writeFileSync(path, JSON.stringify(tampered));
+    deny(swarm('next'), /依赖|未就绪|未验收/);
+  }
+  writeFileSync(path, before);
+  proof.accept('a');
   allow(swarm('next'));
 });
 
 test('依赖就绪直接释放：不等无关慢线，先行者未合流或写范围相交仍阻塞', t => {
   const { init, opts, deny, allow } = fixture(t);
-  const input = plan();
-  input.phases[0].stages.build.waves[1].slices.push(slice('e', 'wait', { writeScopes: ['src/b.js'], dependsOn: ['a'] }));
+  const input = plan({ version: 2 });
+  const [first, second] = input.phases[0].stages.build.waves;
+  for (const item of first.slices) item.dependsOn = [];
+  const wait = slice('e', 'wait', { writeScopes: ['src/b.js'], dependsOn: ['a'] });
+  second.slices.push(wait);
+  const conflict = initBlueprint(input, { ...opts, saveDraftOnError: false });
+  assert.equal(conflict.ok, false);
+  assert.match(conflict.validation.errors.join(' '), /重叠写范围/);
+  // 无序双写在审批前已被拒绝；读写冲突仍需按真实在途租约检查。
+  wait.writeScopes = ['src/e.js'];
+  wait.inputs = ['src/b.js'];
   init(input);
   allow(swarm('job', { n: 2 }));
   deny(swarm('next'), /依赖|切片/);
-  assert.ok(advanceBlueprintStage({ ...opts, sliceId: 'a' }).ok);
-  deny(swarm('wait'), /交叠|写范围|切片/);
+  createBlueprintProof(opts).accept('a');
+  deny(swarm('wait'), /src\/b\.js/);
   allow(swarm('next'));
   deny(swarm('next'), /在途|重派/);
 });
@@ -249,15 +269,16 @@ test('W2 审查无名字特权：只允许独立、明示只读、指定审查�
   assert.equal(readFileSync(path, 'utf8'), before);
 });
 
-test('W2 新图零共享项也先冻结；看门狗仅单派、明示只读且按配置锁档', t => {
+test('W2 空冻结项可按依赖派工；看门狗仅单派、明示只读且按配置锁档', t => {
   const { opts, ctx, init, deny, allow } = fixture(t);
   const path = init(plan(), { requireApproval: true });
   assert.ok(approveBlueprint(opts).ok);
-  deny(swarm('job-1'), /Wave 0/);
-  deny(swarm('wave0-contracts'), /Wave 0/);
-  deny(sub('job-1'), /Wave 0/);
+  allow(swarm('job-1'));
+  deny(swarm('wave0-contracts'), /owner/);
+  allow(sub('job-2'));
   const observer = { model: L1, brief: '[readonly]\n只观察运行状态' };
-  deny(swarm('monitor', observer), /Wave 0/);
+  allow(swarm('monitor', observer));
+  assert.equal(readBlueprint(path).phases[0].stages.freeze.status, 'pending');
   assert.ok(advanceBlueprintStage({ ...opts, stage: 'freeze' }).ok);
   const before = readFileSync(path, 'utf8');
   deny(swarm('monitor'), /只读/);
@@ -307,14 +328,49 @@ test('W2 在途成员、低额度和未通过审批的结构修改均不得预�
   deny(swarm('another', { model: L1 }), /审批|指纹/, { lastUserInput: '#continue' });
 });
 
-test('W2 旧图可续跑，新图锚点可复用已读蓝图，显式 null 不再读取', t => {
-  const { init, ctx, payload, allow } = fixture(t);
+test('绑定工程的 #skip-plan 不能绕过派工、主规划写锁或验收，也不能靠改类型、删模式、手填完成降格', t => {
+  const { init, opts, deny, allow } = fixture(t);
+  const path = init();
+  const original = readFileSync(path, 'utf8');
+  const skip = { lastUserInput: '继续 #skip-plan' };
+  const write = { name: 'write_file', args: { Path: join(opts.workspaceRoot, 'src/a.js'), Content: 'export const a = 1;' } };
+  deny(swarm('worker-outside'), /owner|切片/, skip);
+  deny(write, /写锁/, skip);
+  deny(swarm('next'), /未就绪|依赖/, skip);
+  assert.equal(readFileSync(path, 'utf8'), original);
+  for (const patch of [{ kind: 'research' }, { orchestration: undefined }, { status: 'completed' }]) {
+    const tampered = JSON.stringify({ ...JSON.parse(original), ...patch });
+    writeFileSync(path, tampered);
+    deny(swarm('job-1'), /蓝图|工程|迁移/, skip);
+    deny(write, /写锁|迁移|工程|验收/, skip);
+    assert.equal(closeBlueprint(opts).ok, false, JSON.stringify(patch));
+    assert.equal(readFileSync(path, 'utf8'), tampered);
+  }
+  writeFileSync(path, original);
+  allow(swarm('job-1'), skip);
+  assert.equal(readBlueprint(path).phases[0].stages.build.waves[0].slices[0].status, 'in_progress');
+});
+
+test('W2 缺模式输入补 swarm；旧图必须迁移，显式 null 不再读取锚点', t => {
+  const { init, ctx, payload, deny, opts } = fixture(t);
   const legacy = plan();
   delete legacy.orchestration;
   const path = init(legacy);
   const before = readFileSync(path, 'utf8');
-  allow(swarm('worker-outside'));
+  const bp = readBlueprint(path);
+  assert.equal(bp.version, 3);
+  assert.equal(bp.acceptanceVersion, 1);
+  assert.equal(bp.orchestration, 'swarm');
+  deny(swarm('worker-outside'), /owner/);
   assert.equal(readFileSync(path, 'utf8'), before);
-  assert.match(buildSwarmPlaybookAnchor(payload, ctx), /状态=ready/);
-  assert.doesNotMatch(buildSwarmPlaybookAnchor(payload, ctx, null), /状态=ready/);
+  assert.match(buildSwarmPlaybookAnchor(payload, ctx, bp), /状态=executing/);
+  assert.doesNotMatch(buildSwarmPlaybookAnchor(payload, ctx, null), /状态=executing/);
+
+  const old = JSON.stringify({ ...legacy, version: 1, id: bp.id, workspaceRoot: opts.workspaceRoot,
+    activeConversationId: opts.conversationId, status: 'executing' });
+  writeFileSync(path, old);
+  deny(swarm('job-1'), /迁移|migrate/);
+  assert.equal(advanceBlueprintStage({ ...opts, sliceId: 'a', status: 'accepted' }).code, 'MIGRATION_REQUIRED');
+  assert.equal(initBlueprint(legacy, opts).code, 'MIGRATION_REQUIRED');
+  assert.equal(readFileSync(path, 'utf8'), old);
 });

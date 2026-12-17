@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { clearBlueprintBinding, initBlueprint, writeBlueprint } from '../src/core/blueprint.mjs';
+import { clearBlueprintBinding, closeBlueprint, initBlueprint, writeBlueprint } from '../src/core/blueprint.mjs';
+import { createBlueprintProof } from './helpers/blueprint-proof.mjs';
 import { initRelayState, updateRelayState } from '../src/core/relay.mjs';
 import { DEFAULT_SETTINGS } from '../src/core/settings.mjs';
 import { hasEscapeHatch } from '../src/modules/quota-guard/escape-hatch.mjs';
@@ -93,7 +94,7 @@ test('无绑定不探测项目；残留、跨工作区、结束、解绑和同�
 });
 
 test('绑定、确认、阶段、计划、配置与压缩各补注一次，不受时间戳和指令重复影响', t => {
-  const { ctx, inject, bind, transcript } = fixture(t);
+  const { ctx, inject, bind, transcript, opts } = fixture(t);
   const once = re => { assert.match(inject(), re); assert.equal(inject(), ''); };
   assert.match(inject({ lastUserInput: '/swarm 开始' }), /swarm-playbook/);
   const { bp, save } = bind();
@@ -102,8 +103,14 @@ test('绑定、确认、阶段、计划、配置与压缩各补注一次，不�
   assert.equal(inject({ lastUserInput: '/swarm 继续' }), '');
   bp.status = 'needs_confirmation'; save(); once(/needs_confirmation/);
   bp.status = 'ready'; save(); once(/ready/);
-  bp.phases[0].stages.freeze.status = 'completed'; save(); once(/freeze=completed/);
-  bp.id = 'next-plan'; save(); once(/P1/);
+  const proof = createBlueprintProof(opts);
+  proof.advance({ stage: 'freeze' });
+  once(/全图就绪：A\[P1\]→worker-a/);
+  assert.ok(closeBlueprint({ ...proof.opts(), abandoned: true, reason: '另建同阶段计划' }).ok);
+  const next = bind();
+  assert.notEqual(next.bp.id, bp.id);
+  proof.advance({ stage: 'freeze' });
+  once(/P1/);
   ctx.settings.modules.quotaGuard.swarmWorkflow.requireBlueprintGate = false; once(/蓝图前置门禁: 关闭/);
   appendFileSync(transcript, '{"type":"CHECKPOINT","step_index":2}\n'); once(/压缩后锚点重注/);
 });
