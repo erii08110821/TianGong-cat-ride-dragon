@@ -440,6 +440,67 @@ test('验证结果：启动服务、仅编辑成功、批量跨档单回执都�
   assert.equal(afterEdit(planner(checks), success).hasLiveAfterWrite, false);
 });
 
+test('脱敏重放：验收与 git status 同批，必须有逐项成功证据', () => {
+  const commands = [{ name: 'preview', command: 'python scripts/verify_preview.py' }, { name: 'status', command: 'git status --short' }];
+  const batch = { name: 'mcp_agy-fast_fast_run_checks', args: encodedArgs({ commands }) };
+  const text = `Checks: 2/2 passed (wall: 1453ms)\n\n## [PASS] preview (1398ms)\n$ ${commands[0].command}\n[OK] 11/11 HTTP 200\n\n## [PASS] status (75ms)\n$ git status --short`;
+  const ok = { type: 'GENERIC', status: 'DONE', content: text };
+  const run = result => afterEdit(planner(batch), result).hasLiveAfterWrite;
+  for (const result of [{ ...ok, status: 'FAILED' }, { ...ok, truncated_fields: ['content'] }, ...[
+    text.replace('[PASS] preview', '[FAIL] preview'), text.replace('[PASS] preview', '[SKIP] preview'),
+    text.replace('2/2', '1/2'), text.replace('preview (', 'status ('), text.replace('python', 'echo'),
+    text.replace('[OK]', 'HTTP/1.1 500'), 'Command exited with code 0', '## [PASS] preview (1398ms)'
+  ].map(content => ({ ...ok, content }))]) assert.equal(run(result), false, result.content);
+  assert.equal(run(ok), true);
+  const wrapped = { name: 'call_mcp_tool', args: encodedArgs({ ServerName: 'agy-fast', ToolName: 'run_checks', Arguments: { commands } }) };
+  assert.equal(afterEdit(planner(wrapped), ok).hasLiveAfterWrite, true);
+  const results = commands.map(({ name }) => ({ name, ok: true, exitCode: 0 }));
+  const structured = rows => run({ ...ok, content: 'OK', structuredContent: { results: rows } });
+  assert.equal(structured(results), true);
+  for (const error of [{ timedOut: true }, { skipped: true }, { exitCode: 1 }, { ok: false }, { command: 'echo other' }]) {
+    assert.equal(structured([{ ...results[0], ...error }, results[1]]), false);
+  }
+});
+
+test('脱敏重放：复用浏览器须有同一目标、同一成员、改后观测、宿主事实与完成回报', t => {
+  const env = createStopTestEnv();
+  t.after(env.cleanup);
+  const origin = 'http://127.0.0.1:9020';
+  const time = s => `2026-12-10T01:00:0${s}Z`;
+  for (const mode of ['无回报', '非宿主', '无截图', '旧观测', '错误站点', '访问被拒', '运行失败', '非浏览器', '不同成员', '再次改动', '通过']) {
+    const id = 'parent-' + mode;
+    const child = 'browser-1';
+    const dir = join(env.appDataDir, 'brain', id);
+    const sub = join(dir, '.system_generated', 'subagents');
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(join(sub, child + '.json'), JSON.stringify({ conversationId: child,
+      subagentDescriptor: { typeName: mode === '非浏览器' ? 'research' : 'browser' } }));
+    const shot = join(dir, 'browser_evidence', child, 'final_step_59.png');
+    mkdirSync(join(dir, 'browser_evidence', child), { recursive: true });
+    if (mode !== '无截图') writeFileSync(shot, Buffer.from('89504e470d0a1a0a', 'hex'));
+    const record = { ok: mode !== '运行失败', has_screenshot: true, value: { url: origin + '/orders' } };
+    const logs = join(env.appDataDir, 'brain', child, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, 'transcript_full.jsonl'), [
+      { ...planner({ name: 'webview_browser' }), created_at: time(mode === '旧观测' ? 0 : 4) },
+      { type: 'GENERIC', status: 'DONE', step_index: 59, created_at: time(5), content: `[Browser Step 59]\n${JSON.stringify(record)}\n\n[WEBVIEW_BROWSER_HUD]` }
+    ].map(x => JSON.stringify(x)).join('\n'));
+    const message = (sender, content) => ({ type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: time(6),
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${time(6)} sender=${sender} priority=MESSAGE_PRIORITY_LOW content=${content}\n</SYSTEM_MESSAGE>` });
+    const facts = `[BROWSER_HOST_FACTS subagent=${child}] Host-observed facts.\nvisited_origins: ${mode === '错误站点' ? 'https://example.org' : origin}\nblocked_origins: ${mode === '访问被拒' ? origin : 'none'}\nlatest_screenshot: ${shot}`;
+    env.writeTranscript(id, [
+      { ...planner(write), step_index: 1, created_at: time(1) },
+      { ...planner({ name: 'send_message', args: encodedArgs({ Recipient: child, Message: `复测 ${origin}/orders` }) }), created_at: time(2) },
+      { type: 'GENERIC', status: 'DONE', content: `Message sent to "${child}".`, created_at: time(3) },
+      message(mode === '非宿主' ? child : 'system', facts),
+      ...(mode === '无回报' ? [] : [message(mode === '不同成员' ? 'other' : child, 'COMPLETED / TASK_COMPLETED\n已复测')]),
+      ...(mode === '再次改动' ? [{ ...planner(write), step_index: 7, created_at: time(7) }] : [])
+    ]);
+    const result = dispatchHookEvent('Stop', { conversationId: id, terminationReason: 'NO_TOOL_CALL', lastUserInput: '#skip-review' }, env);
+    assert.equal(result.decision, mode === '通过' ? undefined : 'continue', mode);
+  }
+});
+
 test('验证结果：真实页面操作须有观测内容，不能只看服务名或成功标记', () => {
   const snapshot = { type: 'GENERIC', status: 'COMPLETED', content: '### Page\n- Page URL: http://localhost:5173\n### Snapshot\n- button "登录" [ref=e1]' };
   const mcp = ToolName => ({ name: 'call_mcp_tool', args: encodedArgs({ ServerName: 'playwright', ToolName }) });

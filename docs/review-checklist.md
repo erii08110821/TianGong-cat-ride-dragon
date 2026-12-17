@@ -32,7 +32,7 @@
 - **空 `CONVERSATION_ID` 禁止通配匹配**：蓝图、接力与 Stop 门禁绝不可用 `if (activeId && activeId !== convId)` 放任空 `activeId` 通配误拦同仓库无关单会话；CLI 未透传环境变量时须显式回落至状态内 `activeConversationId`，且 Hook 提示命令须显式附带 `--conversation`。
 - **多工作区路径解析优先级**：`resolveBlueprintPath` 与 `resolveRelayStatePath` 必须优先尊重当前会话已存在的绑定记录，再扫描 `workspacePaths`，防止误读列表首仓库的无关状态文件；工作区存在其他会话残留蓝图时必须要求重新初始化。
 - **Hook 门禁链上下游豁免与防死锁**：
-  - 修改任一门禁时，必须按完整顺序核对 `Stop`（Gate 0 蓝图 -> Gate 1 Swarm 审改 -> Gate 1.5 日常审查 -> Gate 2 实机验证 -> Gate 3 接力）与 `PreToolUse` 全链：确认 `research` 蓝图、已完成的 `review` 阶段（含 `close` 闭环为 `completed` 且全阶段 `review` 已 `completed/skipped` 的蓝图，未审强关不得豁免）、`final-auditor`/`audit` 终审员命名（且严禁误把 `audit-log-writer` 等含 `audit` 业务实施员放行）、活跃 Swarm、低配额保护区（防与禁新派子代理死锁）以及 `#skip-*` 逃生口不会互相打架；
+  - 修改任一门禁时，必须按完整顺序核对 `Stop`（Gate 0 蓝图 -> Gate 1 Swarm 审改 -> Gate 1.5 日常审查和 Gate 2 实机验证（分别核验、独立记账、合并提醒）-> Gate 3 接力）与 `PreToolUse` 全链：确认 `research` 蓝图、已完成的 `review` 阶段（含 `close` 闭环为 `completed` 且全阶段 `review` 已 `completed/skipped` 的蓝图，未审强关不得豁免）、`final-auditor`/`audit` 终审员命名（且严禁误把 `audit-log-writer` 等含 `audit` 业务实施员放行）、活跃 Swarm、低配额保护区（防与禁新派子代理死锁）以及 `#skip-*` 逃生口不会互相打架；
   - **`PreToolUse -> git commit` 门禁顺序与防死锁**：提交命令须严格先执行 `repo-hygiene` 零耗时硬伤阻断（拦截凭据、`conversation://`、Bidi 隐藏字符、JSON BOM、`SKILL.md` 损坏与带 remote 仓库个人绝对路径；逃生口 `#skip-hygiene`，同批次防死锁上限 `maxInterceptsPerBatch` 默认 `1`，并豁免子会话与定时自动化），放行后再执行 `daily-review` 独立审查门禁（`maxInterceptsPerBatch` 默认 `2`，逃生口 `#skip-review`，同时并轨 `repo-hygiene` 警告线索与前端静态扫描线索）；
   - 阶段接力硬闸在多阶段工程蓝图当前 Phase 已进入半途实施（`freeze`/`build` 进行中且 `land` 未完成）且未撞被动压缩时，严禁把上一 Phase 的完成态误判为换棒边界导致半途误杀；
   - 批量派工（`swarm.add` 带 `tasks` / `n`）不得绕过 Wave 0、写范围冲突与角色校验。

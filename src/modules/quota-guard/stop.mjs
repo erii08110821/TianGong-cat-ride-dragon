@@ -275,57 +275,32 @@ export function handleStop(payload, ctx) {
     }
   }
 
-  // 门禁 1.5：日常非 Swarm 中大型实质改动独立审查兜底（自动避让活跃 Swarm 会话与在途 worker）
-  if (!silentSkippedGate && !delivery?.ok && dailyReviewGateEnabled) {
-    const children = getChildren();
-    if ((children.runningNonMonitorWorkers || []).length === 0) {
+  // 门禁 1.5 + 2：分别核验、各自去重记账，向宿主只要求一次续跑。蓝图交付只豁免日常审查。
+  const qualityGates = [];
+  if (!delivery?.ok && dailyReviewGateEnabled) {
+    qualityGates.push([evaluateDailyReviewStopGate, 'stop_require_daily_review', '日常代码审查']);
+  }
+  if (liveVerifyGateEnabled) {
+    qualityGates.push([evaluateLiveVerificationStopGate, 'stop_require_live_verification', '实机流程验证']);
+  }
+  if (!silentSkippedGate && qualityGates.length && !getChildren().runningNonMonitorWorkers?.length) {
+    const reasons = [];
+    for (const [evaluate, rule, label] of qualityGates) {
+      const run = gateCtx => evaluate(payload, gateCtx, { getHierarchy, getChildren });
       if (silentActive) {
-        const probe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) =>
-          evaluateDailyReviewStopGate(payload, probeCtx, { getHierarchy, getChildren })
-        );
+        const probe = runWithSilentProbeDataDir(effectiveCtx, conversationId, run);
         if (probe?.result) {
-          appendEvent({
-            ts: now,
-            event: 'Stop',
-            rule: probe.events?.[0]?.rule || 'stop_require_daily_review',
-            action: 'silent_skip',
-            conversationId,
-            target: probe.events?.[0]?.target || '日常代码审查',
-            reason: '临时静默期内已跳过 Stop 日常代码审查门禁'
-          }, { dataDir });
-          silentSkippedGate = true;
+          appendEvent({ ts: now, event: 'Stop', rule, action: 'silent_skip', conversationId,
+            target: probe.events?.[0]?.target || label, reason: `临时静默期内已跳过 Stop ${label}门禁` }, { dataDir });
         }
       } else {
-        const dailyReviewStop = evaluateDailyReviewStopGate(payload, effectiveCtx, { getHierarchy, getChildren });
-        if (dailyReviewStop) return withStopDraftRetentionNotice(dailyReviewStop);
+        const hit = run(effectiveCtx);
+        if (hit) reasons.push(hit.reason);
       }
     }
-  }
-
-  // 门禁 2：实机流程验证防偷懒兜底（修改实质源码后未运行或仅跑构建/单测时提醒 1 次；若有在途业务 worker 正在运行则避让）
-  if (!silentSkippedGate && liveVerifyGateEnabled) {
-    const children = getChildren();
-    if ((children.runningNonMonitorWorkers || []).length === 0) {
-      if (silentActive) {
-        const probe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) =>
-          evaluateLiveVerificationStopGate(payload, probeCtx, { getHierarchy })
-        );
-        if (probe?.result) {
-          appendEvent({
-            ts: now,
-            event: 'Stop',
-            rule: probe.events?.[0]?.rule || 'stop_require_live_verification',
-            action: 'silent_skip',
-            conversationId,
-            target: probe.events?.[0]?.target || '实机流程验证',
-            reason: '临时静默期内已跳过 Stop 实机流程验证门禁'
-          }, { dataDir });
-          silentSkippedGate = true;
-        }
-      } else {
-        const liveStop = evaluateLiveVerificationStopGate(payload, effectiveCtx, { getHierarchy });
-        if (liveStop) return withStopDraftRetentionNotice(liveStop);
-      }
+    if (reasons.length) {
+      if (reasons.length > 1) reasons.unshift('本次收尾有两项缺口，请一次处理。若审查后又修改源码，请在最后一次修改后实测，再统一回复。');
+      return withStopDraftRetentionNotice({ decision: 'continue', reason: reasons.join('\n\n') });
     }
   }
 

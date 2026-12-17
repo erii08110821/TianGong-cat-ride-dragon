@@ -13,12 +13,13 @@
 
 import { redactCredentialText } from '../../core/privacy-redact.mjs';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
-import { basename, dirname, extname, join } from 'node:path';
+import { basename, dirname, extname, join, relative } from 'node:path';
 import { getAntigravityRoot, isAutomationHookPayload, isSwarmSystemRoleName } from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { unwrapJsonString } from '../../core/insights-contract.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
-import { classifyToolResult, pendingToolBatch, resultHeader, toolCallKey } from '../../core/tool-result.mjs';
+import { requirePlainPath } from '../../core/secret-scan.mjs';
+import { classifyToolResult, parseBatchCheckReceipts, pendingToolBatch, resultHeader, toolCallKey } from '../../core/tool-result.mjs';
 import { hasEscapeHatch } from './helpers.mjs';
 
 const MAX_TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
@@ -1470,20 +1471,93 @@ function extractActionsFromToolCall(toolName, rawArgs) {
     return actions;
   }
 
-  if (BATCH_CHECKS_TOOLS.has(lower)) {
-    const commands = unwrapArray(args.commands);
-    for (const item of commands) {
-      const cmd = typeof item === 'string'
-        ? unwrapString(item)
-        : unwrapString(item?.command ?? item?.CommandLine ?? item?.cmd);
-      if (cmd) actions.push({ type: 'command', command: cmd });
-    }
-    return actions;
-  }
+  if (BATCH_CHECKS_TOOLS.has(lower)) return [{ type: 'checks', args }];
 
   if (isObservationTool(lower)) actions.push({ type: 'live_tool', label: toolName });
 
   return actions;
+}
+
+// 从逐项回执提取验证档位。跨档不得借用整批退出码，也不接受失败、缺项或跳过的批次。
+function batchVerifications(call, entry) {
+  const header = resultHeader(entry.content);
+  const rows = parseBatchCheckReceipts({ args: call.checks, entry, header });
+  if (!rows.length || /^HTTP\/\d(?:\.\d)?[ \t]+[45]\d\d\b/im.test(header.body)) return [];
+  const checks = rows.map(row => ({ kind: classifyShellCommand(row.command), label: compactCommandLabel(row.command), seq: call.seq, call }));
+  if (rows.every(row => row.passed && !row.skipped)) return checks;
+  // 旧式同档构建只有一份退出码，仅作降级提醒的描述，绝不由它判定实机通过。
+  if (checks.every(c => c.kind === 'build_or_unit') && classifyToolResult(entry, { command: true }) === 'completed' &&
+      !entry.structuredContent && !entry.structured_content && !/\[(?:FAIL|SKIP|TIMEOUT)\]/i.test(header.body)) return checks;
+  return [];
+}
+
+// 只读宿主包装的消息头，拒绝工具正文、子代理转述和引用的同名标记。
+function hostMessage(entry) {
+  if (entry.status !== 'DONE' || typeof entry.content !== 'string') return null;
+  const m = /^(?:The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\r\n]*\r?\n\s*)?<SYSTEM_MESSAGE>\s*\[Message\] timestamp=(\S+) sender=([\w-]+) priority=\w+ content=([\s\S]*)$/.exec(entry.content);
+  return m && { at: parseEntryTimestampMs(m[1]), sender: m[2], body: m[3] };
+}
+
+function browserDispatch(tc, call) {
+  if (tc.name !== 'invoke_subagent' && tc.name !== 'send_message') return;
+  const args = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
+  const spawn = tc.name === 'invoke_subagent';
+  if (spawn && unwrapString(args.TypeName ?? args.typeName).toLowerCase() !== 'browser') return;
+  const text = unwrapString(spawn ? args.Prompt ?? args.prompt : args.Message ?? args.message);
+  if (!text || !call.tsMs) return;
+  const origins = new Set();
+  for (const url of text.match(/https?:\/\/[a-z0-9.\-\[\]:]+/ig) || []) {
+    try { origins.add(new URL(url).origin); } catch { /* 无效地址不作为目标 */ }
+  }
+  call.browser = { spawn, origins, id: unwrapString(args.Recipient ?? args.recipient) };
+}
+
+function dispatchedBrowserId(call, entry) {
+  if (classifyToolResult(entry) !== 'completed') return '';
+  const { body } = resultHeader(entry.content);
+  if (call.browser.spawn) return /^Created the following subagent:\r?\n\{\s*"conversationId":\s*"([\w-]+)"/.exec(body)?.[1] || '';
+  const id = /^Message sent to "([\w-]+)"\.?$/.exec(body)?.[1];
+  return id === call.browser.id ? id : '';
+}
+
+// 宿主截图、实际浏览器步骤和目标站点必须相互印证。回报只证明任务结束，不把自述当作成功回执。
+function browserObservation(dir, id, call, facts) {
+  try {
+    const m = /^\[BROWSER_HOST_FACTS subagent=[\w-]+\] Host-observed facts\.\r?\nvisited_origins: ([^\r\n]+)\r?\nblocked_origins: none\r?\nlatest_screenshot: ([^\r\n]+)/.exec(facts.body);
+    if (!m || !dir || facts.at < call.tsMs) return false;
+    const number = /[\\/]final_step_(\d+)\.png$/.exec(m[2])?.[1];
+    if (!number) return false;
+    const shot = join(dir, 'browser_evidence', id, 'final_step_' + number + '.png');
+    if (relative(shot, m[2]) || !requirePlainPath(shot).size) return false;
+    const file = join(dir, '.system_generated', 'subagents', id + '.json');
+    if (requirePlainPath(file).size > 128 * 1024) return false;
+    const desc = JSON.parse(readFileSync(file, 'utf8'));
+    if (desc.conversationId !== id || desc.subagentDescriptor?.typeName !== 'browser') return false;
+    const log = join(dirname(dir), id, '.system_generated', 'logs', 'transcript_full.jsonl');
+    requirePlainPath(log);
+    let batch;
+    for (const e of readTranscriptTailEntries(log, MAX_TRANSCRIPT_TAIL_BYTES)) {
+      if (e.type === 'PLANNER_RESPONSE') {
+        batch = pendingToolBatch((e.tool_calls || []).map(tc => ({ name: tc.name, at: parseEntryTimestampMs(e.created_at),
+          callKey: toolCallKey(tc.id ?? tc.tool_call_id ?? tc.toolCallId) })));
+      } else if (e.type === 'GENERIC' && batch) {
+        const tool = batch.take(e);
+        if (String(e.step_index) !== number) continue;
+        const at = parseEntryTimestampMs(e.created_at);
+        if (tool?.name !== 'webview_browser' || tool.at < call.tsMs || at < tool.at || at > facts.at ||
+            e.status !== 'DONE' || classifyToolResult(e) !== 'completed') return false;
+        const step = /^\[Browser Step (\d+)\]\r?\n([^\r\n]+)/.exec(resultHeader(e.content).body);
+        if (!step || step[1] !== number) return false;
+        const result = JSON.parse(step[2]);
+        if (result.ok !== true || result.has_screenshot !== true || result.error) return false;
+        const visited = m[1].split(/[,\s]+/).filter(s => /^https?:\/\//i.test(s)).map(s => new URL(s).origin);
+        const observed = result.value?.url ? new URL(result.value.url).origin : '';
+        return visited.some(origin => (observed ? observed === origin : call.browser.origins.has(origin)) &&
+          (!call.browser.origins.size || call.browser.origins.has(origin)));
+      }
+    }
+  } catch { /* 证据缺损或目录不可信，不作为放行依据 */ }
+  return false;
 }
 
 /**
@@ -1506,6 +1580,7 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
   const substantiveFiles = [];
   const substantiveFileSet = new Set();
   const verifications = [];
+  const browsers = new Map();
   let batch = pendingToolBatch([]);
 
   function recordWrite(path, call, actionSeq) {
@@ -1528,10 +1603,38 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
     const stepIndex = Number.isFinite(Number(entry.step_index)) ? Number(entry.step_index) : i;
     const tsMs = parseEntryTimestampMs(entry.created_at);
 
-    if (typeUpper === 'TRANSCRIPT_GAP') batch.discardUnnumbered();
+    if (typeUpper === 'TRANSCRIPT_GAP') {
+      batch.discardUnnumbered();
+      browsers.clear();
+    }
+    if (typeUpper === 'SYSTEM_MESSAGE' && browsers.size) {
+      const message = hostMessage(entry);
+      if (!message) continue;
+      if (message.sender === 'system') {
+        const id = /^\[BROWSER_HOST_FACTS subagent=([\w-]+)\]/.exec(message.body)?.[1];
+        const task = browsers.get(id);
+        if (task) {
+          task.facts = message;
+          task.completed = false;
+        }
+      } else {
+        const task = browsers.get(message.sender);
+        if (!task?.facts || message.at < task.facts.at) continue;
+        task.completed = /^COMPLETED \/ TASK_COMPLETED(?:\s|$)/.test(message.body);
+      }
+      continue;
+    }
     if (typeUpper === 'GENERIC') {
       const call = batch.take(entry);
       if (!call || (tsMs && tsMs < call.tsMs)) continue;
+      if (call.browser) {
+        const id = dispatchedBrowserId(call, entry);
+        if (id) browsers.set(id, { call });
+      }
+      if (call.checks) {
+        for (const check of batchVerifications(call, entry)) verifications.push({ ...check, stepIndex: call.stepIndex, tsMs: call.tsMs });
+        continue;
+      }
       if (call.truncatedSeq) {
         for (const path of extractAppliedEditPathsFromGeneric(entry.content)) recordWrite(path, call, call.truncatedSeq);
       }
@@ -1548,19 +1651,20 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
     batch = pendingToolBatch(entry.tool_calls.map(tc => {
       const call = { callKey: toolCallKey(tc?.id ?? tc?.tool_call_id ?? tc?.toolCallId), turnIndex: i, stepIndex, tsMs };
       if (!tc?.name) return call;
+      if (options.brainConvDir && (lastDirectWrite || options.swarmWriteSummary)) {
+        browserDispatch(tc, call);
+      }
       const actions = extractActionsFromToolCall(tc.name, tc.args ?? tc.arguments ?? tc.input);
       for (const act of actions) {
         seq += 1;
         if (act.type === 'truncated_batch_edit') call.truncatedSeq = seq;
         else if (act.type === 'write') recordWrite(act.path, call, seq);
         else if (act.type === 'live_tool') call.check = { kind: 'live', label: act.label, seq };
-        else if (act.type === 'command') {
+        else if (act.type === 'checks') {
+          call.checks = act.args;
+          call.seq = seq;
+        } else if (act.type === 'command') {
           const kind = classifyShellCommand(act.command);
-          // 批量检查只有一份退出码时，不把某一项的结果借给另一档验证。
-          if (call.command && call.check?.kind !== kind) {
-            call.check = null;
-            break;
-          }
           call.command = true;
           if (kind !== 'ignored' && !call.check) call.check = { kind, label: compactCommandLabel(act.command), seq };
         }
@@ -1612,10 +1716,15 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
   const liveSamples = [];
 
   if (hasSubstantiveWrite) {
+    for (const [id, task] of browsers) {
+      const { call, facts, completed } = task;
+      if (facts && completed) verifications.push({ kind: 'live', label: '浏览器宿主实测', browserId: id, facts,
+        call, stepIndex: call.stepIndex, tsMs: call.tsMs });
+    }
     for (const v of verifications) {
       // 以发起验证的时点为准，不用较晚的回执时间跨越写入。并行同批只信写入工具自带的 verify。
-      if (lastDirectWrite && (v.seq <= lastDirectWrite.seq ||
-          (v.call.turnIndex === lastDirectWrite.call.turnIndex && v.call !== lastDirectWrite.call) ||
+      if (lastDirectWrite && (v.call.turnIndex < lastDirectWrite.call.turnIndex ||
+          (v.call.turnIndex === lastDirectWrite.call.turnIndex && (v.call !== lastDirectWrite.call || v.seq <= lastDirectWrite.seq)) ||
           (v.tsMs && v.tsMs < lastDirectWrite.tsMs))) continue;
       if (useSwarmAnchor && swarmSummary) {
         const afterWorker = v.tsMs > 0 && swarmSummary.lastWriteTsMs > 0
@@ -1625,6 +1734,7 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
       }
 
       if (v.kind === 'live') {
+        if (v.browserId && (hasLiveAfterWrite || !browserObservation(options.brainConvDir, v.browserId, v.call, v.facts))) continue;
         hasLiveAfterWrite = true;
         if (liveSamples.length < 3 && !liveSamples.includes(v.label)) liveSamples.push(v.label);
       } else if (v.kind === 'secondary') {
@@ -1735,7 +1845,7 @@ export function evaluateLiveVerificationStopGate(payload, ctx, { getHierarchy } 
     lastUserTsMs
   });
 
-  const analysis = analyzeCurrentTurnVerification(entries, { swarmWriteSummary });
+  const analysis = analyzeCurrentTurnVerification(entries, { swarmWriteSummary, brainConvDir });
   if (!analysis.hasSubstantiveWrite || analysis.hasLiveAfterWrite) {
     return null;
   }

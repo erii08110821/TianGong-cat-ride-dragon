@@ -14,6 +14,7 @@ import {
   commandExitCode,
   extractBackgroundTaskId,
   isTimerNotificationBody,
+  parseBatchCheckReceipts,
   pendingToolBatch,
   resultHeader,
   toolCallKey
@@ -85,79 +86,6 @@ function extractWritePathsFromArgs(name, rawArgs, root) {
   const rel = local(root, raw);
   if (rel) out.push(rel);
   return out;
-}
-
-/**
- * 解析批量命令工具（fast_run_checks）的逐子项回执：
- * 严禁因外层工具 DONE 就把包含失败/未运行/超时子项的批次误判为通过。
- */
-function parseBatchCheckReceipts({ args: rawArgs, header, entry, model, at, completedAt }) {
-  const args = unwrapJsonObject(rawArgs);
-  let commands = args?.commands;
-  if (typeof commands === 'string') {
-    try { commands = JSON.parse(String(unwrapJsonString(commands) || commands)); } catch { commands = []; }
-  }
-  if (!Array.isArray(commands) || !commands.length) return [];
-  const defaultCwd = String(unwrapJsonString(args?.cwd || '')).trim();
-  const body = String(header?.body || '');
-  const truncated = Boolean(entry.truncated_fields?.includes('content') || /The tool's output was truncated/.test(entry.content || ''));
-  const outerOk = entry.status === 'DONE' && classifyToolResult(entry, { command: false }) === 'completed' && !truncated;
-  const subResults = [];
-
-  for (let i = 0; i < commands.length; i += 1) {
-    const spec = commands[i];
-    const cmdText = String(unwrapJsonString(spec?.command || '')).trim();
-    if (!cmdText) continue;
-    const itemCwd = String(unwrapJsonString(spec?.cwd || defaultCwd)).trim();
-    const label = String(unwrapJsonString(spec?.name || '')).trim();
-
-    let itemPassed = false;
-    let itemSkipped = false;
-    if (outerOk) {
-      const escapedLabel = label ? label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
-      const escapedCmd = cmdText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const sectionRe = escapedLabel
-        ? new RegExp(`(?:^|\\n)(?:##\\s*)?(?:\\[PASS\\]|PASS|✔|✓|OK)\\s+${escapedLabel}\\b[^\\n]*(?:exit(?:\\s+code)?\\s*[:=]?\\s*0\\b|\\(0\\)|\\(\\d+ms\\))`, 'i')
-        : new RegExp(`(?:^|\\n)(?:##\\s*)?(?:\\[PASS\\]|PASS|✔|✓|OK)\\s+${escapedCmd}(?:\\s|$|\\()`, 'i');
-      const failRe = escapedLabel
-        ? new RegExp(`(?:^|\\n)(?:##\\s*)?(?:\\[FAIL\\]|\\[SKIP\\]|FAIL|✗|✘|ERROR|TIMEOUT|NOT RUN)\\s+${escapedLabel}\\b`, 'i')
-        : new RegExp(`(?:^|\\n)(?:##\\s*)?(?:\\[FAIL\\]|\\[SKIP\\]|FAIL|✗|✘|ERROR|TIMEOUT|NOT RUN)\\s+${escapedCmd}`, 'i');
-      const globalFail = /(?:^|\n)(?:##\s*)?(?:\[FAIL\]|\[SKIP\]|FAIL\b|NOT RUN\b|TIMED OUT\b|TIMEOUT\b|ERROR\b|✗|✘|exit(?: code)?\s*[:=]\s*[1-9-])/i.test(body);
-      const explicitZero = sectionRe.test(body) && !failRe.test(body);
-      // 结构化结果回执支持（若宿主/单测注入 structuredContent.results）
-      const structured = (entry.structuredContent ?? entry.structured_content)?.results;
-      if (Array.isArray(structured)) {
-        const match = structured.find((r) =>
-          (label && r?.name === label) || String(r?.command || '').trim() === cmdText
-        );
-        if (match) {
-          itemPassed = match.ok === true && Number(match.exitCode ?? match.exit_code ?? -1) === 0 && !match.timedOut && !match.skipped;
-          itemSkipped = Boolean(match.skipped);
-        }
-      } else if (explicitZero && !globalFail) {
-        itemPassed = true;
-      }
-      if (/(?:\b[1-9]\d*\s+(?:skipped|pending)\b|\bskipped\s*[:=]?\s*[1-9]|跳过\s*[1-9])/i.test(body)) {
-        itemSkipped = true;
-      }
-    }
-
-    subResults.push({
-      name: 'run_command',
-      fromBatchTool: true,
-      model,
-      at,
-      completedAt,
-      passed: itemPassed,
-      skipped: itemSkipped,
-      patches: [],
-      path: '',
-      command: cmdText,
-      cwd: itemCwd,
-      report: ''
-    });
-  }
-  return subResults;
 }
 
 // AG 同批直接派工可能同用最后一个 spawnStepIndex，不能据此把两个角色归给同一个人。
@@ -406,45 +334,58 @@ function coordinatorWroteBusinessFile(coordinator, frozenAt) {
 }
 
 // 日常代理不是工程终审。核验本轮真实委托已被独立成员执行、取证并回报，不用角色名或启动回执代替交付。
-export function confirmReviewDelegations({ entries, requests, conversationId, appDataDir, workspaceRoot, changedFiles }) {
-  if (!requests.length || !conversationId || !workspaceRoot || !changedFiles?.length) return false;
+export function unverifiedReviewFiles({ entries, requests, conversationId, appDataDir, workspaceRoot, writes }) {
+  if (!requests.length || !conversationId || !workspaceRoot || !writes.length) return null;
   try {
+    // 与 read_file 和 git diff 共用同一个工作区相对键。只在 Windows 折叠大小写。
+    const remaining = new Map();
+    for (const write of writes) {
+      const path = local(workspaceRoot, write.rawPath);
+      if (!path) return null;
+      remaining.set(normPathKey(path), { path, turnIndex: write.turnIndex });
+    }
     const receipts = collectBlueprintReceipts(entries, workspaceRoot);
     const family = readConversationFamilySummaries(conversationId, { appDataDir, maxAncestorHops: 0, maxDescendantDepth: 1 });
     const anchor = family.find(r => r.conversationId === conversationId);
-    if (!anchor || anchor.parentConversationId) return false;
+    if (!anchor || anchor.parentConversationId) return null;
     const children = new Map(family.filter(r => r.parentConversationId === conversationId && r.projectId === anchor.projectId)
       .map(r => [digest(r.conversationId), r]));
-    const targets = new Set(changedFiles.map(path => local(workspaceRoot, path)));
-    if (targets.has('')) return false;
-    const covered = new Set();
+    const members = new Map();
     const used = new Set();
-    for (const request of requests) {
+    // 先核实最近的委托，缺口再由前一批补齐；无效委托不能提供证据，也不抹掉其他人的有效回报。
+    for (const request of requests.slice().reverse()) {
+      if (!remaining.size) break;
       const candidates = receipts.filter(r => r.at === request.at && r.passed && !used.has(r) && (request.recipient ?
         r.name === 'send_message' && r.recipient === digest(request.recipient) :
         r.created?.role === request.role && r.created.typeName === request.type));
-      if (candidates.length !== 1) return false;
+      if (candidates.length !== 1) continue;
       const receipt = candidates[0];
       used.add(receipt);
       const child = children.get(receipt.created?.id || receipt.recipient);
-      if (!child || child.isRunning || child.status !== 'CASCADE_RUN_STATUS_IDLE') return false;
-      const member = readMember(child, getAntigravityRoot(appDataDir), workspaceRoot);
-      if (!member.descriptor || !member.models.length || member.models.some(m => !m) ||
+      if (!child || child.isRunning || child.status !== 'CASCADE_RUN_STATUS_IDLE') continue;
+      if (!members.has(child)) {
+        try { members.set(child, readMember(child, getAntigravityRoot(appDataDir), workspaceRoot)); }
+        catch { members.set(child, null); }
+      }
+      const member = members.get(child);
+      if (!member?.descriptor || !member.models.length || member.models.some(m => !m) ||
           (receipt.created && (member.descriptor.role !== request.role || member.descriptor.typeName !== request.type)) ||
-          member.tools.some(name => isWriteToolName(name) || /(?:apply_edits|apply_patch|patch_file|write_to_file|invoke_subagent|run_workflow|^swarm$)/.test(name))) return false;
+          member.tools.some(name => isWriteToolName(name) || /(?:apply_edits|apply_patch|patch_file|write_to_file|invoke_subagent|run_workflow|^swarm$)/.test(name))) continue;
       const actions = member.receipts.filter(r => r.passed && r.at >= request.at);
       const report = actions.findLast(r => r.name === 'send_message' && r.recipient === digest(conversationId));
-      if (!report) return false;
+      if (!report) continue;
       const paths = reviewedFiles(actions, report.at);
       for (const r of actions) {
-        if (r.patches.length && r.completedAt <= report.at &&
-            (!r.cwd || !relative(workspaceRoot, resolve(workspaceRoot, r.cwd)))) paths.push(...r.patches);
+        if (r.patches?.length && r.completedAt <= report.at &&
+            (!r.cwd || !relative(workspaceRoot, resolve(workspaceRoot, r.cwd)))) paths.push(...r.patches.map(normPathKey));
       }
-      if (!paths.some(path => targets.has(path))) return false;
-      for (const path of paths) covered.add(path);
+      for (const path of paths) {
+        // 同一条并行工具请求内无法保证先改后审。
+        if (remaining.get(path)?.turnIndex < request.turnIndex) remaining.delete(path);
+      }
     }
-    return [...targets].every(path => covered.has(path));
-  } catch { return false; }
+    return [...remaining.values()].map(item => item.path);
+  } catch { return null; }
 }
 
 // 替补只接管已收回的同一切片。查不到宿主成员并不等于成员已退役。

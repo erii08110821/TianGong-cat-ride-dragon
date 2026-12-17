@@ -2,8 +2,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export function attachReviewMember(env, parent, request, { active = false, wrote = false, noReply = false, foreign = false, path = 'src/e.mjs' } = {}) {
-  const id = parent + '-review';
+export function attachReviewMember(env, parent, request, { active = false, wrote = false, noReply = false, foreign = false, path = 'src/e.mjs', id = parent + '-review', offset = 0 } = {}) {
   const args = request.tool_calls[0].args;
   const dir = join(env.appDataDir, 'brain', parent, '.system_generated', 'subagents');
   mkdirSync(dir, { recursive: true });
@@ -11,7 +10,7 @@ export function attachReviewMember(env, parent, request, { active = false, wrote
     status: active ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE' });
   writeFileSync(join(dir, id + '.json'), JSON.stringify({ conversationId: id, spawnStepIndex: 4,
     subagentDescriptor: { role: args.Role, typeName: 'research' } }));
-  const time = second => `2026-12-10T01:00:0${second}Z`;
+  const time = second => new Date(Date.parse('2026-12-10T01:00:00Z') + (offset + second) * 1000).toISOString();
   const action = (step, name, args) => ({ type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-tiered-high', status: 'DONE',
     step_index: step, created_at: time(step), tool_calls: [{ name, args }] });
   const reply = (step, content) => ({ type: 'GENERIC', status: 'DONE', step_index: step, content, created_at: time(step) });

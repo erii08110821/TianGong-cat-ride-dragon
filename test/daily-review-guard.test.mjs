@@ -38,6 +38,49 @@ for (const [label, options] of Object.entries({ '仅请求': null, '尚在途': 
   });
 }
 
+// 脱敏重放：前端修补后再审，后端文件不变；中间的压缩摘要不是用户输入。
+for (const stale of [false, true]) {
+  test(`分批审查仅复用未重写文件：后端${stale ? '再次修改' : '保持不变'}`, t => {
+    const env = createDailyReviewEnv();
+    t.after(env.cleanup);
+    const id = 'split-review';
+    env.addConv(id);
+    const api = 'src/OrderApi.cs';
+    const view = 'src/OrderView.vue';
+    const first = attachReviewMember(env, id, makeSubagentEntry(3), { path: api });
+    const second = attachReviewMember(env, id, makeSubagentEntry(8), { path: view, offset: 20, id: 'view-review' });
+    env.writeTranscript(id, [{ type: 'USER_INPUT', step_index: 0 }, makeEditEntry(1, api, 70), makeEditEntry(2, view),
+      ...first, { type: 'CHECKPOINT', step_index: 5 }, ...(stale ? [makeEditEntry(6, api)] : []), makeEditEntry(7, view), ...second]);
+    const result = dispatchHookEvent('Stop', { conversationId: id, terminationReason: 'NO_TOOL_CALL',
+      workspacePaths: [env.workspaceRoot], lastUserInput: '#skip-verify' }, env);
+    if (!stale) return assert.deepEqual(result, {});
+    assert.equal(result.decision, 'continue');
+    assert.match(result.reason, /OrderApi\.cs/);
+    assert.doesNotMatch(result.reason, /OrderView\.vue/);
+  });
+}
+
+test('同一轮收尾汇总两项缺口，分别记账，只提示一次完整回复', t => {
+  const env = createDailyReviewEnv();
+  t.after(env.cleanup);
+  const conversationId = 'joint-stop';
+  env.addConv(conversationId);
+  const stop = () => dispatchHookEvent('Stop', { conversationId, workspacePaths: [env.workspaceRoot], terminationReason: 'NO_TOOL_CALL' }, env);
+  const edits = [{ type: 'USER_INPUT', step_index: 1 }, makeEditEntry(2, 'src/Api.mjs', 70)];
+  env.writeTranscript(conversationId, edits);
+  const hit = stop();
+  assert.match(hit.reason, /日常代码审查门禁/);
+  assert.match(hit.reason, /实机验证门禁/);
+  assert.equal(hit.reason.match(/收尾回复完整性提醒/g).length, 1);
+  for (const rule of ['stop_require_daily_review', 'stop_require_live_verification']) {
+    assert.equal(readEvents({ dataDir: env.dataDir, rule }).length, 1);
+  }
+  env.writeTranscript(conversationId, [...edits, ...attachReviewMember(env, conversationId, makeSubagentEntry(3), { path: 'src/Api.mjs' })]);
+  assert.deepEqual(stop(), {}, '不能等审查通过后再弹一次已提示的验证缺口');
+  env.writeTranscript(conversationId, [...edits, makeEditEntry(6, 'src/Api.mjs')]);
+  assert.match(stop().reason, /实机验证门禁/);
+});
+
 function createDailyReviewEnv() {
   const root = mkdtempSync(join(tmpdir(), 'tg-daily-rev-'));
   const workspaceRoot = join(root, 'workspace');

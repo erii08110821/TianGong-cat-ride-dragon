@@ -25,7 +25,7 @@ import {
   resolveWorkspaceHintFromPayload,
   validateBlueprint
 } from '../../core/blueprint.mjs';
-import { confirmReviewDelegations } from '../../core/blueprint-evidence.mjs';
+import { unverifiedReviewFiles } from '../../core/blueprint-evidence.mjs';
 import { recordDailyReviewIntercept, recordDailyReviewOutcome } from '../../core/daily-review-stats.mjs';
 import { readInstalledVersion } from '../../core/updater.mjs';
 import { REPO_REL, resolveReviewChecklistPath } from '../../core/repo-tiangong.mjs';
@@ -259,7 +259,8 @@ function countPatchChangedLines(patchText) {
 }
 
 function normalizeFileKey(rawPath) {
-  return String(rawPath || '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/').toLowerCase();
+  const path = normalizeRawFilePath(rawPath);
+  return process.platform === 'win32' ? path.toLowerCase() : path;
 }
 
 function normalizeRawFilePath(rawPath) {
@@ -583,7 +584,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
         if (isSubstantiveCodePath(p)) {
           seq += 1;
           writes.push({
-            seq,
+            turnIndex: i, seq,
             stepIndex,
             writeIndex: ++writeIndex,
             anchored,
@@ -610,7 +611,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
           recordWrittenFile(act.path);
           if (isSubstantiveCodePath(act.path)) {
             writes.push({
-              seq,
+              turnIndex: i, seq,
               stepIndex,
               writeIndex: ++writeIndex,
               anchored,
@@ -622,7 +623,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
           }
         } else if (act.type === 'review') {
           const args = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
-          reviews.push({ seq, stepIndex, label: act.label, at: Date.parse(entry.created_at),
+          reviews.push({ turnIndex: i, seq, stepIndex, label: act.label, at: Date.parse(entry.created_at),
             role: unwrapString(args.Role ?? args.role).trim(), type: unwrapString(args.TypeName ?? args.typeName).toLowerCase(),
             recipient: tc.name === 'send_message' ? unwrapString(args.Recipient ?? args.recipient) : '' });
         }
@@ -709,10 +710,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
   }
 
   const latestReview = postStartReviews[postStartReviews.length - 1];
-  if (onReviewBatch) {
-    const lastBeforeReview = writes.findLast(w => w.seq < latestReview.seq);
-    onReviewBatch(turnEntries, postStartReviews.filter(r => r.seq > lastBeforeReview.seq), [...fileRawMap.values()]);
-  }
+  onReviewBatch?.({ entries: turnEntries, requests: postStartReviews, writes });
   if (latestReview.seq > lastWrite.seq) {
     return {
       hasSubstantiveWrite: true,
@@ -914,7 +912,9 @@ function buildDailyReviewGateReason({
     : '【天工日常代码审查门禁·收尾兜底】拦截未经独立盲审直接收尾';
 
   if (analysis.reasonCode === 'unverified_delegation') {
-    return header + '：仅有委托不能证明完成。先核对在途成员、实际读取和回报，禁止重复派工。核对本轮全部业务变更，缺口按文件分给原审查员补查，用 read_file 或 git diff 取证并向主会话回报。已有审查员优先点名补证；无法确认时列出未验证项，不要宣称通过。';
+    const gaps = analysis.missingFiles?.length ? '仅补查以下文件：' + analysis.missingFiles.join('、') + '。' : '未能核实覆盖范围，请先核对本轮业务变更。';
+    return header + '：仅有委托不能证明完成。先核对在途成员、实际读取和回报，禁止重复派工。' + gaps +
+      '优先请原审查员用 read_file 或 git diff 补证并向主会话回报；无法确认时列出未验证项，不要宣称通过。';
   }
   const fileList = analysis.substantiveFiles.join('、') || '实质源码';
   const deltaSummary = analysis.reasonCode === 'modified_after_review'
@@ -1001,7 +1001,7 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
 
   let batch;
   const analysis = analyzeCurrentTurnDailyReview(entries, {
-    onReviewBatch: (entries, requests, changedFiles) => { batch = { entries, requests, changedFiles }; },
+    onReviewBatch: value => { batch = value; },
     proposalPath: exitKind === 'stop' ? confirmedProposalPath(conversationId, hierarchy?.self?.projectId, { dataDir, now }) : '',
     workspaceRoots: [payload.cwd, payload.workspaceRoot, ...(Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [])],
     minSubstantiveFiles,
@@ -1009,11 +1009,17 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
     knownReviewSubagentIds
   });
 
-  if (!skippedByTag && ['reviewed','targeted_fix_after_review'].includes(analysis.reasonCode)) {
-    if (!batch || !confirmReviewDelegations({ ...batch, conversationId, appDataDir,
-        workspaceRoot: resolveWorkspaceHintFromPayload(payload) })) {
+  if (!skippedByTag && batch) {
+    // 仅保留既有的末轮定向小修豁免。出现新的审查委托后，逐文件重新计算所需版本。
+    const latest = batch.requests.at(-1);
+    const writes = analysis.reasonCode === 'targeted_fix_after_review'
+      ? batch.writes.filter(w => w.seq < latest.seq) : batch.writes;
+    const missing = unverifiedReviewFiles({ ...batch, writes, conversationId, appDataDir,
+      workspaceRoot: resolveWorkspaceHintFromPayload(payload) });
+    if (!missing || missing.length) {
       analysis.needsReview = true;
       analysis.reasonCode = 'unverified_delegation';
+      analysis.missingFiles = missing;
     }
   }
 
