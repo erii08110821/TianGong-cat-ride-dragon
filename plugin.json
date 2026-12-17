@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "tiangong",
   "displayName": "天工",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "天工（TianGong）：可扩展的 Antigravity 个人效率与守护底座，内置「查看/运控与设置分离」全局控制台（用量洞察与跨会话全文检索、开发服务器与服务组编排、守护与能力、主动演进、后台服务与独立设置中心）、会话三 Tab（对话 / 上下文 / 编队）、缓存重建文件级归因与热缓存闲置轻提醒、额度守卫、防误切 3P、冷启动熔断、低配额自动收尾、事中安全围栏、跨端记忆召回与 /evolve 演进、项目策略与两档画像、统一代码审查与前端交互工艺品控（UI Craft）、实机流程验证护卫、Swarm 审改闭环与 plan.json 漂移护卫、长任务阶段自动接力（/relay）与原地暂停续跑（/pause、/resume）、脱敏诊断包导出、Google Flow 独立配额生图与空闲静默热更新。",
   "logo": "assets/logo.svg",
   "author": {

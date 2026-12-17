@@ -423,7 +423,8 @@ test('blueprint-cli & relay-cli: 分层退出码 0/1/2/3/4、内联 --json+--tex
 
   // --clean-zero=0 必须严格落盘 cleanZero: false（不得反转为 true）
   rmSync(join(ws,'src','outside'),{recursive:true});
-  const proof = createBlueprintProof({workspaceRoot:ws,conversationId:'cli-root',dataDir,appDataDir,now:Date.now()-100});
+  // 沿用 CLI 批准后的实时时钟，不把快速环境中的写入回执倒签到基线冻结前。
+  const proof = createBlueprintProof({ workspaceRoot: ws, conversationId: 'cli-root', dataDir, appDataDir });
   proof.accept('S1');
   const bpCleanZeroFalse = await captureStdout(() => runBlueprintCli([
     'advance', ...identity, '--workspace', ws, '--data-dir', dataDir, '--phase', 'P1', '--stage', 'review', '--status', 'in_progress', '--rounds', '2', '--clean-zero=0'
