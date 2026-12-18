@@ -1,13 +1,13 @@
 // Only structured, bounded results go to CI logs and artifacts.
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { npmCommand, runVerification, testSummary } from './lib/verification.mjs';
 
 const core = process.argv[2] === 'core';
 const report = { platform: process.platform, node: process.version, sha: process.env.GITHUB_SHA, steps: [] };
-const scratch = mkdtempSync(join(tmpdir(), 'tg-ci-'));
+const scratch = mkdtempSync(join(realpathSync.native(tmpdir()), 'tg-ci-'));
 const env = {
   ...process.env, TIANGONG_HOME: join(scratch, 'tg'), TIANGONG_HOME_PER_DATA_DIR: '1',
   PLUGIN_DATA: join(scratch, 'plugin'), ANTIGRAVITY_APP_DATA_DIR: join(scratch, 'host'),

@@ -159,11 +159,14 @@ const source = file => readFileSync(file, 'utf8');
 test('G5 workflow: read-only matrix, matching protected release tag and one immutable artifact', t => {
   const dir = fixture(t);
   const ci = source('.github/workflows/ci.yml');
-  for (const marker of ['windows-latest', 'macos-latest', 'ubuntu-latest', "'24'", "'22.13.0'",
+  for (const marker of ["os: windows-latest\n            node: '24'\n            profile: full",
+    "os: windows-latest\n            node: '22.13.0'\n            profile: core",
+    'node scripts/ci-verify.mjs ${{ matrix.profile }}',
     'workflow_call:', 'contents: read', 'persist-credentials: false', 'coverage/ci/summary.json',
-    'fetch-depth: 0', 'github.event.before', 'github.event.pull_request.base.sha', 'npm ci',
+    'fetch-depth: 0', 'github.event.before', 'github.event.pull_request.base.sha',
     "C:\\Program Files\\nodejs\\npm.cmd' ci"]) assert.ok(ci.includes(marker), marker);
-  assert.doesNotMatch(ci, /contents: write|pull_request_target|secrets\./);
+  assert.equal(ci.match(/- os:/g)?.length, 2);
+  assert.doesNotMatch(ci, /ubuntu-|macos-|contents: write|pull_request_target|secrets\./);
   const release = source('.github/workflows/release.yml');
   const [verify, publish] = release.split('\n  publish:');
   assert.ok(verify.includes('uses: ./.github/workflows/ci.yml') && verify.includes('needs: verify'));

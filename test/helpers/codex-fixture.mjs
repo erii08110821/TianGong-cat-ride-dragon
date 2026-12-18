@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CodexExecAdapter, resolveCodexBinary, rollbackRun, runDoctor, setWorkspaceTrust } from '../../packages/cat-ride-dragon/src/index.mjs';
@@ -116,7 +116,7 @@ function observe(evidence, base, env, signal, spawnFn) {
 export async function runSample(id, scenario, { signal, model, spawnFn = spawn }) {
   if (spawnFn === spawn && (globalThis.__tiangongTestHomeIsolated || process.env.CI)) throw Error('isolated test process');
   const evidence = { assertions: [], operations: [], turns: [], checks: [], status: 'failed' };
-  const base = mkdtempSync(join(tmpdir(), 'tg-g7 中文 '));
+  const base = mkdtempSync(join(realpathSync.native(tmpdir()), 'tg-g7 中文 '));
   const ws = join(base, '源 仓'), dataDir = join(base, 'data'), appDataDir = join(base, 'host');
   const isolate = { PLUGIN_DATA: dataDir, TIANGONG_HOME: join(base, 'home'), TIANGONG_HOME_PER_DATA_DIR: '1',
     ANTIGRAVITY_APP_DATA_DIR: appDataDir, ANTIGRAVITY_CDP_PORT_FILE: join(base, 'absent.port'),

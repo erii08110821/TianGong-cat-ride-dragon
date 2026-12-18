@@ -11,7 +11,7 @@
 ### 新增与增强
 - 2026-12-18，`erii08110821/TianGong-cat-ride-dragon` 维护者增加 `worktree` 隔离执行与审后写回。写回后必须通过源仓验证才能批准。发生人工二改时暂停回滚，保留现场。
 - 蓝图联动默认关闭。启用时需要已批准的切片和有效预留，外部作者交回后仍需独立验收。「守护与能力」展示最近运行与未审结数，诊断包仅汇总猫猫骑龙运行统计。
-- 增加三端校验工作流、ZIP 与热更新包逐文件比对、隔离启动检查及双语使用指引。切回旧版前先处理未结任务并关闭模块，避免旧版将未知模式解释为原地执行。
+- 增加Windows 双版本 Node 校验工作流、ZIP 与热更新包逐文件比对、隔离启动检查及双语使用指引。切回旧版前先处理未结任务并关闭模块，避免旧版将未知模式解释为原地执行。
 - **Fork 身份与热更新防自杀全链路**：引入 `forkOrigin: "cat-ride-dragon"`、`forkSchemaVersion: 1` 与上游基线标记 `upstreamBaseVersion: "1.0.1"`；默认更新仓库切换至 `erii08110821/TianGong-cat-ride-dragon` 且默认关闭 `autoInstallOnIdle`，在配置加载/保存/导入、Release 检查（含 Web Redirect 降级）与安装校验全链路拦截 `jlxzl/TianGong` 源及无 Fork 标记的安装包。
 - **跨源状态隔离迁移**：`update-state.json` 引入 `forkOrigin` 校验，从上游原版 `1.0.1` 迁移至 Fork `0.2.0` 时自动重置旧的 `lastSeenReleaseNotesVersion` 与 `pendingReleaseNotes`（不触碰额度库、记忆库或其余用户数据）。
 - **猫猫骑龙独立核心与 `catdragon` CLI**：新增零反向依赖 `MIT` 核心目录 `packages/cat-ride-dragon/` 与自包含 CLI `dist/catdragon-cli.mjs`（支持 `doctor` / `trust` / `dispatch` / `resume` / `apply` / `status` / `audit` / `approve` / `escalate` / `rollback` / `cancel`），提供 `TaskContract` 单调夹紧、双 PID 锁、独立副本快照与两阶段回滚、`patch-only` + `apply --verify` 与 Q4/Q5 闭环，并在 `.tiangong/policy.json` 扩展 `tightenMax`、`tightenBoolTrueOnly`、`tightenEnumOrder`、`unionArray` 策略算子。

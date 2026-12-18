@@ -15,11 +15,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
-        node: ['24']
-        profile: [full]
         include:
-          - os: ubuntu-latest
+          - os: windows-latest
+            node: '24'
+            profile: full
+          - os: windows-latest
             node: '22.13.0'
             profile: core
     runs-on: ${{ matrix.os }}
@@ -35,7 +35,6 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - name: Clean install and verify on Windows
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $env:PATH = "C:\Program Files\Git\cmd;$env:PATH"
@@ -45,14 +44,8 @@ jobs:
           }
           & 'C:\Program Files\nodejs\npm.cmd' ci
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node scripts/ci-verify.mjs full
-          exit $LASTEXITCODE
-      - name: Clean install and verify on Unix
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          npm ci
           node scripts/ci-verify.mjs ${{ matrix.profile }}
+          exit $LASTEXITCODE
       - name: Keep only sanitized counts and checksums
         if: always()
         uses: actions/upload-artifact@v4

@@ -1,6 +1,6 @@
 import './helpers/isolate-tiangong-home.mjs';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -12,6 +12,12 @@ import { verifyReleaseLock } from '../scripts/lib/release-lock.mjs';
 import { buildReleaseNotes } from '../scripts/extract-release-notes.mjs';
 import { verifyMcpServer, verifyChild } from './helpers/m2-regression.mjs';
 import { git, sha256 } from './helpers/m2-replay.mjs';
+
+test('G6 isolation: Git, Node and fixture children receive the same physical temporary root', () => {
+  const canonical = realpathSync.native(tmpdir());
+  for (const key of ['TEMP', 'TMP', 'TMPDIR']) assert.equal(process.env[key], canonical);
+  assert.equal(tmpdir(), canonical);
+});
 
 test('G6 counters: require both batches and all execution groups, zero skips, matching totals and exit code', () => {
   const group = n => 'ℹ tests ' + n + '\nℹ pass ' + n + '\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n';

@@ -4,13 +4,17 @@
  * 保证外部来源检测与检索不碰本机真实的 ~/.claude。npm test 通过 --import 挂载；涉及天工目录的测试文件首行也会显式导入。
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 if (!globalThis.__tiangongTestHomeIsolated) {
   globalThis.__tiangongTestHomeIsolated = true;
-  const home = mkdtempSync(join(tmpdir(), 'tg-test-home-'));
+  // Hosted runners can expose an 8.3 alias on Windows or /var on macOS.
+  // Use the physical temporary root consistently across Git and child processes.
+  const temporaryRoot = realpathSync.native(tmpdir());
+  Object.assign(process.env, { TMP: temporaryRoot, TEMP: temporaryRoot, TMPDIR: temporaryRoot });
+  const home = mkdtempSync(join(temporaryRoot, 'tg-test-home-'));
   // 未显式传 appDataDir 的宿主兜底也必须在本测试进程内。否则空回调可能扫描真实 AG 会话。
   const profile = join(home, 'profile');
   process.env.HOME = profile;
