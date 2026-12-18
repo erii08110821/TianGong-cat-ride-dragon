@@ -1,4 +1,5 @@
 import './helpers/isolate-tiangong-home.mjs';
+import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { readFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { receiptCommand } from '../packages/cat-ride-dragon/src/runner.mjs';
 import { ids, verifyRound, runReal } from './helpers/m2-codex-e2e.mjs';
-import { diffEvidence, threadLedger } from './helpers/codex-fixture.mjs';
+import { diffEvidence, runSample, threadLedger } from './helpers/codex-fixture.mjs';
 import { fullTestSummary, runVerification } from '../scripts/lib/verification.mjs';
 import { verifyReleaseLock } from '../scripts/lib/release-lock.mjs';
 import { buildReleaseNotes } from '../scripts/extract-release-notes.mjs';
@@ -139,6 +140,29 @@ test('G7 commands: only a standalone verification command matches a shell receip
   }
 });
 
+test('G7 detached fixture: reject edits to the seed and remove the linked checkout on failure', async () => {
+  const spawnFn = (bin, args, options) => {
+    assert.equal(bin, 'fixture');
+    const output = args.includes('--version') ? 'codex-cli 0.0.1' : 'Logged in using ChatGPT';
+    return spawn(process.execPath, ['-e', 'console.log(' + JSON.stringify(output) + ')'], options);
+  };
+  const result = await runSample('R6-1', async f => {
+    f.init({ 'src/one.txt': 'initial\n' });
+    const source = git(f.ws, 'worktree', 'list', '--porcelain').split('\n')[0].slice('worktree '.length);
+    assert.notEqual(resolve(source), resolve(f.ws));
+    writeFileSync(join(source, 'src/one.txt'), 'independent change\n');
+    assert.equal(f.read('src/one.txt'), 'initial\n');
+    await f.step('audit', Promise.resolve({ exitCode: 0 }));
+  }, { signal: new AbortController().signal, model: 'offline', spawnFn });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.failure, 'seed-unchanged');
+  assert.equal(result.cleanup.seedUnchanged, false);
+  assert.equal(result.cleanup.detachedRemoved, true);
+  assert.equal(result.cleanup.worktrees, 0);
+  assert.equal(result.cleanup.removed, true);
+  assert.equal(result.turns.length, 0);
+});
+
 test('G7 diagnostics: retain diff counts and violation categories without raw paths', () => {
   const record = diffEvidence({ receipt: { changedFiles: ['src/fixture', 'private-name'],
     diffStat: { filesChanged: 2, added: 1, modified: 1 }, scopeViolations: [
@@ -186,7 +210,7 @@ test('G7 evidence: require exactly eight ordered cases from one clean round and 
         version, status: 'passed', assertions: [{ status: 'passed' }], operations: [{ exitCode: 0 }], checks: [],
         turns: Array.from({ length: [1, 3, 5].includes(i) ? 2 : 1 }, () => ({ owned: true, completed: true, exitCode: 0 })),
         review: { patchSha256: 'a'.repeat(64) },
-        cleanup: { started: i === 3 ? 2 : 1, ephemeral: i === 2 ? 1 : 0, automatic: i === 2 ? 0 : 1,
+        cleanup: { detachedRemoved: i < 5, seedUnchanged: i < 5, started: i === 3 ? 2 : 1, ephemeral: i === 2 ? 1 : 0, automatic: i === 2 ? 0 : 1,
           explicit: i === 3 ? 1 : 0, pending: 0, unknown: false, children: 0, locks: 0, worktrees: 0, removed: true },
       })),
     })) };
@@ -194,6 +218,8 @@ test('G7 evidence: require exactly eight ordered cases from one clean round and 
   for (const mutate of [cases => cases.pop(), cases => { cases[1] = cases[0]; },
     cases => { cases[3].revision = { ...revision, head: 'other' }; }, cases => { cases[0].round = 'old'; },
     cases => { cases[6].samples.pop(); }, cases => { cases[0].samples[0].cleanup.removed = false; },
+    cases => { cases[0].samples[0].cleanup.seedUnchanged = false; },
+    cases => { cases[0].samples[0].cleanup.detachedRemoved = false; },
     cases => { cases[1].samples[0].cleanup.pending = 1; }, cases => { cases[1].samples[0].turns.pop(); }]) {
     const report = structuredClone(good);
     mutate(report.cases);

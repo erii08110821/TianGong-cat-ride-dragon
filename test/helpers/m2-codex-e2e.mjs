@@ -45,6 +45,7 @@ export function verifyRound(report, expected) {
       assert.equal(s.cleanup.started, i === 3 ? 2 : 1);
       assert.equal(s.cleanup.ephemeral, i === 2 ? 1 : 0);
       assert.ok(s.checks.every(c => c.expected === c.exitCode));
+      if (i < 5) assert.ok(s.cleanup.detachedRemoved && s.cleanup.seedUnchanged);
       if (i >= 5) assert.match(s.review.patchSha256, /^[a-f0-9]{64}$/);
     }
   }

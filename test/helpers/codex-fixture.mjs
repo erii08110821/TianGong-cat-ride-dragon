@@ -1,9 +1,9 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { CodexExecAdapter, resolveCodexBinary, rollbackRun, runDoctor, setWorkspaceTrust } from '../../packages/cat-ride-dragon/src/index.mjs';
+import { CodexExecAdapter, rollbackRun, runDoctor, setWorkspaceTrust } from '../../packages/cat-ride-dragon/src/index.mjs';
 import { isValidUuid } from '../../packages/cat-ride-dragon/src/path-utils.mjs';
 import { getLockPath } from '../../packages/cat-ride-dragon/src/lock.mjs';
 import { getRunDir } from '../../packages/cat-ride-dragon/src/store.mjs';
@@ -113,11 +113,40 @@ function observe(evidence, base, env, signal, spawnFn) {
       deleteThread: id => owned.close(id) } } };
 }
 
+// Use a detached Git checkout for the five legacy scenarios. Windows sandbox
+// ACL changes to shared Git metadata must not be confused with file edits.
+// Only the temporary seed created here is eligible for this integrity check.
+function seedGuard(seed, ws) {
+  const marker = join(ws, '.git');
+  const pointer = readFileSync(marker, 'utf8');
+  const admin = git(ws, 'rev-parse', '--absolute-git-dir');
+  const snapshot = () => {
+    const config = join(seed, '.git', 'config');
+    const st = lstatSync(config, { bigint: true });
+    if (!st.isFile() || st.nlink !== 1n) throw Error('fixture-config');
+    // Git returns only a blob id for the locally generated fixture config.
+    // Never inspect the user's Git or Codex configuration.
+    return sha256(JSON.stringify([
+      String(st.ino), String(st.mtimeNs), git(seed, 'hash-object', '--no-filters', '.git/config'),
+      sha256(readFileSync(join(seed, '.git', 'index'))),
+      git(seed, 'worktree', 'list', '--porcelain'),
+      git(seed, '--no-optional-locks', 'status', '--porcelain', '--ignored', '-uall'),
+    ]));
+  };
+  const baseline = snapshot();
+  const registered = () => lstatSync(marker).isFile() && readFileSync(marker, 'utf8') === pointer &&
+    git(ws, 'rev-parse', '--absolute-git-dir') === admin;
+  return { registered, unchanged: () => registered() && snapshot() === baseline,
+    lock: join(admin, 'index.lock') };
+}
+
 export async function runSample(id, scenario, { signal, model, spawnFn = spawn }) {
   if (spawnFn === spawn && (globalThis.__tiangongTestHomeIsolated || process.env.CI)) throw Error('isolated test process');
   const evidence = { assertions: [], operations: [], turns: [], checks: [], status: 'failed' };
   const base = mkdtempSync(join(realpathSync.native(tmpdir()), 'tg-g7 中文 '));
   const ws = join(base, '源 仓'), dataDir = join(base, 'data'), appDataDir = join(base, 'host');
+  const linked = /^R6-[1-5]$/.test(id);
+  const seed = linked ? join(base, '临时原仓') : ws;
   const isolate = { PLUGIN_DATA: dataDir, TIANGONG_HOME: join(base, 'home'), TIANGONG_HOME_PER_DATA_DIR: '1',
     ANTIGRAVITY_APP_DATA_DIR: appDataDir, ANTIGRAVITY_CDP_PORT_FILE: join(base, 'absent.port'),
     CLAUDE_CONFIG_DIR: join(base, 'no-claude'), ANTIGRAVITY_CONVERSATION_ID: '', ANTIGRAVITY_PROJECT_ID: '' };
@@ -138,43 +167,34 @@ export async function runSample(id, scenario, { signal, model, spawnFn = spawn }
     syncBlueprint: id === 'T3', defaultModel: model, autoDeleteThreadOnClose: id !== 'R6-3' });
   const deps = createDragonBridgeDeps({ dataDir, appDataDir, conversationId: contract.conversationId,
     hostConversationId: contract.conversationId, quotaSamplesPath: join(dataDir, 'quota.json'), overrides });
-  let before, tree, lock, owner, stage = 'isolation';
+  let before, guard, tree, lock, owner, stage = 'isolation';
   function check(name, ok) {
     stage = name;
     evidence.assertions.push({ id: name, status: ok ? 'passed' : 'failed' });
     if (!ok) throw Error(name);
     signal.throwIfAborted();
   }
-  const write = (file, body) => {
-    mkdirSync(dirname(join(ws, file)), { recursive: true });
-    writeFileSync(join(ws, file), body);
+  const write = (file, body, root = ws) => {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), body);
   };
-  const registrations = () => git(ws, 'worktree', 'list', '--porcelain');
+  const registrations = () => git(seed, 'worktree', 'list', '--porcelain');
   const f = {
     dataDir, appDataDir, ws, settings, run, contract, deps, overrides, evidence, check, write,
     read: file => readFileSync(join(ws, file), 'utf8'), treeRead: file => readFileSync(join(tree, file), 'utf8'),
     init(files) {
-      for (const [file, body] of Object.entries(files)) write(file, body);
-      git(ws, 'add', '--', ...Object.keys(files));
-      git(ws, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'sample');
+      for (const [file, body] of Object.entries(files)) write(file, body, seed);
+      git(seed, 'add', '--', ...Object.keys(files));
+      git(seed, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'sample');
       before = registrations();
+      if (linked) {
+        git(seed, 'worktree', 'add', '-q', '--detach', ws, 'HEAD');
+        guard = seedGuard(seed, ws);
+        check('detached-fixture', !git(ws, 'branch', '--show-current') &&
+          git(ws, 'rev-parse', 'HEAD') === git(seed, 'rev-parse', 'HEAD') && guard.unchanged());
+      }
       const trust = setWorkspaceTrust({ dataDir, workspace: ws }, deps);
       check('trusted-only-fixture', trust.ok && trust.trusted);
-      // The Windows sandbox sets ACLs on first use. Initialize it on this
-      // disposable repository before snapshotting sensitive Git metadata.
-      // Do not relax metadata checks or initialize on the user's workspace.
-      if (spawnFn === spawn && process.platform === 'win32' && /^R6-[1245]$/.test(id)) {
-        stage = 'sandbox-initialization';
-        const cli = resolveCodexBinary({ codexPath: 'codex', env });
-        check('sandbox-cli', cli.ok);
-        const probe = spawnSync(cli.command, [...cli.prefixArgs, 'sandbox',
-          '-c', 'windows.sandbox="unelevated"', '-c', 'sandbox_mode="workspace-write"',
-          '--', process.execPath, '-e', 'process.exit(0)'],
-        { cwd: ws, env, windowsHide: true, timeout: 30000, stdio: 'ignore' });
-        evidence.sandboxExit = probe.status;
-        check('sandbox-initialized', !probe.error && probe.status === 0 &&
-          !git(ws, 'status', '--porcelain') && registrations() === before);
-      }
       tree = f.tree = join(dataDir, 'dragon-worktrees', trust.wsHash, run.runId);
       lock = getLockPath(dataDir, trust.wsHash);
       owner = join(dataDir, 'dragon-runs', trust.wsHash, 'worktree-owner.json');
@@ -187,6 +207,7 @@ export async function runSample(id, scenario, { signal, model, spawnFn = spawn }
         verify: result.verifyReceipts?.map(r => r.exitCode), ...diffEvidence(result) };
       if (/^[a-z_]{1,64}$/i.test(result.reason || '')) record.reason = result.reason;
       evidence.operations.push(record);
+      if (guard) check('seed-unchanged', guard.unchanged());
       signal.throwIfAborted();
       return result;
     },
@@ -199,8 +220,9 @@ export async function runSample(id, scenario, { signal, model, spawnFn = spawn }
   };
   try {
     for (const dir of [ws, dataDir, appDataDir]) mkdirSync(dir);
-    git(ws, 'init', '-q', '-b', 'main');
-    git(ws, 'config', '--local', 'core.autocrlf', 'false');
+    if (linked) mkdirSync(seed);
+    git(seed, 'init', '-q', '-b', 'main');
+    git(seed, 'config', '--local', 'core.autocrlf', 'false');
     saveSettings(settings, { dataDir });
     const doc = await runDoctor({ dataDir, workspace: ws }, deps);
     evidence.version = doc.codex?.version?.match(/^codex-cli [0-9.a-z-]+$/i)?.[0];
@@ -223,7 +245,12 @@ export async function runSample(id, scenario, { signal, model, spawnFn = spawn }
     try {
       Object.assign(c, await owned.finish());
       c.children = active.size;
-      c.locks = [lock, owner, join(ws, '.git/index.lock')].filter(path => path && existsSync(path)).length;
+      c.locks = [lock, owner, guard?.lock, join(seed, '.git/index.lock')].filter(path => path && existsSync(path)).length;
+      if (guard && !c.children && !c.locks && guard.registered()) {
+        c.seedUnchanged = guard.unchanged();
+        git(seed, 'worktree', 'remove', '--force', '--', ws);
+        c.detachedRemoved = !existsSync(ws);
+      }
       c.worktrees = (before && registrations() !== before) || (tree && existsSync(tree)) ? 1 : 0;
       if (!c.children && !c.pending && !c.unknown && !c.locks && !c.worktrees) {
         rmSync(base, { recursive: true, force: true, maxRetries: 4 });
@@ -235,6 +262,7 @@ export async function runSample(id, scenario, { signal, model, spawnFn = spawn }
       else process.env[key] = value;
     }
     if (!c.removed) console.error('Local cleanup required in ' + base);
+    if (linked && (!c.detachedRemoved || !c.seedUnchanged)) evidence.failure ||= 'detached-fixture';
     if (!clean(c)) evidence.failure ||= 'cleanup-unconfirmed';
     if (!evidence.failure) evidence.status = 'passed';
   }
