@@ -1230,7 +1230,103 @@ export type PanelExtendedRpcMethod =
   | 'panel.importSettings'
   | 'panel.refreshModelCatalog'
   | 'panel.exportDiagnostics'
-  | 'panel.ackReminder';
+  | 'panel.ackReminder'
+  | 'panel.catRideDragonDoctor'
+  | 'panel.catRideDragonRuns';
+
+export type CatRideDragonReasoningEffort = '' | 'low' | 'medium' | 'high' | 'xhigh';
+export type CatRideDragonProxyMode = 'inherit_system' | 'none';
+export type CatRideDragonSandbox = 'workspace-write' | 'read-only';
+export type CatRideDragonWorkspaceMode = 'in-place' | 'patch-only';
+export type CatRideDragonLoginStatus = 'logged_in' | 'not_logged_in' | 'unknown';
+
+export interface CatRideDragonSettings {
+  schemaVersion: number;
+  enabled: boolean;
+  autoInjectEnabled: boolean;
+  stopGuardEnabled: boolean;
+  adapter: 'codex-exec';
+  codexPath: string;
+  defaultModel: string;
+  defaultReasoningEffort: CatRideDragonReasoningEffort;
+  proxyMode: CatRideDragonProxyMode;
+  defaultSandbox: CatRideDragonSandbox;
+  defaultWorkspaceMode: CatRideDragonWorkspaceMode;
+  disableCodexMcp: boolean;
+  autoDeleteThreadOnClose: boolean;
+  extraDenyReadGlobs: string[];
+  timeoutSec: number;
+  maxRounds: number;
+  maxDiffFiles: number;
+  maxDiffLines: number;
+  runHygieneAudit: boolean;
+  syncBlueprint: boolean;
+}
+
+export interface CatRideDragonDoctorResponse {
+  ok: boolean;
+  busy?: boolean;
+  checkedAt: string;
+  nodeVersion: string;
+  gitVersion: string;
+  codexVersion: string;
+  codexFound: boolean;
+  loginStatus: CatRideDragonLoginStatus;
+  windowsSandbox: string;
+  proxyMode: string;
+  guidance: string[];
+  warnings?: string[];
+  error?: string;
+}
+
+export interface CatRideDragonRunItem {
+  runId: string;
+  wsHash: string;
+  workspaceName: string;
+  round: number;
+  maxRounds?: number;
+  status: string;
+  workspaceMode?: string;
+  sandbox?: string;
+  changedFilesCount: number;
+  durationMs: number;
+  updatedAt: string;
+  rollbackCommand: string;
+  artifactsDir: string;
+  summary?: string;
+  reason?: string;
+  archived?: boolean;
+}
+
+export interface CatRideDragonRunsResponse {
+  ok: boolean;
+  runs: CatRideDragonRunItem[];
+  total: number;
+  totalAll?: number;
+  limit: number;
+  truncated?: boolean;
+  error?: string;
+}
+
+export interface ForkMeta {
+  forkOrigin: string;
+  forkSchemaVersion: number;
+  repository: string;
+  repositoryUrl: string;
+  upstreamRepo: string;
+  upstreamRepository: string;
+  upstreamRepositoryUrl: string;
+  upstreamBaseVersion: string;
+}
+
+export interface PanelStatePayload {
+  version: string;
+  repositoryUrl: string;
+  upstreamRepositoryUrl?: string;
+  forkMeta?: ForkMeta;
+  dataDir: string;
+  settings: Record<string, unknown>;
+}
 
 export type EvolutionTargetKind =
   | 'memory_private'

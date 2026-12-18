@@ -68,6 +68,8 @@ import {
 const NO_DELEGATION = /(?:单会话|单人完成|(?:禁(?:止)?|不要|不许|不得|不|别|勿|无需)\s*(?:派工|派人|分工|委派|开蜂群|(?:使用|用|开|启用|调用)?(?:子代理|子会话|蜂群|\s*\/swarm\b))|\b(?:no\s+(?:delegation|subagents?|swarm)|single[- ]session|do not delegate)\b)/i;
 const UI_CRAFT_SLASH_RE = /(?:^|[\s(（【\[])\/ui-craft(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
 const SCULTA_SLASH_RE = /(?:^|[\s(（【\[])\/sculta(?:-3d)?(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
+const RIDE_DRAGON_SLASH_RE = /(?:^|[\s(（【\[])\/ride-dragon(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
+const RIDE_DRAGON_PHRASE_RE = /(?:骑龙|派给龙娘|codex\s*攻坚)/i;
 const UI_CRAFT_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
 const MAX_PKG_JSON_BYTES = 256 * 1024;
 
@@ -152,6 +154,18 @@ function hasScultaPathToken(text) {
 export function hasSculta3dSlashCommand(lastUserInput) {
   if (typeof lastUserInput !== 'string' || !lastUserInput) return false;
   return SCULTA_SLASH_RE.test(stripCodeBlocksAndInlineCode(lastUserInput));
+}
+
+/**
+ * 检测用户输入是否命中猫猫骑龙（Channel F）显式触发信号
+ */
+export function hasRideDragonSignal(lastUserInput) {
+  if (typeof lastUserInput !== 'string' || !lastUserInput.trim()) return false;
+  const stripped = stripCodeBlocksAndInlineCode(lastUserInput);
+  if (!stripped.trim()) return false;
+  if (RIDE_DRAGON_SLASH_RE.test(stripped)) return true;
+  if (isReadOnlyDiscussionOrQuestion(lastUserInput)) return false;
+  return RIDE_DRAGON_PHRASE_RE.test(stripped);
 }
 
 /**
@@ -283,6 +297,22 @@ export function resolveSculta3dSkillPath() {
   const candidate = `${root}/skills/sculta-3d/SKILL.md`;
   if (existsSync(candidate)) return candidate;
   return join(homedir(), '.gemini', 'config', 'plugins', 'tiangong', 'skills', 'sculta-3d', 'SKILL.md').replace(/\\/g, '/');
+}
+
+export function resolveRideDragonSkillPath() {
+  const root = resolvePluginRootDir();
+  const candidate = `${root}/skills/ride-dragon/SKILL.md`;
+  if (existsSync(candidate)) return candidate;
+  return join(homedir(), '.gemini', 'config', 'plugins', 'tiangong', 'skills', 'ride-dragon', 'SKILL.md').replace(/\\/g, '/');
+}
+
+export function resolveCatDragonCliPath() {
+  const root = resolvePluginRootDir();
+  const distCandidate = `${root}/dist/catdragon-cli.mjs`;
+  if (existsSync(distCandidate)) return distCandidate;
+  const srcCandidate = `${root}/src/cli/catdragon-cli.mjs`;
+  if (existsSync(srcCandidate)) return srcCandidate;
+  return join(homedir(), '.gemini', 'config', 'plugins', 'tiangong', 'dist', 'catdragon-cli.mjs').replace(/\\/g, '/');
 }
 
 function collectWorkspaceRoots(payload) {
@@ -765,7 +795,9 @@ function recordOnDemandInjectSignal(settings, { channel, signal, conversationId,
 export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quotaSnapshot = null } = {}) {
   const { settings, dataDir, now = Date.now() } = ctx;
   const qg = settings?.modules?.quotaGuard;
-  if (!settings?.enabled || !qg?.enabled) return null;
+  const crd = settings?.modules?.catRideDragon;
+  const dragonAutoInject = Boolean(crd?.enabled && crd?.autoInjectEnabled);
+  if (!settings?.enabled || (!qg?.enabled && !dragonAutoInject)) return null;
 
   const conversationId = String(payload?.conversationId || '').trim();
   if (!conversationId) return null;
@@ -816,7 +848,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   let uiInjectedByChannelA = false;
 
   // 通道 A：只有主会话可以显式启动。成员按宿主给出的根会话找计划，不执行派工文本里的指令。
-  const eligibleForSwarmTable = !isMonitor && !isNarrator && (!isChild || selfKind === 'swarm_worker');
+  const eligibleForSwarmTable = Boolean(qg?.enabled) && !isMonitor && !isNarrator && (!isChild || selfKind === 'swarm_worker');
   if (eligibleForSwarmTable) {
     const rootId = isChild ? hierarchy.self.rootConversationId : conversationId;
     const triggeredByCommand = !isChild && hasSwarmSlashCommand(lastUserInput);
@@ -932,7 +964,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   }
 
   // 通道 B：实机流程验证非默认开关覆写声明（仅顶层主会话；默认开启态零注入、零写盘）
-  if (!isChild) {
+  if (qg?.enabled && !isChild) {
     const mode = getLiveVerificationMode(settings);
     const stateKey = `${conversationId}::onDemandLiveVerifyMode`;
     const prev = getStateKey(stateKey, { dataDir, now });
@@ -962,7 +994,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   }
 
   // 通道 C：日常代码审查护卫非默认开关覆写声明（仅顶层主会话；默认双出口开启态零注入、零写盘）
-  if (!isChild) {
+  if (qg?.enabled && !isChild) {
     const drMode = getDailyReviewMode(settings);
     const drKey = `${conversationId}::onDemandDailyReviewMode`;
     const prevDr = getStateKey(drKey, { dataDir, now });
@@ -991,7 +1023,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   }
 
   // 通道 D：前端交互工艺（UI Craft）非默认开关覆写声明 + 零感知双信号自动唤醒（仅顶层主会话；覆写声明对齐通道 B/C，自动唤醒受低配额豁免）
-  if (!isChild) {
+  if (qg?.enabled && !isChild) {
     const ucMode = getUiCraftMode(settings);
     const ucModeKey = `${conversationId}::onDemandUiCraftMode`;
     const prevUcModeRec = getStateKey(ucModeKey, { dataDir, now });
@@ -1101,7 +1133,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   }
 
   // 通道 E：Sculta 3D 无头建模非默认开关覆写声明 + 零感知双信号自动唤醒（仅顶层主会话；非 3D 会话零注入零写盘）
-  if (!isChild) {
+  if (qg?.enabled && !isChild) {
     const s3dMode = getSculta3dMode(settings);
     const s3dModeKey = `${conversationId}::onDemandSculta3dMode`;
     const prevS3dModeRec = getStateKey(s3dModeKey, { dataDir, now });
@@ -1199,6 +1231,26 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
           }
         });
         emitInjectSignal('sculta_3d', signal);
+      }
+    }
+  }
+
+  // 通道 F：猫猫骑龙（Codex 外部攻坚）按需唤醒（默认关闭；仅 enabled && autoInjectEnabled 且命中显式信号时注入 1 句锚点）
+  if (!isChild && !isMonitor && !isNarrator && crd?.enabled === true && crd?.autoInjectEnabled === true) {
+    if (hasRideDragonSignal(lastUserInput)) {
+      const dragonKey = `${conversationId}::onDemandRideDragon`;
+      const prevDragon = getStateKey(dragonKey, { dataDir, now });
+      const compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
+      if (!prevDragon || compactionCount > Number(prevDragon.compactionCount || 0)) {
+        const skillPath = resolveRideDragonSkillPath();
+        const cliPath = resolveCatDragonCliPath();
+        markStateKey(dragonKey, { compactionCount, injectedAt: now }, { dataDir, now });
+        injectSteps.push({
+          systemMessage: {
+            systemMessage: `【天工猫猫骑龙唤醒】请按需 read_file 规范 ${skillPath}，经确定性 CLI（node "${cliPath}"）冻结 TaskContract 并调度 Codex 执行与审改闭环（单次跳过未审结门禁可用 #skip-dragon-guard）。`
+          }
+        });
+        emitInjectSignal('cat_ride_dragon', 'explicit_signal');
       }
     }
   }

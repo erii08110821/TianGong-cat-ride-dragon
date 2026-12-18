@@ -1,6 +1,8 @@
-# 天工（TianGong）
+# 天工 · 猫猫骑龙（TianGong-cat-ride-dragon）
 
-面向 Antigravity 2.0 的可扩展多模块个人效率与守护插件底座，内置 **全链路上下文洞察与会话三 Tab（Context Insights & Fleet）**、**天工目录、即时记忆与主动演进**、**额度守卫、事中安全围栏与 Swarm 编排增强（Quota Guard）**、**本地开发服务器管理（Dev Servers）** 与 **Google Flow 独立配额生图编排（`flow-image`）** 核心能力。
+> **社区 Fork 声明**：本项目为基于上游 [`jlxzl/TianGong`](https://github.com/jlxzl/TianGong)（`v1.0.1`）创建的独立 Fork 仓库（`erii08110821/TianGong-cat-ride-dragon`），遵循 `GPL-3.0-only` 开源协议并保留上游版权与修改声明；独立核心目录 `packages/cat-ride-dragon/` 自身保留 `MIT` 许可且零反向依赖天工 `src/`。
+
+面向 Antigravity 2.0 的可扩展多模块个人效率与守护插件底座，在继承上游天工全部能力的基础上原生集成 **猫猫骑龙（`cat-ride-dragon` / `catdragon` / `/ride-dragon`）跨家族 Codex CLI 沙箱协同与双出口审改闭环**，并内置 **全链路上下文洞察与会话三 Tab（Context Insights & Fleet）**、**天工目录、即时记忆与主动演进**、**额度守卫、事中安全围栏与 Swarm 编排增强（Quota Guard）**、**本地开发服务器管理（Dev Servers）** 与 **Google Flow 独立配额生图编排（`flow-image`）** 核心能力。
 
 ## 核心能力
 
@@ -81,13 +83,13 @@
 将下面这段话直接发给 Antigravity 对话框即可自动完成安装（免编译、保留其他插件与现有配置）：
 
 ```text
-请帮我安装 Antigravity 插件「天工（TianGong）」：https://github.com/jlxzl/TianGong/releases/latest
+请帮我安装 Antigravity 插件「天工 · 猫猫骑龙（TianGong-cat-ride-dragon）」：https://github.com/erii08110821/TianGong-cat-ride-dragon/releases/latest
 从最新 Release 下载 tiangong-v*.zip，将压缩包内 tiangong-v*/ 子目录中的全部文件（确保 plugin.json、hooks.json、dist/、sidecars/ 等直接位于目标根目录，不要多套一层版本号文件夹）覆盖到 ~/.gemini/config/plugins/tiangong/ 目录（保留其他插件和已有配置），完成后刷新插件列表并告知安装结果。
 ```
 
 ### 方式二：下载 Release ZIP 免编译安装
 
-1. 前往 [Releases 最新版本](https://github.com/jlxzl/TianGong/releases/latest) 下载 `tiangong-v*.zip`（已内置预构建产物，无需 `npm install` 或编译）；
+1. 前往 [Releases 最新版本](https://github.com/erii08110821/TianGong-cat-ride-dragon/releases/latest) 下载 `tiangong-v*.zip`（已内置预构建产物，无需 `npm install` 或编译）；
 2. 解压压缩包后，将包内 `tiangong-v*/` 子目录中的全部文件覆盖至 Antigravity 插件目录（确保 `plugin.json` 直接位于 `tiangong/` 根目录，不要保留多余的版本号嵌套目录）：
    - Windows：`%USERPROFILE%\.gemini\config\plugins\tiangong\`
    - macOS / Linux：`~/.gemini/config/plugins/tiangong/`
@@ -135,12 +137,13 @@ bash scripts/uninstall.sh
 - **本地开发服务器管理**：在会话右侧概览面板「服务器」区块可直接探测导入、启停、重启单个服务或服务组并查看实时日志，端口被占时可查看占用进程信息并确认清理；也可在对话中让 Agent 协同启停（`dev_server_start` / `dev_server_stop` 均支持传 `group` 编排整个服务组）。未开启调试端口时，天工会在启动后自动修补启动快捷方式并引导重启生效。
 - **Google Flow 独立配额生图**：直接提出生图/改图需求、画幅比例、参考图与归档路径（或触发 `flow-image` 技能），即可自动走 Flow 独立配额出图并归档落盘；如需快速草图或使用内置生图，在对话中明确说明即可回退内置 `image-generator`。
 - **原地暂停/续跑、多阶段自动接力与安全收工**：临时合盖或离开但后续仍在本会话继续时使用 `/pause`（5 行内收口停手）与 `/resume`（零废话直奔下一步并恢复断连本地服务）；超长多阶段大工程可通过 `/relay` 绑定固定宪章与阶段表，按质量优先水位在干净提交边界自动拉起全新干净会话接力；彻底收工或低配额强收尾时输入 `/handoff` 停止新派工、核对落盘并生成下轮交接开场白。
-- **统一代码审查与临时放行逃生口**：随时输入 `/review` 可对当前改动执行正交对抗多专家盲审（也可显式指定设计文档做编码前方案盲审），输入 `/ui-craft` 可显式启用前端交互工艺规范，输入 `/sculta-3d` 可显式启用无头 3D 硬表面建模工作流；日常非 Swarm 中大型实质改动在 `git commit` 或收尾前会自动校验独立盲审。在当轮消息中附带 `#allow-3p`（允许切 3P 池）、`#allow-danger`（单次放行安全围栏拦截的危险命令或确认上限）、`#force`（跳过冷启动熔断）、`#continue`（低配额继续执行）、`#skip-memory`（跳过本轮记忆补注与提醒）、`#memory-stale`（将本会话提醒过的记忆标记为过时失效）、`#skip-plan`（跳过未绑定时的建图提示或本轮收尾提醒，不改变在册工程权限和验收结果）、`#skip-review`（跳过未审查拦截）、`#skip-verify`（跳过实机流程验证兜底拦截）、`#skip-ui-craft`（跳过前端工艺自动唤醒与静态扫描提示）、`#skip-3d`（跳过 Sculta 3D 建模自动唤醒）、`#skip-plan-drift`（跳过 Swarm 计划漂移提醒）、`#skip-relay`（跳过阶段接力换棒硬闸与提醒）或 `#skip-hygiene`（跳过提交前仓库卫生防泄露门禁与审查卫生线索附加）可单次放行或按标签语义生效。
+- **统一代码审查与临时放行逃生口**：随时输入 `/review` 可对当前改动执行正交对抗多专家盲审（也可显式指定设计文档做编码前方案盲审），输入 `/ui-craft` 可显式启用前端交互工艺规范，输入 `/sculta-3d` 可显式启用无头 3D 硬表面建模工作流，输入 `/ride-dragon`（需在设置中心启用 `catRideDragon`）可调用本机官方 Codex CLI 完成沙箱内协同编码与审改闭环；日常非 Swarm 中大型实质改动在 `git commit` 或收尾前会自动校验独立盲审。在当轮消息中附带 `#allow-3p`（允许切 3P 池）、`#allow-danger`（单次放行安全围栏拦截的危险命令或确认上限）、`#force`（跳过冷启动熔断）、`#continue`（低配额继续执行）、`#skip-memory`（跳过本轮记忆补注与提醒）、`#memory-stale`（将本会话提醒过的记忆标记为过时失效）、`#skip-plan`（跳过未绑定时的建图提示或本轮收尾提醒，不改变在册工程权限和验收结果）、`#skip-review`（跳过未审查拦截）、`#skip-verify`（跳过实机流程验证兜底拦截）、`#skip-ui-craft`（跳过前端工艺自动唤醒与静态扫描提示）、`#skip-3d`（跳过 Sculta 3D 建模自动唤醒）、`#skip-plan-drift`（跳过 Swarm 计划漂移提醒）、`#skip-relay`（跳过阶段接力换棒硬闸与提醒）、`#skip-hygiene`（跳过提交前仓库卫生防泄露门禁与审查卫生线索附加）或 `#skip-dragon-guard`（单次跳过猫猫骑龙未审结 `Stop` / `git commit` 门禁）可单次放行或按标签语义生效。
 
 ## 开源协议与免责声明
 
 Copyright (C) 2026 jlxzl
+Fork modifications Copyright (C) 2026 erii08110821/TianGong-cat-ride-dragon
 
-本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源免费提供，个人与日常工作均可自由下载使用。任何基于本项目的修改、二次开发或重新打包分发，均须遵循 GPL-3.0 协议公开完整源代码并保留版权与许可声明，禁止闭源套壳。
+本项目衍生自上游 [`jlxzl/TianGong`](https://github.com/jlxzl/TianGong)，整体基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源免费提供，个人与日常工作均可自由下载使用。任何基于本项目的修改、二次开发或重新打包分发，均须遵循 GPL-3.0 协议公开完整源代码并保留版权与许可声明，禁止闭源套壳（独立核心目录 `packages/cat-ride-dragon/` 自身附带 `MIT` 协议）。
 
 **免责声明**：本软件按「现状（AS IS）」提供，不附带任何明示或暗示的担保（包括但不限于适销性、特定用途适用性及不侵权保证）。因使用、修改或分发本软件引发的任何直接或间接损失，版权所有者不承担任何责任。

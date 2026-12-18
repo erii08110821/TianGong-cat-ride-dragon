@@ -11,10 +11,11 @@
 ### 新增与增强
 - **Fork 身份与热更新防自杀全链路**：引入 `forkOrigin: "cat-ride-dragon"`、`forkSchemaVersion: 1` 与上游基线标记 `upstreamBaseVersion: "1.0.1"`；默认更新仓库切换至 `erii08110821/TianGong-cat-ride-dragon` 且默认关闭 `autoInstallOnIdle`，在配置加载/保存/导入、Release 检查（含 Web Redirect 降级）与安装校验全链路拦截 `jlxzl/TianGong` 源及无 Fork 标记的安装包。
 - **跨源状态隔离迁移**：`update-state.json` 引入 `forkOrigin` 校验，从上游原版 `1.0.1` 迁移至 Fork `0.1.0` 时自动重置旧的 `lastSeenReleaseNotesVersion` 与 `pendingReleaseNotes`（不触碰额度库、记忆库或其余用户数据）。
-- **猫猫骑龙配置骨架与 4 类策略算子**：注册 `modules.catRideDragon` 默认配置与边界消毒，并在 `.tiangong/policy.json` 扩展 `tightenMax`、`tightenBoolTrueOnly`、`tightenEnumOrder`、`unionArray` 单调收紧算子及高危键硬拒绝保护。
+- **猫猫骑龙独立核心与 `catdragon` CLI**：新增零反向依赖 `MIT` 核心目录 `packages/cat-ride-dragon/` 与自包含 CLI `dist/catdragon-cli.mjs`（支持 `doctor` / `trust` / `dispatch` / `resume` / `apply` / `status` / `audit` / `approve` / `escalate` / `rollback` / `cancel`），提供 `TaskContract` 单调夹紧、双 PID 锁、独立副本快照与两阶段回滚、`patch-only` + `apply --verify` 与 Q4/Q5 闭环，并在 `.tiangong/policy.json` 扩展 `tightenMax`、`tightenBoolTrueOnly`、`tightenEnumOrder`、`unionArray` 策略算子。
+- **设置中心卡片、Hook 双出口门禁与按需技能**：在「设置 › Agent 守卫与编排」新增 `#fs-cat-ride-dragon` 配置面板、异步「一键 Doctor」、最近 20 条运行记录与「系统与关于」Fork 基线来源行；将共享未审结门禁接入 `Stop`（独立于 `quotaGuard.enabled` 短路）与 `PreToolUse(git commit)`（支持按非空 `conversationId` 隔离、`#skip-dragon-guard` 单次放行与 Swarm 主规划写锁联动），并新增 `skills/ride-dragon/SKILL.md` 及默认关闭的 `PreInvocation` 通道 F。
 
 ### 升级与缓存
-- 本切片仅涉及源码配置、版本元信息、热更新防护与策略引擎，未改动 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter 或 `mcp_config.json`，不触发已有活跃会话的提示缓存重算。
+- **缓存影响声明**：本次发布触及 `rules/AGENTS.md`（新增第 10 节路由说明）与新增 `skills/ride-dragon/SKILL.md`（含 frontmatter `name` / `description`）两类缓存敏感分发项，`mcp_config.json` 与 MCP 工具清单无改动；正式部署更新后，现有活跃会话在下一轮会重算一次 Prompt Cache。
 
 ## v1.0.1（2026-12-17）
 

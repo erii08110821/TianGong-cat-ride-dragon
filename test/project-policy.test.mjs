@@ -322,6 +322,7 @@ test('仓库配置安全边界: 放宽阈值被拒、硬拒绝键拦截、BOM/�
     const repoPath = getRepoPolicyPath(env.workspaceRoot);
 
     const base = cloneDefaults();
+    assert.equal(base.autoUpdate.autoInstallOnIdle, false);
     base.modules.quotaGuard.dailyReview.minSubstantiveFiles = 4;
     base.modules.quotaGuard.dailyReview.minChangedLines = 80;
 
@@ -340,7 +341,7 @@ test('仓库配置安全边界: 放宽阈值被拒、硬拒绝键拦截、BOM/�
         'repoHygiene.maxRuleWarnBytes': 4096,
         'repoHygiene.maxRuleBlockBytes': 4096,
         'evolution.enabled': false,
-        'autoUpdate.autoInstallOnIdle': false,
+        'autoUpdate.autoInstallOnIdle': true,
         'modelRouting.enforceMonitorModel': false,
         '__proto__': { pollutedPolicy: true }
       }
@@ -363,7 +364,8 @@ test('仓库配置安全边界: 放宽阈值被拒、硬拒绝键拦截、BOM/�
     assert.equal(res.settings.modules.quotaGuard.repoHygiene.commitGateEnabled, true);
     assert.equal(res.settings.modules.quotaGuard.repoHygiene.blockPersonalPaths, 'remote_only');
     assert.equal(res.settings.modules.quotaGuard.evolution.enabled, true);
-    assert.equal(res.settings.autoUpdate.autoInstallOnIdle, true);
+    assert.equal(res.settings.autoUpdate.autoInstallOnIdle, false);
+    assert.ok(res.deniedKeys.includes('autoUpdate.autoInstallOnIdle'));
     assert.equal(res.settings.modules.quotaGuard.modelRouting.enforceMonitorModel, true);
 
     const events = readEvents({ dataDir: env.dataDir, limit: 50 });

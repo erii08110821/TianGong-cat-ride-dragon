@@ -3,9 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 
-const ROOT_PATH = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+const ROOT_PATH = fileURLToPath(new URL('..', import.meta.url));
 const SRC_PATH = join(ROOT_PATH, 'src/ui/context-treemap.ts');
 
 function decodeJsUnicodeEscapes(text) {

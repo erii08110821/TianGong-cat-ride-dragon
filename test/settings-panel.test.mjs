@@ -900,16 +900,24 @@ test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、
   assert.ok(fsRepoHygiene, '模板缺少 #fs-repo-hygiene 设置卡片');
   const fsSculta3d = findAstNodeById(panelTemplateAst, 'fs-sculta-3d');
   assert.ok(fsSculta3d, '模板缺少 #fs-sculta-3d 设置卡片');
+  const fsCatRideDragon = findAstNodeById(panelTemplateAst, 'fs-cat-ride-dragon');
+  assert.ok(fsCatRideDragon, '模板缺少 #fs-cat-ride-dragon 设置卡片');
   const qgFieldsArea = findAstNodeById(panelTemplateAst, 'quota-guard-fields-area');
   const qgCardIds = (qgFieldsArea?.[2] || []).filter((n) => Array.isArray(n) && n[1]?.id).map((n) => n[1].id);
   const dailyIdx = qgCardIds.indexOf('fs-daily-review');
   const uiCraftIdx = qgCardIds.indexOf('fs-ui-craft');
   const repoHygieneIdx = qgCardIds.indexOf('fs-repo-hygiene');
   const scultaIdx = qgCardIds.indexOf('fs-sculta-3d');
+  const catRideDragonIdx = qgCardIds.indexOf('fs-cat-ride-dragon');
   const workflowIdx = qgCardIds.indexOf('fs-workflow');
   assert.ok(
-    dailyIdx >= 0 && uiCraftIdx === dailyIdx + 1 && repoHygieneIdx === uiCraftIdx + 1 && scultaIdx === repoHygieneIdx + 1 && workflowIdx === scultaIdx + 1,
-    '#fs-ui-craft、#fs-repo-hygiene 与 #fs-sculta-3d 必须依次紧邻于 #fs-daily-review 后、#fs-workflow 前'
+    dailyIdx >= 0 &&
+    uiCraftIdx === dailyIdx + 1 &&
+    repoHygieneIdx === uiCraftIdx + 1 &&
+    scultaIdx === repoHygieneIdx + 1 &&
+    catRideDragonIdx === scultaIdx + 1 &&
+    workflowIdx === catRideDragonIdx + 1,
+    '#fs-ui-craft、#fs-repo-hygiene、#fs-sculta-3d 与 #fs-cat-ride-dragon 必须依次紧邻于 #fs-daily-review 后、#fs-workflow 前'
   );
 
   for (const spec of [

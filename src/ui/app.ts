@@ -40,7 +40,11 @@ import {
   sanitizeNumberFormat,
   setNumberFormatMode
 } from '../core/number-format.mjs';
-import { FORK_REPOSITORY_URL } from '../core/fork-meta.mjs';
+import { FORK_META, FORK_REPOSITORY_URL, UPSTREAM_REPOSITORY_URL } from '../core/fork-meta.mjs';
+import {
+  createCatRideDragonController,
+  type CatRideDragonController
+} from './cat-ride-dragon-settings';
 import {
   createReleaseNotesModalController,
   type OpenReleaseNotesOptions,
@@ -687,7 +691,9 @@ let quotaHistoryView: QuotaHistoryViewController | null = null;
 let eventsRefreshSeq = 0;
 let currentUpdateState: any = null;
 let currentRepositoryUrl = FORK_REPOSITORY_URL;
+let currentUpstreamReleasesUrl = `${UPSTREAM_REPOSITORY_URL}/releases`;
 let isUpdatingNow = false;
+let catRideDragonCtrl: CatRideDragonController | null = null;
 let saveTimer: number | null = null;
 let pendingSaveChain: Promise<void> = Promise.resolve();
 let stateEpoch = 0;
@@ -2002,7 +2008,7 @@ function highlightTextMatches(rootEl: HTMLElement, queryLower: string) {
 
 function getFieldSearchText(el: Element): string {
   const parts: string[] = [el.textContent || ''];
-  for (const inp of Array.from(el.querySelectorAll('input, select'))) {
+  for (const inp of Array.from(el.querySelectorAll('input, select, textarea'))) {
     const n = inp.getAttribute('name');
     if (n) parts.push(n);
   }
@@ -2026,7 +2032,7 @@ function applySettingsSearchFilter(rawQuery: string) {
   if (!qLower) {
     if (emptyBox) emptyBox.setAttribute('hidden', '');
     for (const g of groups) {
-      for (const el of Array.from(g.querySelectorAll('fieldset, .field-row, .field-col, .about-row, .module-banner')) as HTMLElement[]) {
+      for (const el of Array.from(g.querySelectorAll('fieldset, .field-row, .field-col, .crd-section, .about-row, .module-banner')) as HTMLElement[]) {
         el.removeAttribute('hidden');
       }
     }
@@ -2052,7 +2058,7 @@ function applySettingsSearchFilter(rawQuery: string) {
     for (const fs of fieldsets) {
       const legendEl = fs.querySelector('legend') as HTMLElement | null;
       const legendHit = Boolean(legendEl && (legendEl.textContent || '').toLowerCase().includes(qLower));
-      const leafItems = Array.from(fs.querySelectorAll('.field-row, .field-col')) as HTMLElement[];
+      const leafItems = Array.from(fs.querySelectorAll('.field-row, .field-col, .crd-section')) as HTMLElement[];
       let fsMatched = legendHit;
       if (leafItems.length === 0) {
         fsMatched = legendHit || getFieldSearchText(fs).includes(qLower);
@@ -2233,6 +2239,8 @@ function renderSettings(settings: any) {
       'is-disabled-area',
       Boolean(settings.enabled && qg.enabled && !s3dEnabled)
     );
+
+    catRideDragonCtrl?.populate(settings.modules?.catRideDragon);
 
     const rhRaw = qg.repoHygiene;
     const rh: Partial<RepoHygieneSettings> = rhRaw && typeof rhRaw === 'object' ? rhRaw : {};
@@ -2516,6 +2524,7 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
       ['ds-ready-timeout-sec', ds.readyTimeoutSec ?? 30]
     );
   }
+  catRideDragonCtrl?.syncNumericFields(settings?.modules?.catRideDragon, forceAll);
   for (const [id, expected] of pairs) {
     const el = shadowRoot.getElementById(id) as HTMLInputElement | null;
     if (!el) continue;
@@ -2744,7 +2753,10 @@ function collectPatchFromForm() {
             curIns?.search?.indexClaudeHistory === true
           )
         }
-      }
+      },
+      ...(catRideDragonCtrl
+        ? { catRideDragon: catRideDragonCtrl.collect(currentSettings?.modules?.catRideDragon) }
+        : {})
     }
   };
 }
@@ -2852,6 +2864,10 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
         shadowRoot.getElementById('dev-servers-policy-area')?.classList.toggle(
           'is-disabled-area',
           !sc.settings.enabled || sc.settings.modules?.devServers?.enabled === false
+        );
+        shadowRoot.getElementById('cat-ride-dragon-fields-area')?.classList.toggle(
+          'is-disabled-area',
+          sc.settings.modules?.catRideDragon?.enabled !== true
         );
         capabilitiesDirty = true;
         markSessionSearchDirty();
@@ -3114,6 +3130,23 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
   if (typeof sc.repositoryUrl === 'string' && sc.repositoryUrl) {
     currentRepositoryUrl = sc.repositoryUrl;
   }
+  const upstreamBaseUrl = (typeof sc.upstreamRepositoryUrl === 'string' && sc.upstreamRepositoryUrl)
+    ? sc.upstreamRepositoryUrl
+    : (typeof sc.forkMeta?.upstreamRepositoryUrl === 'string' && sc.forkMeta.upstreamRepositoryUrl)
+      ? sc.forkMeta.upstreamRepositoryUrl
+      : UPSTREAM_REPOSITORY_URL;
+  currentUpstreamReleasesUrl = `${upstreamBaseUrl.replace(/\/+$/, '')}/releases`;
+  const forkBaselineEl = shadowRoot.getElementById('about-fork-baseline');
+  const forkRepoEl = shadowRoot.getElementById('about-fork-repo');
+  const baseVer = String(sc.forkMeta?.upstreamBaseVersion || FORK_META.upstreamBaseVersion || '1.0.1');
+  const upstreamSlug = String(sc.forkMeta?.upstreamRepository || FORK_META.upstreamRepository || 'jlxzl/TianGong');
+  const activeRepoSlug = String(sc.settings?.autoUpdate?.repository || FORK_META.repository);
+  if (forkBaselineEl && forkRepoEl) {
+    forkRepoEl.textContent = activeRepoSlug;
+    if (forkBaselineEl.firstChild && forkBaselineEl.firstChild.nodeType === 3) {
+      forkBaselineEl.firstChild.textContent = `上游基线 v${baseVer}（${upstreamSlug}） · 当前更新源：`;
+    }
+  }
   if (typeof sc.dataDir === 'string' && sc.dataDir) {
     const dataDirEl = shadowRoot.getElementById('about-data-dir');
     if (dataDirEl) dataDirEl.textContent = sc.dataDir;
@@ -3198,6 +3231,8 @@ async function refreshAll({ forceQuota = false, refreshInsights = false } = {}) 
         if (currentGuardSubtab === 'capabilities') {
           await refreshCapabilities({ silent: true });
         }
+      } else if (!stateError && currentActiveTab === 'settings' && currentSettingsSection === 'agent' && isAppConnected) {
+        await catRideDragonCtrl?.refreshRuns();
       } else if (currentActiveTab === 'insights' && isAppConnected) {
         if (currentInsightsSubtab === 'search') {
           ensureSessionSearchMounted();
@@ -3317,6 +3352,9 @@ function selectSettingsSection(target: 'ui' | 'services' | 'agent' | 'about') {
       item.btn.removeAttribute('aria-current');
       item.panel.setAttribute('hidden', '');
     }
+  }
+  if (target === 'agent' && isAppConnected) {
+    catRideDragonCtrl?.ensureRunsLoaded();
   }
 }
 
@@ -3614,6 +3652,7 @@ function bindSettingsFormEvents(formEl: HTMLElement) {
   formEl.addEventListener('change', (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+    if (target.id === 'crd-runs-status-filter') return;
     if (target.id === 'evo-auto-enabled') {
       saveAutoEvolve(target as HTMLInputElement);
       return;
@@ -3691,14 +3730,25 @@ function syncDisabledAreasFromForm() {
   const s3dOn = Boolean((shadowRoot.getElementById('sculta-3d-enabled') as HTMLInputElement | null)?.checked ?? true);
   const rhOn = Boolean((shadowRoot.getElementById('repo-hygiene-enabled') as HTMLInputElement | null)?.checked ?? true);
   const dsOn = Boolean((shadowRoot.getElementById('ds-enabled') as HTMLInputElement | null)?.checked ?? true);
+  const crdOn = Boolean((shadowRoot.getElementById('cat-ride-dragon-enabled') as HTMLInputElement | null)?.checked ?? false);
   shadowRoot.getElementById('quota-guard-fields-area')?.classList.toggle('is-disabled-area', !globalOn || !qgOn);
   shadowRoot.getElementById('ui-craft-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !ucOn);
   shadowRoot.getElementById('sculta-3d-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !s3dOn);
   shadowRoot.getElementById('repo-hygiene-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !rhOn);
   shadowRoot.getElementById('dev-servers-policy-area')?.classList.toggle('is-disabled-area', !globalOn || !dsOn);
+  shadowRoot.getElementById('cat-ride-dragon-fields-area')?.classList.toggle('is-disabled-area', !crdOn);
 }
 
 // 绑定表单与工具栏事件
+catRideDragonCtrl = createCatRideDragonController({
+  shadowRoot,
+  callHost: options.callHost,
+  copyText: copyTextToClipboard,
+  onStatus: setStatus,
+  onSyncDisabledArea: syncDisabledAreasFromForm,
+  onScheduleSave: scheduleSave
+});
+
 $('global-enabled').addEventListener('change', () => {
   syncDisabledAreasFromForm();
   scheduleSave(0);
@@ -3712,6 +3762,7 @@ $('settings-form').addEventListener('change', (e) => {
       target.id === 'ui-craft-enabled' ||
       target.id === 'sculta-3d-enabled' ||
       target.id === 'repo-hygiene-enabled' ||
+      target.id === 'cat-ride-dragon-enabled' ||
       target.id === 'ds-enabled')
   ) {
     syncDisabledAreasFromForm();
@@ -6116,6 +6167,16 @@ $('btn-open-repo').addEventListener('click', async () => {
   setStatus(`仓库地址：${currentRepositoryUrl}`);
 });
 
+shadowRoot.getElementById('btn-open-upstream-releases')?.addEventListener('click', async () => {
+  try {
+    await options.callHost('panel.openExternalUrl', { url: currentUpstreamReleasesUrl });
+    return;
+  } catch {
+    // 忽略打开失败并降级提示
+  }
+  setStatus(`上游 Releases 地址：${currentUpstreamReleasesUrl}`);
+});
+
 $('btn-update-action').addEventListener('click', async () => {
   if (isUpdatingNow) return;
   if (currentUpdateState?.status === 'available' && !currentUpdateState?.canInstall && currentUpdateState?.releaseUrl) {
@@ -6304,6 +6365,14 @@ function unmount() {
       // 忽略额度周期视图卸载异常
     }
     quotaHistoryView = null;
+  }
+  if (catRideDragonCtrl) {
+    try {
+      catRideDragonCtrl.dispose();
+    } catch {
+      // 忽略猫猫骑龙控制器卸载异常
+    }
+    catRideDragonCtrl = null;
   }
   clearLogsLoadingTimer();
   logsRequestSeq += 1;

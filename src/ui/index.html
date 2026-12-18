@@ -1247,6 +1247,209 @@
                         </div>
                       </fieldset>
 
+                      <!-- 猫猫骑龙（Codex CLI 外部攻坚） -->
+                      <fieldset class="card card-wide" id="fs-cat-ride-dragon">
+                        <legend>猫猫骑龙（Codex CLI 外部攻坚）</legend>
+
+                        <div class="crd-card-head">
+                          <p class="card-desc">由当前 Gemini 会话担任主控骑手冻结契约并独立审查，调度本机官方 Codex CLI 在隔离沙箱内实现代码与验证。</p>
+                          <button type="button" id="btn-crd-reset" class="btn btn-sm btn-ghost">恢复本区默认</button>
+                        </div>
+
+                        <div class="workflow-grid">
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="cat-ride-dragon-enabled">启用猫猫骑龙外部协同（总开关）</label>
+                              <span id="cat-ride-dragon-enabled-hint" class="hint">默认关闭；启用后可通过 <code>catdragon</code> 派单给本机 Codex CLI，首次工作区出境须显式信任确认</span>
+                            </div>
+                            <input id="cat-ride-dragon-enabled" name="catRideDragon.enabled" type="checkbox" switch aria-describedby="cat-ride-dragon-enabled-hint">
+                          </div>
+
+                          <div id="cat-ride-dragon-fields-area" class="workflow-grid">
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="crd-auto-inject">启用按需路由提示注入（<code>PreInvocation</code>）</label>
+                                <span id="crd-auto-inject-hint" class="hint">默认关闭；仅当提示命中骑龙协同信号时注入轻量指引，普通会话零额外上下文税</span>
+                              </div>
+                              <input id="crd-auto-inject" name="catRideDragon.autoInjectEnabled" type="checkbox" switch aria-describedby="crd-auto-inject-hint">
+                            </div>
+
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="crd-stop-guard">启用未审结回合拦截门禁（Stop + <code>git commit</code>）</label>
+                                <span id="crd-stop-guard-hint" class="hint">默认开启；阻止当前会话在龙娘产物未审查批准或未回滚前结束或提交，逃生口 <code>#skip-dragon-guard</code></span>
+                              </div>
+                              <input id="crd-stop-guard" name="catRideDragon.stopGuardEnabled" type="checkbox" switch aria-describedby="crd-stop-guard-hint">
+                            </div>
+
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="crd-disable-mcp">屏蔽 Codex 外部 MCP 与用户插件（仅透传模型白名单）</label>
+                                <span id="crd-disable-mcp-hint" class="hint">默认开启；附加 <code>--ignore-user-config</code> 与 <code>--ignore-rules</code> 隔离沙箱外 MCP，防越权读写</span>
+                              </div>
+                              <input id="crd-disable-mcp" name="catRideDragon.disableCodexMcp" type="checkbox" switch aria-describedby="crd-disable-mcp-hint">
+                            </div>
+
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="crd-auto-delete-thread">结案后自动清理 Codex 临时 Thread</label>
+                                <span id="crd-auto-delete-thread-hint" class="hint">默认关闭；开启后在 <code>approve</code> 或 <code>rollback</code> 结案时尝试清理远程/桌面端临时 thread</span>
+                              </div>
+                              <input id="crd-auto-delete-thread" name="catRideDragon.autoDeleteThreadOnClose" type="checkbox" switch aria-describedby="crd-auto-delete-thread-hint">
+                            </div>
+
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="crd-run-hygiene">审计阶段联动执行仓库卫生扫描</label>
+                                <span id="crd-run-hygiene-hint" class="hint">默认开启；在 <code>audit</code> 阶段同步核查凭据泄露、个人路径与 Bidi 隐藏字符</span>
+                              </div>
+                              <input id="crd-run-hygiene" name="catRideDragon.runHygieneAudit" type="checkbox" switch aria-describedby="crd-run-hygiene-hint">
+                            </div>
+
+                            <div class="numeric-grid insights-options-grid">
+                              <div class="field-col">
+                                <label for="crd-codex-path">Codex CLI 可执行路径</label>
+                                <input id="crd-codex-path" name="catRideDragon.codexPath" type="text" placeholder="codex" aria-describedby="crd-codex-path-hint">
+                                <span id="crd-codex-path-hint" class="hint">填写可执行文件名（如 <code>codex</code>）或完整绝对路径</span>
+                              </div>
+                              <div class="field-col">
+                                <label for="crd-default-model">默认模型覆盖</label>
+                                <input id="crd-default-model" name="catRideDragon.defaultModel" type="text" placeholder="留空跟随本机 Codex" aria-describedby="crd-default-model-hint">
+                                <span id="crd-default-model-hint" class="hint">留空则只读继承本机 Codex <code>config.toml</code> 默认模型</span>
+                              </div>
+                              <div class="field-col">
+                                <label for="crd-reasoning-effort">默认推理强度</label>
+                                <select id="crd-reasoning-effort" name="catRideDragon.defaultReasoningEffort" aria-describedby="crd-reasoning-effort-hint">
+                                  <option value="">跟随本机 Codex</option>
+                                  <option value="low">low</option>
+                                  <option value="medium">medium</option>
+                                  <option value="high">high</option>
+                                  <option value="xhigh">xhigh</option>
+                                </select>
+                                <span id="crd-reasoning-effort-hint" class="hint">未指定时遵循本机 Codex 配置</span>
+                              </div>
+                              <div class="field-col">
+                                <label for="crd-proxy-mode">子进程网络代理策略</label>
+                                <select id="crd-proxy-mode" name="catRideDragon.proxyMode" aria-describedby="crd-proxy-mode-hint">
+                                  <option value="inherit_system">继承系统代理（推荐）</option>
+                                  <option value="none">禁用代理（直连）</option>
+                                </select>
+                                <span id="crd-proxy-mode-hint" class="hint">决定派生 Codex 子进程是否继承系统代理环境变量</span>
+                              </div>
+                              <div class="field-col">
+                                <label for="crd-default-sandbox">默认沙箱级别</label>
+                                <select id="crd-default-sandbox" name="catRideDragon.defaultSandbox" aria-describedby="crd-default-sandbox-hint">
+                                  <option value="workspace-write">workspace-write（工作区可写）</option>
+                                  <option value="read-only">read-only（只读沙箱）</option>
+                                </select>
+                                <span id="crd-default-sandbox-hint" class="hint">严禁开放无沙箱完全访问权限；仓库策略可单调收紧为只读</span>
+                              </div>
+                              <div class="field-col">
+                                <label for="crd-workspace-mode">默认工作区模式</label>
+                                <select id="crd-workspace-mode" name="catRideDragon.defaultWorkspaceMode" aria-describedby="crd-workspace-mode-hint">
+                                  <option value="in-place">in-place（就地沙箱 + 独立快照）</option>
+                                  <option value="patch-only">patch-only（只读产出补丁）</option>
+                                </select>
+                                <span id="crd-workspace-mode-hint" class="hint">仓库未初始化 Windows 沙箱时可切换为 <code>patch-only</code></span>
+                              </div>
+                            </div>
+
+                            <div class="numeric-grid">
+                              <div class="field-col">
+                                <label for="crd-timeout-sec">单轮执行超时（秒，60–3600）</label>
+                                <input id="crd-timeout-sec" name="catRideDragon.timeoutSec" type="number" min="60" max="3600" step="1" inputmode="numeric" aria-describedby="crd-timeout-sec-hint">
+                                <span id="crd-timeout-sec-hint" class="hint">默认 900 秒；超时自动终止子进程树并保留快照</span>
+                              </div>
+                              <div class="field-col">
+                                <label for="crd-max-rounds">单任务最大审改轮次（1–5）</label>
+                                <input id="crd-max-rounds" name="catRideDragon.maxRounds" type="number" min="1" max="5" step="1" inputmode="numeric" aria-describedby="crd-max-rounds-hint">
+                                <span id="crd-max-rounds-hint" class="hint">默认 3 轮；达上限仍未通过时强制升级人工裁决</span>
+                              </div>
+                              <div class="field-col">
+                                <label for="crd-max-diff-files">单轮允许变更文件上限（1–200）</label>
+                                <input id="crd-max-diff-files" name="catRideDragon.maxDiffFiles" type="number" min="1" max="200" step="1" inputmode="numeric" aria-describedby="crd-max-diff-files-hint">
+                                <span id="crd-max-diff-files-hint" class="hint">默认 25 个文件；超出判定越界并可按快照回滚</span>
+                              </div>
+                              <div class="field-col">
+                                <label for="crd-max-diff-lines">单轮允许变更行数上限（50–20000）</label>
+                                <input id="crd-max-diff-lines" name="catRideDragon.maxDiffLines" type="number" min="50" max="20000" step="1" inputmode="numeric" aria-describedby="crd-max-diff-lines-hint">
+                                <span id="crd-max-diff-lines-hint" class="hint">默认 1500 行；防止龙娘单轮改动失控扩散</span>
+                              </div>
+                            </div>
+
+                            <div class="field-col">
+                              <label for="crd-extra-deny-globs">额外禁止注入与读取监测路径（<code>extraDenyReadGlobs</code>，每行一条 Glob）</label>
+                              <textarea id="crd-extra-deny-globs" name="catRideDragon.extraDenyReadGlobs" class="crd-textarea" rows="3" placeholder="每行一个 Glob，例如：secrets/**" aria-describedby="crd-extra-deny-globs-hint"></textarea>
+                              <span id="crd-extra-deny-globs-hint" class="hint">追加至不可删除的 16 项敏感基线之后；命中文件严禁注入契约上下文并在回合结束核验完整性</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div class="divider"></div>
+
+                        <div class="crd-section" id="crd-doctor-section">
+                          <div class="card-head-bar">
+                            <div class="card-head-title">
+                              <span class="about-row-label">环境自检（Doctor）</span>
+                              <span class="hint">异步检测本机 Node、Git、Codex CLI 与登录态（绝不读取或展示 Token / 邮箱）</span>
+                            </div>
+                            <button type="button" id="btn-crd-doctor" class="btn btn-sm btn-accent">一键环境自检（Doctor）</button>
+                          </div>
+                          <div id="crd-doctor-panel" class="crd-doctor-panel" aria-live="polite" data-state="empty">
+                            <p class="hint crd-state-text">点击「一键环境自检（Doctor）」检查本机 Node、Git、Codex CLI 与登录状态。</p>
+                          </div>
+                        </div>
+
+                        <div class="divider"></div>
+
+                        <div class="crd-section" id="crd-runs-section">
+                          <div class="card-head-bar">
+                            <div class="card-head-title">
+                              <span class="about-row-label">最近运行记录（只读，最多 20 条）</span>
+                              <span id="crd-runs-summary" class="events-summary">尚未加载</span>
+                            </div>
+                            <div class="toolbar-right">
+                              <label class="visually-hidden" for="crd-runs-status-filter">按运行状态筛选</label>
+                              <select id="crd-runs-status-filter" class="crd-runs-filter-select">
+                                <option value="">全部状态</option>
+                                <option value="IN_REVIEW">待审查 (IN_REVIEW)</option>
+                                <option value="APPROVED">已批准 (APPROVED)</option>
+                                <option value="PATCH_READY">补丁待应用 (PATCH_READY)</option>
+                                <option value="APPLIED">补丁已落盘 (APPLIED)</option>
+                                <option value="SCOPE_VIOLATION">越界拦截 (SCOPE_VIOLATION)</option>
+                                <option value="SCOPE_REVERTED">越界已回退 (SCOPE_REVERTED)</option>
+                                <option value="REVISION_REQUESTED">待返修 (REVISION_REQUESTED)</option>
+                                <option value="FAILED">执行失败 (FAILED)</option>
+                                <option value="ROLLED_BACK">已回滚 (ROLLED_BACK)</option>
+                                <option value="ESCALATED">已升级人工 (ESCALATED)</option>
+                              </select>
+                              <button type="button" id="btn-crd-runs-refresh" class="btn btn-sm btn-ghost">刷新记录</button>
+                            </div>
+                          </div>
+
+                          <div id="crd-runs-feedback" class="crd-toast-region" role="status" aria-live="polite" hidden></div>
+
+                          <div tabindex="0" role="region" aria-labelledby="crd-runs-table-caption" class="table-wrapper crd-runs-table-wrap">
+                            <table id="crd-runs-table">
+                              <caption id="crd-runs-table-caption" class="visually-hidden">猫猫骑龙最近 20 条运行记录（只读）</caption>
+                              <thead>
+                                <tr>
+                                  <th scope="col">运行编号 / 工作区</th>
+                                  <th scope="col">状态</th>
+                                  <th scope="col">轮次</th>
+                                  <th scope="col">变更文件</th>
+                                  <th scope="col">耗时 / 更新时间</th>
+                                  <th scope="col">只读操作</th>
+                                </tr>
+                              </thead>
+                              <tbody id="crd-runs-tbody">
+                                <tr class="empty-row"><td colspan="6">切换到「Agent 守卫与编排」或点击「刷新记录」查看最近运行</td></tr>
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      </fieldset>
+
                       <!-- 工程编排蓝图与独立审改闭环 -->
                       <fieldset class="card card-wide" id="fs-workflow">
                         <legend>工程编排蓝图与独立审改闭环</legend>
@@ -1504,6 +1707,14 @@
                             <span class="about-row-label">插件数据目录</span>
                             <span id="about-data-dir" class="hint mono-path">-</span>
                           </div>
+                        </div>
+
+                        <div class="about-row" id="about-fork-row">
+                          <div class="field-meta">
+                            <span class="about-row-label">Fork 来源与上游基线</span>
+                            <span id="about-fork-baseline" class="hint">上游基线 v1.0.1（jlxzl/TianGong） · 当前更新源：<code id="about-fork-repo" class="mono-path">erii08110821/TianGong-cat-ride-dragon</code></span>
+                          </div>
+                          <button type="button" id="btn-open-upstream-releases" class="btn btn-sm btn-ghost">前往上游 Releases</button>
                         </div>
 
                         <div class="about-row">

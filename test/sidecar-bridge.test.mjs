@@ -16,7 +16,7 @@ import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import vm from 'node:vm';
 import * as esbuild from 'esbuild';
@@ -2380,7 +2380,7 @@ test('sidebar-panel: 同版本二次注入幂等跳过，切换新版本自动 d
   const pkgMeta = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const pkgVersion = String(pkgMeta.version || '0.8.0').trim();
   const built = await esbuild.build({
-    entryPoints: [new URL('../src/sidecar/sidebar-panel.js', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')],
+    entryPoints: [fileURLToPath(new URL('../src/sidecar/sidebar-panel.js', import.meta.url))],
     bundle: true,
     platform: 'browser',
     format: 'iife',
@@ -2473,7 +2473,7 @@ test('sidebar-panel: Plugins 被包在横向行容器（group/plugin-row）内�
   const pkgMeta = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const pkgVersion = String(pkgMeta.version || '0.11.4').trim();
   const built = await esbuild.build({
-    entryPoints: [new URL('../src/sidecar/sidebar-panel.js', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')],
+    entryPoints: [fileURLToPath(new URL('../src/sidecar/sidebar-panel.js', import.meta.url))],
     bundle: true,
     platform: 'browser',
     format: 'iife',

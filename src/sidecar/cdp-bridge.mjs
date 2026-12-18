@@ -162,7 +162,8 @@ import {
   openExternalUrlInBrowser,
   openUrlInBrowser
 } from './control-server.mjs';
-import { FORK_REPOSITORY, isBlockedUpstreamRepo } from '../core/fork-meta.mjs';
+import { FORK_META, FORK_REPOSITORY, UPSTREAM_REPOSITORY_URL, isBlockedUpstreamRepo } from '../core/fork-meta.mjs';
+import { createCatRideDragonRpc, summarizeCatRideDragonForDiagnostics } from './cat-ride-dragon-rpc.mjs';
 import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
@@ -1212,6 +1213,15 @@ export function createCdpBridge(options = {}) {
     createCodedError
   });
 
+  const catRideDragonRpc = createCatRideDragonRpc({
+    dataDir,
+    pluginRoot,
+    getSettings: () => loadSettings({ dataDir }),
+    runDoctorAsync: options.runCatRideDragonDoctorAsync,
+    createInvalidParamsError,
+    createCodedError
+  });
+
   function buildWorkspacePolicySnapshot(rawWorkspaceRoot, now = Date.now()) {
     const settings = loadSettings({ dataDir });
     const wsRoot = resolvePolicyWorkspace(rawWorkspaceRoot);
@@ -1336,6 +1346,8 @@ export function createCdpBridge(options = {}) {
     return {
       version: installedVersion,
       repositoryUrl: `https://github.com/${repoSlug}`,
+      upstreamRepositoryUrl: UPSTREAM_REPOSITORY_URL,
+      forkMeta: FORK_META,
       dataDir: getPluginDataDir(dataDir),
       settings,
       hostPrivacy: {
@@ -3674,11 +3686,17 @@ export function createCdpBridge(options = {}) {
             exclusiveLockActive: Boolean(evoSummary.exclusiveLockActive)
           },
           silentMode,
+          modules: {
+            catRideDragon: summarizeCatRideDragonForDiagnostics(settings)
+          },
           settingsSummary: {
             schemaVersion: settings.schemaVersion,
             enabled: settings.enabled,
             autoUpdate: settings.autoUpdate,
-            modules: settings.modules
+            modules: {
+              ...(settings.modules || {}),
+              catRideDragon: summarizeCatRideDragonForDiagnostics(settings)
+            }
           },
           recentEvents
         };
@@ -3730,6 +3748,9 @@ export function createCdpBridge(options = {}) {
       default: {
         if (memoryConsoleRpc.handles(method)) {
           return memoryConsoleRpc.dispatch(method, params);
+        }
+        if (catRideDragonRpc.handles(method)) {
+          return catRideDragonRpc.dispatch(method, params);
         }
         const err = new Error(`不支持的桥接方法：${String(method)}`);
         err.code = 'UNKNOWN_METHOD';

@@ -34,6 +34,7 @@ import { evaluateLiveVerificationStopGate } from './live-verification-guard.mjs'
 import { engineeringOwnership, currentEngineering, engineeringReminderKey, recordLateWrites } from './engineering-ownership.mjs';
 import { requiresMigration } from '../../core/blueprint-graph.mjs';
 import { evaluateRelayStopGate } from './relay-guard.mjs';
+import { evaluateDragonPendingGate } from '../cat-ride-dragon/guard.mjs';
 
 const STOP_DRAFT_RETENTION_NOTICE =
   '- 收尾回复完整性提醒：被 Stop 门禁拦截的前一条草稿回复可能已被折叠进过程日志；完成门禁要求最终收尾时，请务必将对用户原问题的核心解答与结论完整呈现在最终回复中，勿仅简写「补审/验证已完成」。';
@@ -55,15 +56,18 @@ function withStopDraftRetentionNotice(gateResult) {
 export function handleStop(payload, ctx) {
   const effectiveCtx = resolveEffectiveHookCtx(payload, ctx);
   const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = effectiveCtx;
+  if (!settings?.enabled) return {};
   const qg = settings?.modules?.quotaGuard;
-  if (!settings?.enabled || !qg?.enabled) return {};
+  const crd = settings?.modules?.catRideDragon;
+  const dragonGateEnabled = Boolean(crd?.enabled && crd?.stopGuardEnabled);
+  if (!qg?.enabled && !dragonGateEnabled) return {};
 
-  const blueprintGateEnabled = Boolean(qg.swarmWorkflow?.requireBlueprintGate !== false);
-  const reviewGateEnabled = Boolean(qg.swarmWorkflow?.autoReviewLoopEnabled && qg.swarmWorkflow?.stopGateRequireReview);
-  const dailyReviewGateEnabled = Boolean(qg.dailyReview?.enabled !== false && qg.dailyReview?.stopGateEnabled !== false);
-  const liveVerifyGateEnabled = Boolean(qg.liveVerification?.enabled !== false && qg.liveVerification?.stopGateEnabled !== false);
-  const relayGateEnabled = Boolean(qg.sessionRelay?.enabled);
-  if (!blueprintGateEnabled && !reviewGateEnabled && !dailyReviewGateEnabled && !liveVerifyGateEnabled && !relayGateEnabled) {
+  const blueprintGateEnabled = Boolean(qg?.enabled && qg.swarmWorkflow?.requireBlueprintGate !== false);
+  const reviewGateEnabled = Boolean(qg?.enabled && qg.swarmWorkflow?.autoReviewLoopEnabled && qg.swarmWorkflow?.stopGateRequireReview);
+  const dailyReviewGateEnabled = Boolean(qg?.enabled && qg.dailyReview?.enabled !== false && qg.dailyReview?.stopGateEnabled !== false);
+  const liveVerifyGateEnabled = Boolean(qg?.enabled && qg.liveVerification?.enabled !== false && qg.liveVerification?.stopGateEnabled !== false);
+  const relayGateEnabled = Boolean(qg?.enabled && qg.sessionRelay?.enabled);
+  if (!dragonGateEnabled && !blueprintGateEnabled && !reviewGateEnabled && !dailyReviewGateEnabled && !liveVerifyGateEnabled && !relayGateEnabled) {
     return {};
   }
 
@@ -95,18 +99,18 @@ export function handleStop(payload, ctx) {
   };
   if (getHierarchy().self.isChild) return {};
 
-  const ownership = engineeringOwnership(payload, effectiveCtx);
+  const ownership = qg?.enabled ? engineeringOwnership(payload, effectiveCtx) : { role: 'none' };
   if (ownership.role === 'pending') return {};
   if (ownership.role === 'retired' && !ownership.newTurn) {
     recordLateWrites(payload, effectiveCtx, ownership);
     return {};
   }
-  const engineering = blueprintGateEnabled && currentEngineering(payload, effectiveCtx);
+  const engineering = qg?.enabled && blueprintGateEnabled && currentEngineering(payload, effectiveCtx);
   if (engineering && (engineering.paused || /^\/pause(?:\s|$)/i.test(lastUserInput.trim()) ||
       /^(?:请)?(?:阶段性)?(?:汇报|报告)(?:一下)?(?:当前|整体|阶段性)*(?:进度|情况)(?:[，, ](?:给我|告诉我).{0,16}(?:完成比|百分比|进度))?[。？！? ]*$/u.test(lastUserInput.trim()))) return {};
 
   // 低配额收尾或 Swarm 5% 只收不发态下不再强行续跑审改或接力，避免与禁新派工冲突；BYOK 生效时自动豁免低配额跳过，完整保留 Stop 审改与实机验证门禁
-  if (qg.quota.enabled) {
+  if (qg?.enabled && qg?.quota?.enabled) {
     const quota = readQuotaSamples({
       quotaSamplesPath,
       dataDir,
@@ -120,6 +124,49 @@ export function handleStop(payload, ctx) {
     }
   }
 
+  const silentActive = isSilentActive(now, { dataDir });
+  const skipDragonGuard = dragonGateEnabled ? hasEscapeHatch(lastUserInput, '#skip-dragon-guard') : false;
+  if (dragonGateEnabled) {
+    if (silentActive) {
+      const probe = evaluateDragonPendingGate({
+        payload,
+        effectiveCtx,
+        mode: 'stop',
+        skipByTag: skipDragonGuard,
+        getHierarchy,
+        dryRun: true
+      });
+      if (probe?.blocked) {
+        appendEvent({
+          ts: now,
+          event: 'Stop',
+          rule: 'dragon_pending_guard',
+          action: 'silent_skip',
+          conversationId,
+          target: probe.pendingRuns.map((r) => `${r.runId}:${r.state}`).slice(0, 4).join(', ') || 'cat-ride-dragon',
+          reason: '临时静默期内已跳过 Stop 猫猫骑龙未审结门禁'
+        }, { dataDir });
+      }
+    } else {
+      const dragonGate = evaluateDragonPendingGate({
+        payload,
+        effectiveCtx,
+        mode: 'stop',
+        skipByTag: skipDragonGuard,
+        getHierarchy
+      });
+      if (dragonGate?.blocked) {
+        // 猫猫骑龙未审结门禁拦截时直接收口引导，避免同轮重复触发 dailyReview 提醒
+        return withStopDraftRetentionNotice({
+          decision: 'continue',
+          reason: dragonGate.reason
+        });
+      }
+    }
+  }
+
+  if (!qg?.enabled) return {};
+
   // 查询本会话派出的 Swarm worker（已自动排除内置及运行期登记的自定义子代理）
   let cachedSwarmChildren = null;
   const getChildren = () => {
@@ -130,7 +177,6 @@ export function handleStop(payload, ctx) {
     return cachedSwarmChildren;
   };
 
-  const silentActive = isSilentActive(now, { dataDir });
   let silentSkippedGate = false;
 
   // 安全边界已到且有未决工作时，先交接责任而非逼旧根把所有阶段标成完成。

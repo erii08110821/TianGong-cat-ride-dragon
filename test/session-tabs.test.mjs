@@ -3,11 +3,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import * as esbuild from 'esbuild';
 import { buildInjectionScript } from '../src/sidecar/cdp-bridge.mjs';
 
 const ROOT_DIR = new URL('..', import.meta.url);
+const ROOT_PATH = fileURLToPath(ROOT_DIR);
 
 function decodeJsUnicodeEscapes(text) {
   return String(text || '')
@@ -37,7 +39,7 @@ async function buildSessionTabsBundleInMemory() {
   assert.ok(rawSvg.includes('currentColor'));
 
   const result = await esbuild.build({
-    entryPoints: [join(ROOT_DIR.pathname.replace(/^\/([A-Za-z]:)/, '$1'), 'src/sidecar/session-tabs.js')],
+    entryPoints: [join(ROOT_PATH, 'src/sidecar/session-tabs.js')],
     bundle: true,
     platform: 'browser',
     format: 'iife',
@@ -4683,7 +4685,7 @@ function parseHtmlBodyToAstForTest(fragment) {
 async function buildSidebarPanelBundleInMemory() {
   const pkgMeta = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const pkgVersion = String(pkgMeta.version || '0.21.0').trim();
-  const rootPath = ROOT_DIR.pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  const rootPath = ROOT_PATH;
   const cssText = readFileSync(join(rootPath, 'src/ui/styles.css'), 'utf8');
   const htmlText = readFileSync(join(rootPath, 'src/ui/index.html'), 'utf8');
   const bodyMatch = htmlText.match(/<body[^>]*>([\s\S]*?)<\/body>/i);

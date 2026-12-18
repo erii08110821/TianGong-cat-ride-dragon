@@ -48,6 +48,10 @@ import {
   shouldUseMultiAgentQuotaThresholds
 } from './helpers.mjs';
 import { applyMemoryDeliveryPreToolUse } from './memory-delivery.mjs';
+import {
+  evaluateDragonCoordinatorLockGate,
+  evaluateDragonPendingGate
+} from '../cat-ride-dragon/guard.mjs';
 
 function resolveSwarmAddCount(args) {
   if (Array.isArray(args?.tasks) && args.tasks.length > 0) {
@@ -567,7 +571,60 @@ export function handlePreToolUse(payload, ctx) {
   const effectiveCtx = resolveEffectiveHookCtx(payload, ctx);
   const { settings } = effectiveCtx;
   const qg = settings?.modules?.quotaGuard;
-  if (!settings?.enabled || !qg?.enabled) return {};
+  const crd = settings?.modules?.catRideDragon;
+  const dragonEnabled = Boolean(crd?.enabled);
+  if (!settings?.enabled || (!qg?.enabled && !dragonEnabled)) return {};
+
+  if (!qg?.enabled) {
+    const toolName = String(payload?.toolCall?.name || '').trim().toLowerCase();
+    if (toolName !== 'run_command') return {};
+    const args = payload?.toolCall?.args && typeof payload.toolCall.args === 'object'
+      ? payload.toolCall.args
+      : {};
+    const cmdText = String(args.CommandLine ?? args.command ?? args.cmd ?? '');
+    const lockDeny = evaluateDragonCoordinatorLockGate({ payload, args, effectiveCtx });
+    if (lockDeny) return lockDeny;
+    const lastUserInput = String(payload?.lastUserInput || '');
+    if (isGitCommitCommand(cmdText)) {
+      if (!crd?.stopGuardEnabled) return {};
+      const now = effectiveCtx.now ?? Date.now();
+      const dataDir = effectiveCtx.dataDir;
+      const conversationId = String(payload?.conversationId || '').trim();
+      const skipDragonGuard = hasEscapeHatch(lastUserInput, '#skip-dragon-guard');
+      if (isSilentActive(now, { dataDir }) && !currentEngineering(payload, effectiveCtx)) {
+        const probe = evaluateDragonPendingGate({
+          payload,
+          effectiveCtx,
+          mode: 'commit',
+          skipByTag: skipDragonGuard,
+          dryRun: true
+        });
+        if (probe?.blocked) {
+          appendEvent({
+            ts: now,
+            event: 'PreToolUse',
+            rule: 'dragon_pending_guard',
+            action: 'silent_skip',
+            conversationId,
+            target: probe.pendingRuns.map((r) => `${r.runId}:${r.state}`).slice(0, 4).join(', ') || 'cat-ride-dragon',
+            reason: '临时静默期内已跳过提交前猫猫骑龙未审结门禁'
+          }, { dataDir });
+        }
+        return {};
+      }
+      const dragonGate = evaluateDragonPendingGate({
+        payload,
+        effectiveCtx,
+        mode: 'commit',
+        skipByTag: skipDragonGuard
+      });
+      if (dragonGate?.blocked) return { decision: 'deny', reason: dragonGate.reason };
+      if (dragonGate?.hint) return { decision: 'allow', reason: dragonGate.hint };
+      return {};
+    }
+    return {};
+  }
+
   const restriction = engineeringToolRestriction(payload, effectiveCtx, String(payload.toolCall?.name || '').toLowerCase(), payload.toolCall?.args || {});
   if (restriction) return restriction;
   let reserved;
@@ -707,7 +764,6 @@ function handlePreToolUseGates(payload, effectiveCtx) {
     const fenceDecision = evaluateSafetyFence(payload, args, effectiveCtx);
     if (fenceDecision) return fenceDecision;
     const cmdText = String(args.CommandLine ?? args.command ?? args.cmd ?? '');
-    if (!isGitCommitCommand(cmdText)) return {};
     const { dataDir, appDataDir, now } = effectiveCtx;
     const conversationId = String(payload.conversationId || '');
     let cachedHierarchy = null;
@@ -720,6 +776,16 @@ function handlePreToolUseGates(payload, effectiveCtx) {
       }
       return cachedHierarchy;
     };
+    const dragonLockDeny = evaluateDragonCoordinatorLockGate({
+      payload,
+      args,
+      effectiveCtx,
+      getHierarchy
+    });
+    if (dragonLockDeny) return dragonLockDeny;
+    if (!isGitCommitCommand(cmdText)) {
+      return {};
+    }
     let cachedChildren = null;
     const getChildren = () => {
       if (!cachedChildren) {
@@ -728,6 +794,8 @@ function handlePreToolUseGates(payload, effectiveCtx) {
       }
       return cachedChildren;
     };
+    const lastUserInput = String(payload?.lastUserInput || '');
+    const skipDragonGuard = hasEscapeHatch(lastUserInput, '#skip-dragon-guard');
 
     if (isSilentActive(now, { dataDir }) && !currentEngineering(payload,effectiveCtx)) {
       const hygieneProbe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) =>
@@ -742,6 +810,25 @@ function handlePreToolUseGates(payload, effectiveCtx) {
           conversationId,
           target: hygieneProbe.events?.[0]?.target || 'git commit',
           reason: '临时静默期内已跳过提交前仓库卫生门禁'
+        }, { dataDir });
+      }
+      const dragonProbe = evaluateDragonPendingGate({
+        payload,
+        effectiveCtx,
+        mode: 'commit',
+        skipByTag: skipDragonGuard,
+        getHierarchy,
+        dryRun: true
+      });
+      if (dragonProbe?.blocked) {
+        appendEvent({
+          ts: now,
+          event: 'PreToolUse',
+          rule: 'dragon_pending_guard',
+          action: 'silent_skip',
+          conversationId,
+          target: dragonProbe.pendingRuns.map((r) => `${r.runId}:${r.state}`).slice(0, 4).join(', ') || 'cat-ride-dragon',
+          reason: '临时静默期内已跳过提交前猫猫骑龙未审结门禁'
         }, { dataDir });
       }
       const commitProbe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) =>
@@ -763,12 +850,23 @@ function handlePreToolUseGates(payload, effectiveCtx) {
 
     const hygieneDeny = evaluateRepoHygieneCommitGate(payload, args, effectiveCtx, { getHierarchy });
     if (hygieneDeny) return hygieneDeny;
+    const dragonGate = evaluateDragonPendingGate({
+      payload,
+      effectiveCtx,
+      mode: 'commit',
+      skipByTag: skipDragonGuard,
+      getHierarchy
+    });
+    if (dragonGate?.blocked) {
+      return { decision: 'deny', reason: dragonGate.reason };
+    }
     const delivery = inspectBlueprintDelivery(payload, effectiveCtx, 'land');
     if (delivery && !delivery.ok) {
       return { decision: 'deny', reason: '【天工提交验收】' + delivery.message + '，先对账，禁止以失败或过期快照提交。' };
     }
     const commitDeny = !delivery?.ok && evaluateDailyReviewCommitGate(payload, args, effectiveCtx, { getHierarchy, getChildren });
     if (commitDeny) return commitDeny;
+    if (dragonGate?.hint) return { decision: 'allow', reason: dragonGate.hint };
     return {};
   }
 

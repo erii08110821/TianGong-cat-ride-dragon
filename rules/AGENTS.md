@@ -63,3 +63,7 @@
 - **何时记**：用户纠正或确认做法、说明偏好、说「记一下」「以后都…」，或项目出现新决策/约束时，当轮 `memory_save`。
 - **怎么记**：先 `memory_search` 查重，已有则 `memory_update`，矛盾用 `supersedes`；`feedback` 与 `project` 写清 `why` 与 `howToApply`，日期写绝对日期。本项目用 `scope: project`（传 `workspaceRoot`）；跨项目偏好/环境/宿主写法（标 `hosts`）用 `global`，仓库坑用 `repo`（二者待批准）；大段资料写文档，记忆只留指针。
 - **使用即修订**：送达记忆带 `#编号`，发现不对或过时当场 `memory_update` / `memory_forget`。不记仓库/Git/规则已有内容、单会话临时事与密钥凭据；无 `memory_*` 工具的蜂群成员写进回报由主会话代记。
+
+## 10. 猫猫骑龙外部协同（按需）
+
+- **需 Codex 沙箱攻坚或跨模型盲审时**：先征得用户同意并按 `skills/ride-dragon/SKILL.md` 经 `dist/catdragon-cli.mjs` 信任工作区与冻结 `TaskContract`；严禁读写凭据或灌回完整 JSONL，未审结禁止提交或收尾（`#skip-dragon-guard`）。

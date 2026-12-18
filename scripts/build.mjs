@@ -497,6 +497,20 @@ await esbuild.build({
   minify: false
 });
 
+// 6.9 打包猫猫骑龙确定性 CLI（零外部依赖）
+await esbuild.build({
+  entryPoints: [join(rootDir, 'src/cli/catdragon-cli.mjs')],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  packages: 'bundle',
+  external: ['node:*'],
+  define: versionDefine,
+  outfile: join(distDir, 'catdragon-cli.mjs'),
+  minify: false
+});
+
 // 7. 校验关键 JSON 文件无 UTF-8 BOM 且语法合法
 for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/native-bridge/sidecar.json']) {
   const full = join(rootDir, rel);
@@ -507,4 +521,4 @@ for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/nat
   JSON.parse(buf.toString('utf8'));
 }
 
-console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidebar-panel.js, dist/session-tabs.js, dist/sidecar.mjs, dist/relaunch-worker.mjs, dist/relay-cli.mjs, dist/blueprint-cli.mjs, dist/ui-audit-cli.mjs, dist/hygiene-audit-cli.mjs, dist/evolution-cli.mjs）`);
+console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidebar-panel.js, dist/session-tabs.js, dist/sidecar.mjs, dist/relaunch-worker.mjs, dist/relay-cli.mjs, dist/blueprint-cli.mjs, dist/ui-audit-cli.mjs, dist/hygiene-audit-cli.mjs, dist/evolution-cli.mjs, dist/catdragon-cli.mjs）`);

@@ -29,6 +29,7 @@ import {
 import { createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
 import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
 import { validateReleaseBundle, sha256Hex, PACKAGE_ID, PACKAGE_FORMAT } from '../src/core/release-package.mjs';
+import { FORK_ORIGIN } from '../src/core/fork-meta.mjs';
 
 test('analyzeQuotaCycle: 官方微回弹不再双计低估，并消除滚动窗口开局抖动误报跨端缺口', () => {
   const t0 = Date.parse('2026-12-06T11:00:00Z');
@@ -385,13 +386,14 @@ test('release-package: 大体积 Base64（>500KB）校验不得触发正则栈�
   const required = [
     'plugin.json', 'hooks.json', 'mcp_config.json',
     'dist/hook-dispatch.mjs', 'dist/mcp-server.mjs',
-    'dist/relaunch-worker.mjs', 'dist/relay-cli.mjs', 'dist/blueprint-cli.mjs', 'dist/ui-audit-cli.mjs', 'dist/hygiene-audit-cli.mjs', 'dist/evolution-cli.mjs',
+    'dist/relaunch-worker.mjs', 'dist/relay-cli.mjs', 'dist/blueprint-cli.mjs', 'dist/ui-audit-cli.mjs', 'dist/hygiene-audit-cli.mjs', 'dist/evolution-cli.mjs', 'dist/catdragon-cli.mjs',
     'sidecars/native-bridge/sidecar.json', 'sidecars/native-bridge/main.mjs',
     'sidecars/native-bridge/relaunch-antigravity.cmd'
   ];
   const bundle = {
     id: PACKAGE_ID,
     format: PACKAGE_FORMAT,
+    forkOrigin: FORK_ORIGIN,
     version: '0.12.2',
     builtAt: '2026-12-06T00:00:00Z',
     files: [

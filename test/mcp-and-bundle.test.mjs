@@ -20,6 +20,7 @@ import {
   validateReleaseBundle
 } from '../src/core/release-package.mjs';
 import { runUpdateInstall } from '../src/core/updater.mjs';
+import { FORK_ORIGIN } from '../src/core/fork-meta.mjs';
 import { createTianGongMcpServer } from '../src/mcp/server.mjs';
 
 const ALLOWED_PLUGIN_JSON_KEYS = new Set([
@@ -212,7 +213,7 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
     assert.ok(ALLOWED_PLUGIN_JSON_KEYS.has(key), `plugin.json 存在未知顶层字段：${key}`);
   }
   assert.equal(pluginJson.name, 'tiangong');
-  assert.equal(pluginJson.displayName, '天工');
+  assert.equal(pluginJson.displayName, '天工 · 猫猫骑龙');
   assert.equal(pluginJson.suggestedPrompts.length, 3);
 
   // plugin.json 与 package.json 版本一致性，且 UI 模板使用 __TIANGONG_VERSION__ 占位符无过时版本号
@@ -834,7 +835,7 @@ test('updater 热更新 Sidecar 联动：空闲停机与活跃服务避让备注
       const buf = Buffer.from(JSON.stringify(meta, null, 2) + '\n', 'utf8');
       return { path: 'plugin.json', sha256: sha256Hex(buf), data: buf.toString('base64') };
     });
-    return validateReleaseBundle({ format: 1, id: 'tiangong', version, files });
+    return validateReleaseBundle({ format: 1, id: 'tiangong', forkOrigin: FORK_ORIGIN, version, files });
   };
 
   try {

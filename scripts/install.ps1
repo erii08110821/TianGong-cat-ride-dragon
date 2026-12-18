@@ -35,6 +35,7 @@ $files = @(
     @('skills\ui-craft\SKILL.md', 'skills\ui-craft\SKILL.md'),
     @('skills\ui-craft\references\lexicon.md', 'skills\ui-craft\references\lexicon.md'),
     @('skills\evolve\SKILL.md', 'skills\evolve\SKILL.md'),
+    @('skills\ride-dragon\SKILL.md', 'skills\ride-dragon\SKILL.md'),
     @('dist\hook-dispatch.mjs', 'dist\hook-dispatch.mjs'),
     @('dist\mcp-server.mjs', 'dist\mcp-server.mjs'),
     @('dist\sidecar.mjs', 'dist\sidecar.mjs'),
@@ -44,6 +45,7 @@ $files = @(
     @('dist\ui-audit-cli.mjs', 'dist\ui-audit-cli.mjs'),
     @('dist\hygiene-audit-cli.mjs', 'dist\hygiene-audit-cli.mjs'),
     @('dist\evolution-cli.mjs', 'dist\evolution-cli.mjs'),
+    @('dist\catdragon-cli.mjs', 'dist\catdragon-cli.mjs'),
     @('sidecars\native-bridge\main.mjs', 'sidecars\native-bridge\main.mjs'),
     @('sidecars\native-bridge\relaunch-antigravity.cmd', 'sidecars\native-bridge\relaunch-antigravity.cmd'),
     @('hooks.json', 'hooks.json'),
@@ -76,6 +78,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\swarm-pl
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\ui-craft') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\ui-craft\references') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\evolve') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\ride-dragon') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'sidecars\native-bridge') | Out-Null
 
 # 清理遗留探针与已移除的旧版 MCP App HTML 产物（若存在）

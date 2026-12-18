@@ -50,7 +50,9 @@ export function handlePreInvocation(payload, ctx) {
   const effectiveCtx = resolveEffectiveHookCtx(payload, ctx);
   const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = effectiveCtx;
   const qg = settings?.modules?.quotaGuard;
-  if (!settings?.enabled || !qg?.enabled) return {};
+  const crd = settings?.modules?.catRideDragon;
+  const dragonAutoInject = Boolean(crd?.enabled && crd?.autoInjectEnabled);
+  if (!settings?.enabled || (!qg?.enabled && !dragonAutoInject)) return {};
 
   const conversationId = String(payload.conversationId || '');
   const lastUserInput = String(payload.lastUserInput || '');
@@ -65,6 +67,15 @@ export function handlePreInvocation(payload, ctx) {
     }
     return cachedHierarchy;
   };
+
+  if (!qg?.enabled) {
+    if (isSilentActive(now, { dataDir })) return {};
+    const onDemandResult = evaluateOnDemandConfigInject(payload, effectiveCtx, { getHierarchy, quotaSnapshot: null });
+    if (Array.isArray(onDemandResult?.injectSteps) && onDemandResult.injectSteps.length > 0) {
+      return { injectSteps: onDemandResult.injectSteps };
+    }
+    return {};
+  }
 
   // C6 确定性摩擦信号：用户输入 #memory-stale 时记录 user_correction（仅首轮 invocationNum===0 且顶层主会话触发，受 evolution 开关控制，全程 Fail-Open）
   try {

@@ -1,0 +1,91 @@
+---
+name: ride-dragon
+description: >-
+  通过天工确定性零依赖 CLI（catdragon）与本机官方 Codex CLI 协同完成代码攻坚、独立盲审与安全回滚：
+  适用跨模型交叉验证、大中型编码切片、patch-only 只读兜底与两阶段回滚闭环。
+---
+
+# 猫猫骑龙协同协议（/ride-dragon）
+
+本技能指导 Antigravity 主控会话（猫猫）通过天工确定性 CLI（`node dist/catdragon-cli.mjs`）调度本机 Codex CLI（龙娘）完成沙箱内代码攻坚与审改闭环。
+
+## 1. 硬性安全与缓存边界
+
+1. **绝不触碰凭据**：严禁读取、解析或传输 `~/.codex/auth.json`、`OPENAI_API_KEY` 或任何登录 Cookie。
+2. **保护 Prompt Cache**：严禁将 `round-*-events.jsonl` 完整日志读入或灌回主会话；仅消费 `<= 1.5 KB` 的紧凑 `ExecutionReceipt`、`audit` 差异摘要与局部 `git diff`。
+3. **写范围独占**：龙娘处于 `RUNNING` 状态期间，主会话不得并发修改同一 `writeScopes` 内的文件。
+4. **退出码契约**：`0`=成功 | `1`=运行失败 | `2`=参数或契约越权（拒绝放宽 `effectivePolicy`）| `3`=告警完成（越界/部分完成/部分回滚）| `4`=需人工决策（未启用/未信任/未登录/锁冲突/二次编辑冲突/低配额/达轮次上限，禁盲目重试）。
+
+## 2. 标准协同 SOP
+
+### 第一步：环境自检与工作区显式信任
+
+1. 运行自检确认 Node / Git / Codex 与登录状态就绪：
+   ```powershell
+   node dist/catdragon-cli.mjs doctor --workspace "<workspace>" --json
+   ```
+2. 首次在该工作区派单前，必须先向用户说明将把 `TaskContract` 与代码上下文送入本机 Codex CLI 沙箱，**获得用户明确同意后再执行信任授权**：
+   ```powershell
+   node dist/catdragon-cli.mjs trust --workspace "<workspace>" --json
+   ```
+   如需撤销信任，追加 `--revoke`。
+
+### 第二步：冻结 `TaskContract` 并异步 `dispatch`
+
+1. 构造合法 `TaskContract` JSON（`contractVersion: 1`），明确：
+   - `conversationId`（务必传入当前会话 ID 以启用精准会话隔离门禁）；
+   - `workspace`、`goal`、`writeScopes`（禁绝对路径、`..`、符号链接穿越与 `.git/**`/`.tiangong/**`/`.agents/**`/`.codex/**`/`.gemini/**`）；
+   - `contextFiles`（自动拒绝命中 `denyReadGlobs` 的密钥文件，仅 `.env.example` 等样例后缀豁免）；
+   - `verifyCommands`、`workspaceMode`（`in-place` / `patch-only`）、`sandbox`（`workspace-write` / `read-only`）、`timeoutSec`、`maxRounds`。
+2. 传入 `--contract <file|->` 异步启动（`run_command` 建议后台等待唤醒，勿轮询）：
+   ```powershell
+   node dist/catdragon-cli.mjs dispatch --contract "<contract.json>" --conversation-id "<cid>" --json
+   ```
+   注：`TaskContract` 若比全局或仓库 `.tiangong/policy.json` 更宽松将直接返回退出码 `2`；天工处于低配额软冻结或强收尾时返回退出码 `4`。
+
+### 第三步：核验紧凑回执、`diff` 与 Q4 阈值独立审查
+
+1. 仅读取 `dispatch` 返回的紧凑回执与 `catdragon audit --run <id> --hygiene --json`、`git diff` 核实改动，**严禁读入完整 JSONL**。
+2. 若命中 `SCOPE_VIOLATION`：
+   - 单轮回滚后重开干净上下文：`catdragon rollback --run <id> --round <n> --json` -> `catdragon resume --run <id> --verdict <revise.json> --fresh --json`；
+   - 连续 2 次越界（`>= 2`）返回退出码 `4`，必须转 `escalate` 或全量 `rollback` 由用户裁决。
+3. **Q4 审查门槛**（对齐天工 `dailyReview.minSubstantiveFiles` / `minChangedLines`，默认 `3` 实质文件 / `60` 行）：
+   - **低于阈值**：由主会话逐文件核对 `diff` 与验证证据，在 `ReviewVerdict` 的 `coverage` 逐一标明 `inspected` / `inapplicable` 并填齐 `verified`。
+   - **达到阈值**：必须按 `skills/review/SKILL.md` 派出独立只读盲审子代理，并在 `ReviewVerdict` 中填写非空 `reviewerRef` 与完整 `coverage` 才允许 `approve`。
+
+### 第四步：打回修复、审批结案、回滚或升级
+
+- **打回返修（`resume`）**：`ReviewVerdict` 须含 `decision: "revise"` 与 4 要素客观缺陷（`severity` / `file` / `line` / `trigger` / `impact` / `requiredFix`）；第 1 次打回默认沿用原 `threadId`，第 2 次、同根因未收敛或越界回滚后自动 `--fresh`（亦可显式传 `--fresh`）：
+  ```powershell
+  node dist/catdragon-cli.mjs resume --run <id> --verdict "<verdict.json>" --json
+  ```
+- **审批结案（`approve`）**：
+  ```powershell
+  node dist/catdragon-cli.mjs approve --run <id> --verdict "<approve.json>" --json
+  ```
+- **两阶段原子回滚（`rollback`）**：预检阶段若发现人工二次修改，零改动中止并返回退出码 `4`（仅在用户明确确认覆盖后才可加 `--force`）：
+  ```powershell
+  node dist/catdragon-cli.mjs rollback --run <id> [--round <n>] [--force] --json
+  ```
+- **转人工升级（`escalate`）与中止（`cancel`）**：
+  ```powershell
+  node dist/catdragon-cli.mjs escalate --run <id> --reason "<原因>" --json
+  node dist/catdragon-cli.mjs cancel --run <id> --json
+  ```
+
+## 3. `patch-only` 只读兜底与 `apply --verify`
+
+当 Windows 沙箱不可用或仓库策略要求只读出补丁时，使用 `workspaceMode: "patch-only"`（强制 `read-only`）：
+
+1. `dispatch` 校验补丁路径并停在 `PATCH_READY`（不改写工作区）。
+2. 执行应用并按 `verifyCommands` 验证（`apply` 前会自动现采最新基线快照）：
+   ```powershell
+   node dist/catdragon-cli.mjs apply --run <id> --verify --json
+   ```
+3. 核验 `patchVerified` 与独立审查后执行 `approve`。
+
+## 4. Q5 会话清理与门禁联动
+
+- **Q5 Codex 线程留存**：运行期间保留 `thread_id` 支持 `resume`；设置项 `autoDeleteThreadOnClose`（默认 `false`，仓库策略硬拒绝）开启时，`approve` 与 `rollback` 结案会自动执行 best-effort `codex delete --force <uuid>`（失败仅记告警不阻断结案）。
+- **双出口未审结门禁**：当前会话存在 `IN_REVIEW / APPLIED / PATCH_READY / SCOPE_VIOLATION / SCOPE_REVERTED / FAILED` 回合时，`Stop`（独立于 `quotaGuard.enabled`）与 `PreToolUse(git commit)` 均会拦截；若用户确需单次跳过未审结拦截，可在消息中附带 `#skip-dragon-guard`（仅跳过门禁提示并记审计事件，绝不跳过沙箱、脱敏或越界审计）。
+- **Swarm 写锁协同**：当活跃工程蓝图开启 `coordinatorWriteLocked` 且 `syncBlueprint` 为关闭态时，主规划者直接调用 `catdragon dispatch` / `resume` 会被拦截，只读/收口命令（`status` / `audit` / `rollback` / `cancel` / `doctor`）始终放行。

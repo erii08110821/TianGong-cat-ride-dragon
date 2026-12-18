@@ -67,6 +67,7 @@ DEPLOY_FILES=(
   "skills/ui-craft/SKILL.md"
   "skills/ui-craft/references/lexicon.md"
   "skills/evolve/SKILL.md"
+  "skills/ride-dragon/SKILL.md"
   "dist/hook-dispatch.mjs"
   "dist/mcp-server.mjs"
   "dist/sidecar.mjs"
@@ -76,6 +77,7 @@ DEPLOY_FILES=(
   "dist/ui-audit-cli.mjs"
   "dist/hygiene-audit-cli.mjs"
   "dist/evolution-cli.mjs"
+  "dist/catdragon-cli.mjs"
   "sidecars/native-bridge/sidecar.json"
   "sidecars/native-bridge/main.mjs"
   "sidecars/native-bridge/relaunch-antigravity.cmd"
@@ -92,6 +94,7 @@ done
 
 echo "[天工] 正在部署至 ${TARGET_DIR} ..."
 mkdir -p "${TARGET_DIR}"
+mkdir -p "${TARGET_DIR}/skills/ride-dragon"
 
 # 清理遗留探针与已移除的旧版 MCP App HTML 产物（若存在）
 for legacy in "probe-hook.mjs" "probe-mcp.mjs" "dist/app.html"; do

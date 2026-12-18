@@ -1188,6 +1188,7 @@ code {
 .btn:focus-visible,
 input:focus-visible,
 select:focus-visible,
+textarea:focus-visible,
 [role="tab"]:focus-visible,
 .table-wrapper:focus-visible,
 .qh-seg-btn:focus-visible,
@@ -1528,7 +1529,8 @@ fieldset.card > legend {
 input[type="number"],
 input[type="text"],
 input[type="search"],
-select {
+select,
+textarea {
   font: inherit;
   min-block-size: 36px;
   padding: 0.35rem 0.6rem;
@@ -1537,6 +1539,7 @@ select {
   background: var(--bg-primary);
   color: var(--text-primary);
   inline-size: 100%;
+  min-inline-size: 0;
 }
 
 input:user-invalid,
@@ -1929,7 +1932,8 @@ input[type="checkbox"][switch] {
 #quota-history-table,
 #services-tasks-table,
 #cap-plugin-tax-table,
-#policy-effective-table {
+#policy-effective-table,
+#crd-runs-table {
   inline-size: 100%;
   border-collapse: separate;
   border-spacing: 0;
@@ -1989,12 +1993,22 @@ input[type="checkbox"][switch] {
   --label-4: "默认值与键名";
 }
 
+#crd-runs-table {
+  --label-1: "运行编号 / 工作区";
+  --label-2: "状态";
+  --label-3: "轮次";
+  --label-4: "变更文件";
+  --label-5: "耗时 / 更新时间";
+  --label-6: "只读操作";
+}
+
 #events-table thead,
 #dev-servers-table thead,
 #quota-history-table thead,
 #services-tasks-table thead,
 #cap-plugin-tax-table thead,
-#policy-effective-table thead {
+#policy-effective-table thead,
+#crd-runs-table thead {
   position: sticky;
   inset-block-start: 0;
   z-index: 2;
@@ -2011,7 +2025,9 @@ input[type="checkbox"][switch] {
 #cap-plugin-tax-table th,
 #cap-plugin-tax-table td,
 #policy-effective-table th,
-#policy-effective-table td {
+#policy-effective-table td,
+#crd-runs-table th,
+#crd-runs-table td {
   padding: 0.55rem 0.7rem;
   text-align: start;
   border-block-end: 1px solid var(--border-secondary);
@@ -2023,7 +2039,8 @@ input[type="checkbox"][switch] {
 #quota-history-table thead th,
 #services-tasks-table thead th,
 #cap-plugin-tax-table thead th,
-#policy-effective-table thead th {
+#policy-effective-table thead th,
+#crd-runs-table thead th {
   background: var(--bg-tertiary);
   color: var(--text-secondary);
   font-weight: 700;
@@ -2035,7 +2052,8 @@ input[type="checkbox"][switch] {
 #quota-history-table tbody th,
 #services-tasks-table tbody th,
 #cap-plugin-tax-table tbody th,
-#policy-effective-table tbody th {
+#policy-effective-table tbody th,
+#crd-runs-table tbody th {
   position: sticky;
   inset-inline-start: 0;
   z-index: 1;
@@ -2129,7 +2147,13 @@ input[type="checkbox"][switch] {
   #policy-effective-table tbody,
   #policy-effective-table tr,
   #policy-effective-table th,
-  #policy-effective-table td {
+  #policy-effective-table td,
+  #crd-runs-table,
+  #crd-runs-table thead,
+  #crd-runs-table tbody,
+  #crd-runs-table tr,
+  #crd-runs-table th,
+  #crd-runs-table td {
     display: block;
   }
 
@@ -2138,7 +2162,8 @@ input[type="checkbox"][switch] {
   #quota-history-table thead,
   #services-tasks-table thead,
   #cap-plugin-tax-table thead,
-  #policy-effective-table thead {
+  #policy-effective-table thead,
+  #crd-runs-table thead {
     display: none;
   }
 
@@ -2147,7 +2172,8 @@ input[type="checkbox"][switch] {
   #quota-history-table tr,
   #services-tasks-table tr,
   #cap-plugin-tax-table tr,
-  #policy-effective-table tr {
+  #policy-effective-table tr,
+  #crd-runs-table tr {
     margin: 0.65rem;
     border: 1px solid var(--border-primary);
     border-radius: 10px;
@@ -2160,7 +2186,8 @@ input[type="checkbox"][switch] {
   #quota-history-table tr.empty-row,
   #services-tasks-table tr.empty-row,
   #cap-plugin-tax-table tr.empty-row,
-  #policy-effective-table tr.empty-row {
+  #policy-effective-table tr.empty-row,
+  #crd-runs-table tr.empty-row {
     border-style: dashed;
   }
 
@@ -2169,7 +2196,8 @@ input[type="checkbox"][switch] {
   #quota-history-table tbody th,
   #services-tasks-table tbody th,
   #cap-plugin-tax-table tbody th,
-  #policy-effective-table tbody th {
+  #policy-effective-table tbody th,
+  #crd-runs-table tbody th {
     position: sticky;
     inset-block-start: 0;
     z-index: 2;
@@ -2182,7 +2210,8 @@ input[type="checkbox"][switch] {
   #quota-history-table td,
   #services-tasks-table td,
   #cap-plugin-tax-table td,
-  #policy-effective-table td {
+  #policy-effective-table td,
+  #crd-runs-table td {
     border-block-end: 1px solid var(--border-secondary);
   }
 
@@ -2191,7 +2220,8 @@ input[type="checkbox"][switch] {
   #quota-history-table td:last-child,
   #services-tasks-table td:last-child,
   #cap-plugin-tax-table td:last-child,
-  #policy-effective-table td:last-child {
+  #policy-effective-table td:last-child,
+  #crd-runs-table td:last-child {
     border-block-end: 0;
   }
 
@@ -2200,29 +2230,34 @@ input[type="checkbox"][switch] {
   #quota-history-table tr:not(.empty-row) td:nth-child(2)::before,
   #services-tasks-table tr:not(.empty-row) td:nth-child(2)::before,
   #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(2)::before,
-  #policy-effective-table tr:not(.empty-row) td:nth-child(2)::before { content: var(--label-2) "："; font-weight: 600; color: var(--text-secondary); }
+  #policy-effective-table tr:not(.empty-row) td:nth-child(2)::before,
+  #crd-runs-table tr:not(.empty-row) td:nth-child(2)::before { content: var(--label-2) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(3)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(3)::before,
   #quota-history-table tr:not(.empty-row) td:nth-child(3)::before,
   #services-tasks-table tr:not(.empty-row) td:nth-child(3)::before,
   #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(3)::before,
-  #policy-effective-table tr:not(.empty-row) td:nth-child(3)::before { content: var(--label-3) "："; font-weight: 600; color: var(--text-secondary); }
+  #policy-effective-table tr:not(.empty-row) td:nth-child(3)::before,
+  #crd-runs-table tr:not(.empty-row) td:nth-child(3)::before { content: var(--label-3) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(4)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(4)::before,
   #quota-history-table tr:not(.empty-row) td:nth-child(4)::before,
   #services-tasks-table tr:not(.empty-row) td:nth-child(4)::before,
   #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(4)::before,
-  #policy-effective-table tr:not(.empty-row) td:nth-child(4)::before { content: var(--label-4) "："; font-weight: 600; color: var(--text-secondary); }
+  #policy-effective-table tr:not(.empty-row) td:nth-child(4)::before,
+  #crd-runs-table tr:not(.empty-row) td:nth-child(4)::before { content: var(--label-4) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(5)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(5)::before,
   #quota-history-table tr:not(.empty-row) td:nth-child(5)::before,
   #services-tasks-table tr:not(.empty-row) td:nth-child(5)::before,
-  #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(5)::before { content: var(--label-5) "："; font-weight: 600; color: var(--text-secondary); }
+  #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(5)::before,
+  #crd-runs-table tr:not(.empty-row) td:nth-child(5)::before { content: var(--label-5) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(6)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(6)::before,
   #quota-history-table tr:not(.empty-row) td:nth-child(6)::before,
   #services-tasks-table tr:not(.empty-row) td:nth-child(6)::before,
-  #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(6)::before { content: var(--label-6) "："; font-weight: 600; color: var(--text-secondary); }
+  #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(6)::before,
+  #crd-runs-table tr:not(.empty-row) td:nth-child(6)::before { content: var(--label-6) "："; font-weight: 600; color: var(--text-secondary); }
 }
 
 /* 遵循 dialog 规范：禁止模态框与背景层滚动穿透 */
@@ -6466,4 +6501,146 @@ dialog::backdrop {
 .evo-rc-meta {
   margin: 0;
   font-size: 0.82rem;
+}
+
+/* 猫猫骑龙配置卡、Doctor 四态面板与最近运行只读表 */
+.crd-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.crd-textarea {
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  resize: vertical;
+  overscroll-behavior: contain;
+  min-inline-size: 0;
+}
+
+.crd-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-inline-size: 0;
+}
+
+.crd-section[hidden] {
+  display: none;
+}
+
+.crd-doctor-panel {
+  padding: 0.65rem 0.75rem;
+  border-radius: 10px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-inline-size: 0;
+}
+
+.crd-state-text {
+  margin: 0;
+}
+
+.crd-doctor-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+}
+
+.crd-doctor-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+}
+
+.crd-guidance-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-inline-size: 0;
+}
+
+.crd-guidance-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  padding: 0.35rem 0.55rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-secondary);
+  min-inline-size: 0;
+}
+
+.crd-guidance-code {
+  flex: 1 1 200px;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.crd-error-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+.crd-error-msg {
+  flex: 1 1 180px;
+  min-inline-size: 0;
+  color: var(--danger);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+.crd-runs-filter-select {
+  inline-size: auto;
+  min-inline-size: 160px;
+  max-inline-size: 100%;
+  min-block-size: 30px;
+  font-size: 0.78rem;
+  padding: 0.2rem 0.5rem;
+}
+
+.crd-runs-table-wrap {
+  max-block-size: 380px;
+}
+
+.crd-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.crd-toast-region {
+  padding: 0.35rem 0.65rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.crd-toast-region[hidden] {
+  display: none;
+}
+
+.crd-toast-region.is-success {
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.crd-toast-region.is-error {
+  border-color: var(--danger);
+  color: var(--danger);
 }
