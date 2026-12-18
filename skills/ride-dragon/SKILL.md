@@ -36,7 +36,7 @@ description: >-
    - `conversationId`（务必传入当前会话 ID 以启用精准会话隔离门禁）；
    - `workspace`、`goal`、`writeScopes`（禁绝对路径、`..`、符号链接穿越与 `.git/**`/`.tiangong/**`/`.agents/**`/`.codex/**`/`.gemini/**`）；
    - `contextFiles`（自动拒绝命中 `denyReadGlobs` 的密钥文件，仅 `.env.example` 等样例后缀豁免）；
-   - `verifyCommands`、`workspaceMode`（`in-place` / `patch-only`）、`sandbox`（`workspace-write` / `read-only`）、`timeoutSec`、`maxRounds`。
+   - `verifyCommands`、`workspaceMode`（`in-place` / `patch-only` / `worktree`）、`sandbox`（`workspace-write` / `read-only`）、`timeoutSec`、`maxRounds`。
 2. 传入 `--contract <file|->` 异步启动（`run_command` 建议后台等待唤醒，勿轮询）：
    ```powershell
    node dist/catdragon-cli.mjs dispatch --contract "<contract.json>" --conversation-id "<cid>" --json
@@ -84,7 +84,13 @@ description: >-
    ```
 3. 核验 `patchVerified` 与独立审查后执行 `approve`。
 
-## 4. Q5 会话清理与门禁联动
+## 4. 显式隔离执行（M2-B）
+
+仅在契约里显式填写 `workspaceMode: "worktree"`。把 `workspace` 指向受信任的源仓根目录。先提交任务所需输入，保持写范围干净。执行目录只检出 HEAD，与源仓共享 Git 历史和部分元数据，不提供系统级保密。范围外未提交改动、忽略文件和本机依赖不会复制。缺依赖时报告缺口，不从源仓补拷。
+
+`resume` 和 `resume --fresh` 均复用隔离目录。用 `audit --run <id> --hygiene` 审查。当前阶段尚未开放隔离结果的写回和批准。确认放弃整单后执行 `rollback --run <id>`。若 `status --run <id>` 显示清理待处理，先核对未知改动或占用，再运行 `audit --run <id> --cleanup`。转人工的现场须另行处置，禁止强删。
+
+## 5. Q5 会话清理与门禁联动
 
 - **Q5 Codex 线程留存**：运行期间保留 `thread_id` 支持 `resume`；设置项 `autoDeleteThreadOnClose`（默认 `false`，仓库策略硬拒绝）开启时，`approve` 与 `rollback` 结案会自动执行 best-effort `codex delete --force <uuid>`（失败仅记告警不阻断结案）。
 - **双出口未审结门禁**：当前会话存在 `IN_REVIEW / APPLIED / PATCH_READY / SCOPE_VIOLATION / SCOPE_REVERTED / FAILED` 回合时，`Stop`（独立于 `quotaGuard.enabled`）与 `PreToolUse(git commit)` 均会拦截；若用户确需单次跳过未审结拦截，可在消息中附带 `#skip-dragon-guard`（仅跳过门禁提示并记审计事件，绝不跳过沙箱、脱敏或越界审计）。

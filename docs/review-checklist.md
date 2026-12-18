@@ -29,6 +29,7 @@
 
 ## 3. Hook 门禁链、会话隔离与多工作区归属
 
+- **猫猫骑龙隔离目录**　分别核对源仓、实际执行目录、Git 登记与归属记录。续跑不得切回源仓，回滚与检出必须使用一致的换行转换。模拟仅暂存改动、目录被替换和 Git 锁冲突，确认未识别的变更及其他工作树不会被清理。
 - **猫猫骑龙主规划写锁**　同时核对 Hook、直接 CLI、已存任务的 `dispatch`、`resume` 和 `apply`。开关、会话 ID、旧根、子代理或切片 ID 均不能单独授权。策略解析和快照之后复查真实源工作区，验证拒绝时不启动执行器、不写回，不误拦收尾或同窗口其他已绑定工程。
 - **空 `CONVERSATION_ID` 禁止通配匹配**：蓝图、接力与 Stop 门禁绝不可用 `if (activeId && activeId !== convId)` 放任空 `activeId` 通配误拦同仓库无关单会话；CLI 未透传环境变量时须显式回落至状态内 `activeConversationId`，且 Hook 提示命令须显式附带 `--conversation`。
 - **多工作区路径解析优先级**：`resolveBlueprintPath` 与 `resolveRelayStatePath` 必须优先尊重当前会话已存在的绑定记录，再扫描 `workspacePaths`，防止误读列表首仓库的无关状态文件；工作区存在其他会话残留蓝图时必须要求重新初始化。

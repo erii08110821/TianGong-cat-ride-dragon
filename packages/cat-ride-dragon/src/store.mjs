@@ -170,7 +170,9 @@ export function buildIndexEntry(state, summaryText = '') {
     archivedAt: state.archivedAt || null,
     createdAt: state.createdAt,
     updatedAt: state.updatedAt,
-    artifactsDir: state.artifactsDir || '',
+    ...(state.workspaceMode === 'worktree'
+      ? { cleanupStatus: state.cleanupStatus || '', cleanupReason: state.cleanupReason || '' }
+      : { artifactsDir: state.artifactsDir || '' }),
     summary: String(summaryText || state.lastSummary || '').slice(0, 300),
   };
 }

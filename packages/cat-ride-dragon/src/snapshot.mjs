@@ -1,7 +1,7 @@
 /**
  * Workspace baseline snapshotting (independent copyFileSync backups — NEVER hard links),
- * targeted Git scanning (NO global `-uall`), monitored sensitive/.gitignore path hashing
- * (never storing file contents), and strict two-phase rollback (preflight -> atomic restore).
+ * targeted Git scanning (NO global `-uall`), metadata-only monitoring for denied files,
+ * and strict two-phase rollback (preflight -> atomic restore).
  * Never calls `git reset --hard` or `git checkout -- .`.
  * Zero external dependencies (Node.js built-ins only).
  */
@@ -22,6 +22,7 @@ import {
 } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { resolveGitBinary } from './codex-discovery.mjs';
+import { checkoutGitEnv } from './worktree.mjs';
 import {
   EXIT_CODES,
   IGNORED_WALK_DIRS,
@@ -59,8 +60,11 @@ function getGitCmd(gitBin) {
 }
 
 function runGit(gitCmd, args, cwd, maxBuffer) {
+  // Use the same EOL conversion and index as checkout creation on linked trees.
+  const pointer = lstatSync(join(cwd, '.git'), { throwIfNoEntry: false })?.isFile();
   return execFileSync(gitCmd, ['-c', 'core.quotepath=false', ...args], {
     cwd,
+    ...(pointer ? { env: checkoutGitEnv() } : {}),
     encoding: 'utf8',
     maxBuffer,
     windowsHide: true,
@@ -147,7 +151,7 @@ function parseLsFilesZ(output, repoPrefix = '') {
   return set;
 }
 
-function statFingerprint(absPath, maxFileBytes) {
+function statFingerprint(absPath, maxFileBytes, metadataOnly = false) {
   let lst;
   try {
     lst = lstatSync(absPath);
@@ -156,6 +160,12 @@ function statFingerprint(absPath, maxFileBytes) {
       return { exists: false, kind: 'missing', size: 0, mtimeMs: 0, sha256: null, oversized: false };
     }
     throw err;
+  }
+
+  if (metadataOnly) {
+    const kind = lst.isSymbolicLink() ? 'symlink' : lst.isFile() ? 'file' : lst.isDirectory() ? 'dir' : 'other';
+    return { exists: true, kind, size: lst.size, mtimeMs: lst.mtimeMs,
+      ctimeMs: lst.ctimeMs, ino: lst.ino, sha256: null, metadataOnly: true, oversized: false };
   }
 
   if (lst.isSymbolicLink()) {
@@ -204,6 +214,9 @@ function fingerprintsEqual(a, b) {
   if (a.exists !== b.exists) return false;
   if (!a.exists) return true;
   if (a.kind !== b.kind) return false;
+  if (a.metadataOnly || b.metadataOnly) {
+    return a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.ino === b.ino;
+  }
   if (a.oversized || b.oversized) {
     return a.size === b.size && a.mtimeMs === b.mtimeMs;
   }
@@ -250,7 +263,7 @@ function walkDirBounded(absDir, wsReal, opts, visitor) {
  * - `denyReadGlobs` (including gitignored `.env`, `.env.*`, `credentials*.json`, etc.)
  * - `PROTECTED_WRITE_DIRS` (`.tiangong/**`, `.agents/**`, `.codex/**`, `.gemini/**`)
  * - `.git/config`, `.git/HEAD`, and direct children of `.git/hooks/`
- * Records ONLY metadata + sha256 (NEVER file content).
+ * Denied files are observed via lstat only. Other monitored files also have a digest.
  */
 function scanMonitoredPaths(wsReal, extraDenyReadGlobs, maxFileBytes) {
   const monitored = {};
@@ -258,16 +271,19 @@ function scanMonitoredPaths(wsReal, extraDenyReadGlobs, maxFileBytes) {
   const record = (rel) => {
     const norm = normalizeRelPath(rel);
     if (!norm) return;
-    monitored[norm] = statFingerprint(join(wsReal, norm), maxFileBytes);
+    monitored[norm] = statFingerprint(join(wsReal, norm), maxFileBytes, isDeniedReadPath(norm, extraDenyReadGlobs));
   };
 
+  const dotGit = lstatSync(join(wsReal, '.git'), { throwIfNoEntry: false });
+  if (dotGit && !dotGit.isDirectory()) record('.git');
   for (const probe of ROOT_MONITORED_PROBES) {
+    if (probe.startsWith('.git/') && !dotGit?.isDirectory()) continue;
     record(probe);
   }
 
   // Shallow scan `.git/hooks` if present.
-  const hooksDir = join(wsReal, '.git', 'hooks');
-  if (existsSync(hooksDir)) {
+  const hooksDir = dotGit?.isDirectory() && join(wsReal, '.git', 'hooks');
+  if (hooksDir && existsSync(hooksDir)) {
     try {
       for (const ent of readdirSync(hooksDir, { withFileTypes: true })) {
         if (!ent.isDirectory()) {
@@ -797,7 +813,7 @@ export function diffBaselineAndAfter(opts = {}) {
         });
       } else if (aStatus) {
         // Newly appeared in git status (was either clean tracked or did not exist).
-        const fp = aFp || statFingerprint(join(wsReal, rel), SNAPSHOT_LIMITS.maxFileBytes);
+        const fp = aFp || statFingerprint(join(wsReal, rel), SNAPSHOT_LIMITS.maxFileBytes, isDeniedReadPath(rel, extraDenyReadGlobs));
         const changeType = !wasTracked
           ? 'added'
           : (!fp.exists ? 'deleted' : 'modified');
@@ -885,6 +901,14 @@ export function diffBaselineAndAfter(opts = {}) {
     }
   }
 
+  // A staged-only edit, mode change or ignored addition can be invisible to
+  // the ordinary filesystem diff. Include these before applying scope/budget gates.
+  for (const item of opts.checkoutChanges || []) {
+    addChange(item.path, item.changeType, {
+      wasTracked: trackedSet.has(item.path), beforeHash: item.before?.split(':')[1],
+      afterHash: item.after?.split(':')[1],
+    });
+  }
   // 4. Compute line diff statistics & scope violations.
   const changes = [...changeMap.values()].sort((a, b) => a.path.localeCompare(b.path));
   const changedFiles = changes.map((c) => c.path);
@@ -1030,7 +1054,9 @@ export function rollbackRound(opts = {}) {
     return null;
   };
 
+  const preserve = ch => isDeniedReadPath(ch.path) || (ch.protectedOrSensitive && ch.afterHash == null);
   const canAutoRestore = (ch) => {
+    if (preserve(ch)) return false;
     if (ch.changeType === 'added') return true;
     const bp = getBackupAbs(ch);
     if (bp && existsSync(bp)) return true;
@@ -1082,6 +1108,10 @@ export function rollbackRound(opts = {}) {
 
   for (const ch of changes) {
     const targetAbs = join(wsReal, ch.path);
+    if (preserve(ch)) {
+      partialFiles.push({ path: ch.path, reason: 'protected_or_sensitive_unbacked' });
+      continue;
+    }
     const parentAbs = dirname(targetAbs);
     let parentReal;
     try {

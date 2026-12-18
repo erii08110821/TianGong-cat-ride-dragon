@@ -104,7 +104,8 @@ export const SANDBOX_ORDER = Object.freeze(['workspace-write', 'read-only']);
  */
 export const WORKSPACE_MODE_ORDER = Object.freeze(['in-place', 'worktree', 'patch-only']);
 
-export const SUPPORTED_WORKSPACE_MODES = Object.freeze(['in-place', 'patch-only']);
+// Explicit task modes. Host defaults and settings stay on the two M1 modes until writeback ships.
+export const SUPPORTED_WORKSPACE_MODES = WORKSPACE_MODE_ORDER;
 
 export const REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh']);
 

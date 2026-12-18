@@ -61,6 +61,7 @@ const BOOL_FLAGS = new Set([
   'fresh',
   'verify',
   'hygiene',
+  'cleanup',
   'force',
   'revoke',
   'help',
@@ -218,7 +219,7 @@ function formatUsage() {
     '  resume   --run <id> --verdict <file|-> [--fresh] [--data-dir <dir>] [--json]',
     '  apply    --run <id> [--round <n>] [--verify] [--data-dir <dir>] [--json]',
     '  status   [--workspace <dir>] [--run <id>] [--conversation-id <id>] [--data-dir <dir>] [--json]',
-    '  audit    --run <id> [--round <n>] [--hygiene] [--data-dir <dir>] [--json]',
+    '  audit    --run <id> [--round <n>] [--hygiene | --cleanup] [--data-dir <dir>] [--json]',
     '  approve  --run <id> --verdict <file|-> [--data-dir <dir>] [--json]',
     '  escalate --run <id> --reason <text> [--data-dir <dir>] [--json]',
     '  rollback --run <id> [--round <n>] [--force] [--data-dir <dir>] [--json]',
@@ -246,6 +247,7 @@ function fitCompactJsonOutput(payload) {
     ...(clean.reason ? { reason: clean.reason } : {}),
     ...(clean.threadId ? { threadId: clean.threadId } : {}),
     ...(clean.usedFresh !== undefined ? { usedFresh: clean.usedFresh } : {}),
+    ...(clean.warnings?.length ? { warnings: clean.warnings } : {}),
     ...(clean.receipt ? { receipt: { ...clean.receipt } } : {}),
   };
 
@@ -293,6 +295,7 @@ function formatTextOutput(command, result) {
       `[${command}] runId=${safe.runId || '-'} round=${safe.round ?? '-'} state=${safe.state || '-'} status=${safe.status || '-'} exit=${safe.exitCode}`,
       ...(safe.reason ? [`reason: ${safe.reason}`] : []),
       ...(safe.message ? [`message: ${safe.message}`] : []),
+      ...(safe.warnings || []),
       ...(safe.threadId ? [`threadId: ${safe.threadId}`] : []),
       ...(files ? [`changedFiles: ${files}`] : []),
       ...(safe.artifactsDir ? [`artifactsDir: ${safe.artifactsDir}`] : []),
@@ -311,6 +314,8 @@ function formatTextOutput(command, result) {
 
   const header = `[catdragon ${command || 'unknown'}] ok=${Boolean(safe.ok)} exit=${safe.exitCode}${safe.state ? ` state=${safe.state}` : ''}${safe.reason ? ` reason=${safe.reason}` : ''}`;
   const details = [];
+  if (safe.run?.cleanupStatus) details.push(`cleanup: ${safe.run.cleanupStatus} ${safe.run.cleanupReason || ''}`.trimEnd());
+  if (safe.cleanupStatus) details.push(`cleanup: ${safe.cleanupStatus}`);
   if (safe.message) details.push(String(safe.message));
   if (Array.isArray(safe.errors) && safe.errors.length > 0) {
     details.push(`errors: ${safe.errors.slice(0, 4).map((e) => e.message || JSON.stringify(e)).join('; ')}`);
@@ -394,6 +399,9 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
 
   if (error) {
     return failInvalid(command || 'unknown', error, { asJson, writeOut });
+  }
+  if (flags.cleanup && (command !== 'audit' || flags.hygiene || flags.round !== undefined || flags.force)) {
+    return failInvalid(command, 'Use audit --run <id> --cleanup without --force, --hygiene or --round.', { asJson, writeOut });
   }
 
   if (!VALID_COMMANDS.has(command)) {
@@ -577,6 +585,7 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
           runId,
           round: roundParsed.value,
           hygiene: Boolean(flags.hygiene),
+          cleanup: Boolean(flags.cleanup),
         },
         buildDeps(),
       );

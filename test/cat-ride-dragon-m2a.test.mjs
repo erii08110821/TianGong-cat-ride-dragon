@@ -140,7 +140,7 @@ test('M2-A detached worktree: Chinese path, source lock, Git pointer, independen
   assert.deepEqual(snapshot(), before);
 });
 
-test('M2-A unavailable worktree: unborn HEAD, occupied target and unsupported mode never fall back in-place', t => {
+test('M2-A unavailable worktree: unborn HEAD, occupied target and supplied execution root never fall back in-place', t => {
   const { source, tree } = fixture(t);
   const before = git(source, 'worktree', 'list', '--porcelain');
   assert.throws(() => git(source, 'worktree', 'add', '--detach', tree, 'HEAD'), /HEAD/);
@@ -156,9 +156,9 @@ test('M2-A unavailable worktree: unborn HEAD, occupied target and unsupported mo
   assert.equal(git(source, 'worktree', 'list', '--porcelain'), registry);
   const result = validateTaskContract({
     contractVersion: 1, runId: 'run-m2-a', workspace: source, workspaceMode: 'worktree',
-    goal: 'exercise isolation', writeScopes: ['src/**'],
+    goal: 'exercise isolation', writeScopes: ['src/**'], executionRoot: source,
   });
   assert.equal(result.ok, false);
-  assert.ok(result.errors.some(e => e.field === 'workspaceMode' && e.message));
+  assert.ok(result.errors.some(e => e.field === 'executionRoot' && e.message));
   assert.equal(git(source, 'status', '--porcelain'), '');
 });

@@ -294,6 +294,12 @@ export function validateTaskContract(raw, opts = {}) {
   const verifyCommands = validateStringArray(raw.verifyCommands, 'verifyCommands', errors);
 
   const workspaceMode = raw.workspaceMode ?? DEFAULT_SETTINGS.defaultWorkspaceMode;
+  if (Object.hasOwn(raw, 'executionRoot')) {
+    errors.push({ field: 'executionRoot', message: 'Only the runner may select an execution directory.' });
+  }
+  if (workspaceMode === 'worktree' && writeScopes.some(scope => isDeniedReadPath(scope, extraDenyReadGlobs))) {
+    errors.push({ field: 'writeScopes', message: 'Denied paths cannot be checked out for writing.' });
+  }
   if (!SUPPORTED_WORKSPACE_MODES.includes(workspaceMode)) {
     errors.push({
       field: 'workspaceMode',

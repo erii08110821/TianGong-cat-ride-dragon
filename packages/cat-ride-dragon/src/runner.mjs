@@ -39,6 +39,9 @@ import {
 } from './lock.mjs';
 import { applyUnifiedDiff, extractUnifiedDiff, validatePatchPaths } from './patch.mjs';
 import {
+  createWorktree, inspectWorktree, recordWorktreeRound, removeWorktree, roundChanges, worktreeFailure, worktreeOwner,
+} from './worktree.mjs';
+import {
   atomicWriteFileSync,
   atomicWriteJsonSync,
   defaultWorkspaceKey,
@@ -256,6 +259,161 @@ function makeStaleRecoverHandler(dataDir, wsHash, nowIso) {
   };
 }
 
+function needsHuman(reason) {
+  return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason };
+}
+
+function checkoutFailed(error, state, dataDir, runDir, d) {
+  const result = worktreeFailure(error);
+  state.state = RUN_STATES.FAILED;
+  state.reason = result.reason;
+  state.updatedAt = new Date(d.now()).toISOString();
+  persistStateAndIndex(dataDir, state, result.message);
+  appendAuditEvent(runDir, { type: 'worktree_failed', reason: state.reason });
+  return { ...result, runId: state.runId, state: state.state };
+}
+
+function isolated(state, contract) {
+  return state.workspaceMode === 'worktree' || contract?.workspaceMode === 'worktree' || Boolean(state.baseCommit);
+}
+
+function worktreeContext(dataDir, found, contract, policy, d) {
+  const { state, wsHash, runDir } = found;
+  return {
+    dataDir, state, wsHash, runDir, runId: state.runId, contract,
+    gitBin: d.gitBin || resolveGitBinary({ env: d.env, platform: d.platform }).command,
+    globs: policy.extraDenyReadGlobs,
+  };
+}
+
+function lifecycleLock(dataDir, wsHash, runId, d) {
+  const nowMs = d.now();
+  return acquireLock({
+    dataDir, wsHash, runId, nowMs, lifecycle: true,
+    isAlive: d.isProcessAlive, getStartTime: d.getProcessStartTime,
+    killTree: d.killProcessTree, onRecover: makeStaleRecoverHandler(dataDir, wsHash, new Date(nowMs).toISOString()),
+  });
+}
+
+// Serialize inspection and disposal with dispatch/resume. A lock holder can
+// change during async policy resolution: always reread state under the lock.
+async function withWorktree(dataDir, runId, found, d, operation) {
+  const { wsHash, runDir } = found;
+  const lock = lifecycleLock(dataDir, wsHash, runId, d);
+  if (!lock.ok) return needsHuman('lock_conflict');
+  try {
+    const state = readRunState(dataDir, wsHash, runId);
+    const contract = readRunContract(runDir);
+    if (state?.runId !== runId || state.wsHash !== wsHash || state.workspaceMode !== 'worktree'
+        || contract?.workspaceMode !== 'worktree' || contract.runId !== runId
+        || state.workspace !== contract.workspace || d.workspaceKey(contract.workspace) !== wsHash) {
+      return needsHuman('worktree_binding_mismatch');
+    }
+    const { policy } = normalizePolicy(await d.resolveEffectivePolicy({ workspace: contract.workspace, dataDir }));
+    const ctx = worktreeContext(dataDir, { state, wsHash, runDir }, contract, policy, d);
+    return await operation(ctx, policy);
+  } catch (error) {
+    return worktreeFailure(error);
+  } finally {
+    releaseLock(lock.lockPath, { runId });
+  }
+}
+
+function cleanupCheckout(ctx, d) {
+  const { state, runId, dataDir, runDir } = ctx;
+  if (![RUN_STATES.APPROVED, RUN_STATES.ROLLED_BACK].includes(state.state)) return needsHuman('worktree_not_terminal');
+  if (state.cleanupStatus === 'cleaned') {
+    return { ok: true, exitCode: EXIT_CODES.OK, runId, state: state.state, cleanupStatus: 'cleaned' };
+  }
+  try {
+    removeWorktree(ctx);
+    state.cleanupStatus = 'cleaned';
+    state.cleanupReason = '';
+  } catch (error) {
+    state.cleanupStatus = 'pending';
+    state.cleanupReason = worktreeFailure(error).reason;
+  }
+  state.updatedAt = new Date(d.now()).toISOString();
+  persistStateAndIndex(dataDir, state);
+  appendAuditEvent(runDir, { type: 'worktree_cleanup', status: state.cleanupStatus, reason: state.cleanupReason });
+  return {
+    ...(state.cleanupReason ? needsHuman(state.cleanupReason) : { ok: true, exitCode: EXIT_CODES.OK }),
+    runId, state: state.state, cleanupStatus: state.cleanupStatus,
+  };
+}
+
+async function discardCheckout(ctx, policy, d, opts) {
+  const { state, dataDir, runDir, runId } = ctx;
+  if (TERMINAL_STATES.includes(state.state)) return needsHuman('already_terminal');
+  if (state.applied || state.state === RUN_STATES.APPLIED) return needsHuman('worktree_writeback_required');
+  if (opts.round != null) {
+    if (opts.round !== state.currentRound || state.state !== RUN_STATES.SCOPE_VIOLATION || opts.terminate) {
+      return needsHuman('worktree_whole_rollback_required');
+    }
+    const scan = inspectWorktree(ctx);
+    const receipt = readRoundReceipt(runDir, opts.round);
+    if (scan.busy || !receipt?.changes?.length || scan.changes.some(c => c.staged)
+        || receipt.changes.some(c => c.protectedOrSensitive)) return needsHuman('worktree_whole_rollback_required');
+    const rb = rollbackRound({
+      workspace: scan.root, isGit: true, hasHead: true, gitBin: ctx.gitBin, changes: receipt.changes,
+      baselineDir: getBaselineDir(dataDir, ctx.wsHash, runId, opts.round), limits: d.limits, platform: d.platform,
+    });
+    if (!rb.ok) return rb;
+    const restored = inspectWorktree(ctx, { afterRun: true });
+    if (restored.fingerprint !== receipt.beforeFingerprint) return needsHuman('worktree_restore_mismatch');
+    state.worktreeFingerprint = restored.fingerprint;
+    const reverted = getRevertedSet(state);
+    reverted.add(opts.round);
+    state.revertedRounds = [...reverted];
+    state.activeBaseRound = computeNextActiveBaseRound(getActiveBaseRound(state), reverted);
+    state.state = RUN_STATES.SCOPE_REVERTED;
+    state.reason = 'scope_reverted';
+    state.updatedAt = new Date(d.now()).toISOString();
+    persistStateAndIndex(dataDir, state);
+    appendAuditEvent(runDir, { type: 'scope_reverted', round: opts.round });
+    return { ...rb, runId, state: state.state };
+  }
+  // Before integration, abandoning the complete run never restores files to
+  // the source. Persist the terminal decision before attempting disposal.
+  state.state = RUN_STATES.ROLLED_BACK;
+  state.reason = 'worktree_discarded';
+  state.cleanupStatus = 'pending';
+  state.updatedAt = new Date(d.now()).toISOString();
+  persistStateAndIndex(dataDir, state);
+  appendAuditEvent(runDir, { type: 'rolled_back', reason: state.reason });
+  const result = cleanupCheckout(ctx, d);
+  const warnings = [];
+  const threadDeleted = result.ok && await maybeDeleteThreadOnClose(state, policy, getAdapter(d), d, runDir, warnings);
+  if (threadDeleted) persistStateAndIndex(dataDir, state);
+  return { ...result, warnings, threadDeleted, restored: [], removed: [], partialFiles: [], conflicts: [] };
+}
+
+async function auditCheckout(ctx, opts, d) {
+  if (opts.cleanup) return cleanupCheckout(ctx, d);
+  const { state, runId, runDir } = ctx;
+  const round = opts.round ?? state.currentRound;
+  const receipt = readRoundReceipt(runDir, round);
+  if (round !== state.currentRound || state.cleanupStatus === 'cleaned') {
+    if (opts.hygiene || !receipt) return needsHuman('worktree_round_unavailable');
+    return { ok: true, exitCode: EXIT_CODES.OK, runId, round, state: state.state, historical: true,
+      changedFiles: receipt.changedFiles, scopeViolations: receipt.scopeViolations, diffStat: receipt.diffStat };
+  }
+  const scan = inspectWorktree(ctx, { afterRun: true });
+  const changedFiles = scan.changes.map(c => c.path);
+  const violations = [...(receipt?.scopeViolations || [])];
+  const unexpected = scan.fingerprint !== state.worktreeFingerprint;
+  if (unexpected) violations.push({ path: '*', reason: 'worktree_unexpected_changes' });
+  const hygiene = opts.hygiene
+    ? await d.hygieneAudit({ workspace: scan.root, files: changedFiles, dataDir: ctx.dataDir }) : null;
+  // Never replace the trusted round receipt or its cleanup fingerprint on audit.
+  return {
+    ok: !violations.length, exitCode: violations.length ? EXIT_CODES.WARNING : EXIT_CODES.OK,
+    runId, round, state: state.state, changedFiles, changes: scan.changes, scopeViolations: violations,
+    diffStat: receipt?.diffStat, commandReceipts: receipt?.commandReceipts || [], hygiene,
+    ...(unexpected ? { reason: 'worktree_unexpected_changes' } : {}),
+  };
+}
+
 function buildRoundPrompt({ contract, verdict, round, redact }) {
   const sections = [
     `# Task Contract (Round ${round}/${contract.maxRounds})`,
@@ -270,6 +428,9 @@ function buildRoundPrompt({ contract, verdict, round, redact }) {
 
   if (contract.readOnlyScopes.length > 0) {
     sections.push('', '## Read-Only Scopes', ...contract.readOnlyScopes.map((s) => `- ${s}`));
+  }
+  if (contract.workspaceMode === 'worktree') {
+    sections.push('', 'Work only in this detached checkout. Do not commit or change Git metadata. Report missing dependencies without copying from the source.');
   }
   if (contract.contextFiles.length > 0) {
     sections.push('', '## Context Files', ...contract.contextFiles.map((s) => `- ${s}`));
@@ -597,15 +758,19 @@ async function executeRound({
   mode,
   verdict,
   lockPath,
+  checkout,
   d,
 }) {
   const gitBin = d.gitBin || resolveGitBinary({ env: d.env, platform: d.platform }).command;
-  const gitInfo = isGitWorkspace(contract.workspace, { gitBin });
+  const executionRoot = checkout?.root ?? contract.workspace;
+  if ((contract.workspaceMode === 'worktree') !== Boolean(checkout)) return needsHuman('worktree_binding_mismatch');
+  const gitInfo = isGitWorkspace(executionRoot, { gitBin });
+  if (checkout && (!gitInfo.isGit || !gitInfo.hasHead || gitInfo.prefix)) return needsHuman('worktree_not_git');
   const baselineDir = getBaselineDir(dataDir, wsHash, state.runId, round);
 
   // Step 1: Capture baseline snapshot (skip file copy backups during read-only patch-only round).
   const baseRes = captureBaseline({
-    workspace: contract.workspace,
+    workspace: executionRoot,
     baselineDir,
     writeScopes: contract.writeScopes,
     extraDenyReadGlobs: policy.extraDenyReadGlobs,
@@ -633,6 +798,7 @@ async function executeRound({
     };
   }
 
+  const beforeCheckout = checkout && inspectWorktree(checkout.ctx, { resume: true });
   writeRoundBaseline(runDir, round, baseRes.baseline);
   state.currentRound = round;
   state.state = RUN_STATES.SNAPSHOTTED;
@@ -673,15 +839,15 @@ async function executeRound({
   const adapterOpts = {
     codexPath: policy.codexPath,
     proxyMode: policy.proxyMode,
-    env: d.env,
+    env: checkout ? Object.fromEntries(Object.entries(d.env).filter(([key]) => !/^GIT_/i.test(key))) : d.env,
     codexHome: d.codexHome,
     homeDir: d.homeDir,
     platform: d.platform,
-    workspace: contract.workspace,
+    workspace: executionRoot,
     isGitRepo: gitInfo.isGit,
     workspaceMode: contract.workspaceMode,
     sandbox: contract.sandbox,
-    disableCodexMcp: policy.disableCodexMcp,
+    disableCodexMcp: checkout ? true : policy.disableCodexMcp,
     outputSchemaPath,
     outputLastMessagePath,
     eventsPath,
@@ -698,9 +864,13 @@ async function executeRound({
     },
   };
 
-  const runRes = mode === 'resume'
-    ? await adapter.resume(adapterOpts)
-    : await adapter.exec(adapterOpts);
+  let runRes;
+  try {
+    runRes = mode === 'resume' ? await adapter.resume(adapterOpts) : await adapter.exec(adapterOpts);
+  } catch (error) {
+    if (!checkout) throw error;
+    runRes = { spawnError: 'Isolated executor disconnected', exitCode: null };
+  }
 
   const cancelFlagPath = join(runDir, 'cancel.flag');
   let cancelFlagged = false;
@@ -789,6 +959,7 @@ async function executeRound({
   }
 
   // Step 4: Scan workspace after execution (even on cancel/timeout so rollback knows residual changes).
+  const beforeFingerprint = state.worktreeFingerprint;
   let diff = {
     changes: [],
     changedFiles: [],
@@ -796,8 +967,9 @@ async function executeRound({
     diffStat: { filesChanged: 0, added: 0, modified: 0, deleted: 0, insertions: 0, deletions: 0, totalLines: 0 },
   };
   try {
+    const scan = checkout && inspectWorktree(checkout.ctx, { afterRun: true });
     const after = scanWorkspaceAfter({
-      workspace: contract.workspace,
+      workspace: executionRoot,
       baseline: baseRes.baseline,
       writeScopes: contract.writeScopes,
       extraDenyReadGlobs: policy.extraDenyReadGlobs,
@@ -806,10 +978,11 @@ async function executeRound({
       platform: d.platform,
     });
     diff = diffBaselineAndAfter({
+      checkoutChanges: checkout && roundChanges(beforeCheckout, scan),
       baseline: baseRes.baseline,
       after,
       baselineDir,
-      workspace: contract.workspace,
+      workspace: executionRoot,
       writeScopes: contract.writeScopes,
       extraDenyReadGlobs: policy.extraDenyReadGlobs,
       maxDiffFiles,
@@ -817,11 +990,12 @@ async function executeRound({
       gitBin,
       platform: d.platform,
     });
+    if (checkout) recordWorktreeRound(checkout.ctx, round, scan);
   } catch (err) {
     diff.scopeViolations.push({
       path: '*',
-      reason: 'after_scan_failed',
-      message: `After-run workspace scan failed: ${err.message}`,
+      reason: checkout ? worktreeFailure(err).reason : 'after_scan_failed',
+      message: checkout ? 'Isolated checkout could not be verified.' : `After-run workspace scan failed: ${err.message}`,
     });
   }
 
@@ -836,6 +1010,7 @@ async function executeRound({
     latestByCmd.set(cr.command.trim(), cr);
   }
   const latestFailed = [...latestByCmd.values()].some((cr) => !cr.ok);
+  const missingVerification = checkout && contract.verifyCommands.some(cmd => !latestByCmd.has(applyRedact(d.redact, cmd).trim()));
   const claimedCommands = Array.isArray(lastMessageJson?.commandsRun) ? lastMessageJson.commandsRun : [];
   let commandReceiptDiscrepancy = false;
   if (latestFailed && (lastMessageJson?.status === 'completed' || (claimedCommands.length > 0 && claimedCommands.every((c) => c.exitCode === 0)))) {
@@ -969,10 +1144,10 @@ async function executeRound({
       receiptStatus = 'failed';
       reason = 'reported_failed';
       exitCode = EXIT_CODES.ERROR;
-    } else if (commandReceiptDiscrepancy || latestFailed || reportedStatus === 'partial') {
+    } else if (commandReceiptDiscrepancy || latestFailed || missingVerification || reportedStatus === 'partial') {
       nextState = RUN_STATES.IN_REVIEW;
       receiptStatus = 'partial';
-      reason = commandReceiptDiscrepancy ? 'command_receipt_discrepancy' : '';
+      reason = commandReceiptDiscrepancy ? 'command_receipt_discrepancy' : missingVerification ? 'verification_missing' : '';
       exitCode = EXIT_CODES.WARNING;
     } else {
       nextState = RUN_STATES.IN_REVIEW;
@@ -984,6 +1159,7 @@ async function executeRound({
   const redactedSummary = applyRedact(d.redact, fallbackSummary);
   const fullReceipt = {
     runId: state.runId,
+    ...(checkout ? { beforeFingerprint, outsideDirty: state.outsideDirty } : {}),
     round,
     mode,
     threadId: state.threadId || '',
@@ -1066,6 +1242,7 @@ async function executeRound({
     reason,
     threadId: state.threadId || '',
     receipt: compactReceipt,
+    ...(state.outsideDirty ? { warnings: ['Uncommitted source changes outside the task are not present in the detached checkout.'] } : {}),
     fullReceiptPath: join(runDir, `round-${round}-receipt.json`),
     artifactsDir: runDir,
     resolvedModel: { model, reasoningEffort, serviceTier },
@@ -1280,7 +1457,6 @@ export async function dispatchRun(opts = {}, deps) {
   }
 
   const runDir = getRunDir(dataDir, wsHash, contract.runId);
-  mkdirSync(runDir, { recursive: true });
 
   const state = {
     schemaVersion: 1,
@@ -1313,8 +1489,27 @@ export async function dispatchRun(opts = {}, deps) {
     rounds: [],
   };
 
+  let checkout;
   try {
-    writeRunContract(runDir, redactContractForDisk(contract, d.redact));
+    if (worktreeOwner(dataDir, wsHash)) return needsHuman('worktree_pending');
+    if (existsSync(runDir)) return needsHuman('run_already_exists');
+    const stored = redactContractForDisk(contract, d.redact);
+    if (contract.workspaceMode === 'worktree') {
+      const ctx = worktreeContext(dataDir, { state, wsHash, runDir }, stored, policy, d);
+      try {
+        const created = createWorktree(ctx);
+        checkout = { ctx, root: created.root };
+        state.baseCommit = created.baseCommit;
+        state.worktreeFingerprint = created.fingerprint;
+        state.outsideDirty = created.outsideDirty;
+        state.cleanupStatus = 'retained';
+      } catch (error) {
+        if (worktreeOwner(dataDir, wsHash)?.runId !== contract.runId) return worktreeFailure(error);
+        writeRunContract(runDir, stored);
+        return checkoutFailed(error, state, dataDir, runDir, d);
+      }
+    }
+    writeRunContract(runDir, stored);
     persistStateAndIndex(dataDir, state);
     appendAuditEvent(runDir, {
       type: 'contract_frozen',
@@ -1334,6 +1529,7 @@ export async function dispatchRun(opts = {}, deps) {
       round: 1,
       mode: 'exec',
       verdict: null,
+      checkout,
       lockPath: lockRes.lockPath,
       d,
     });
@@ -1342,6 +1538,9 @@ export async function dispatchRun(opts = {}, deps) {
       result.recoveredRunId = lockRes.recoveredRun.runId;
     }
     return result;
+  } catch (error) {
+    if (!checkout) throw error;
+    return checkoutFailed(error, state, dataDir, runDir, d);
   } finally {
     releaseLock(lockRes.lockPath, { runId: contract.runId });
   }
@@ -1392,6 +1591,9 @@ export async function resumeRun(opts = {}, deps) {
     onRecover: makeStaleRecoverHandler(dataDir, wsHash, nowIso),
   });
   const freshState = readRunState(dataDir, wsHash, runId) || state;
+  if (isolated(freshState, contract) && freshState.reason === 'stale_lock_recovered') {
+    return needsHuman('worktree_reconciliation_required');
+  }
 
   if (freshState.state === RUN_STATES.SCOPE_VIOLATION) {
     return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'must_rollback_first', message: 'Roll back the violating round before resuming.' };
@@ -1463,7 +1665,25 @@ export async function resumeRun(opts = {}, deps) {
     return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'lock_conflict', activeLock: lockRes.activeLock };
   }
 
+  let checkout;
   try {
+    const owner = worktreeOwner(dataDir, wsHash);
+    if (isolated(freshState, contract) || owner?.runId === runId) {
+      if (contract.workspaceMode !== 'worktree' || freshState.workspaceMode !== 'worktree'
+          || freshState.runId !== runId || freshState.wsHash !== wsHash || owner?.runId !== runId) {
+        return needsHuman('worktree_binding_mismatch');
+      }
+      if (!isTrustedEntry(dataDir, wsHash)) return needsHuman('workspace_untrusted');
+      const current = readRunState(dataDir, wsHash, runId);
+      if (!current || current.state !== freshState.state || current.currentRound !== freshState.currentRound
+          || current.worktreeFingerprint !== freshState.worktreeFingerprint
+          || JSON.stringify(readRunContract(runDir)) !== JSON.stringify(contract)) return needsHuman('worktree_run_changed');
+      const ctx = worktreeContext(dataDir, { ...found, state: freshState }, contract, policy, d);
+      const { root } = inspectWorktree(ctx, { resume: true });
+      checkout = { ctx, root };
+    } else if (owner) {
+      return needsHuman('worktree_pending');
+    }
     writeVerdict(runDir, freshState.currentRound, verdict);
     freshState.state = RUN_STATES.REVISION_REQUESTED;
     freshState.updatedAt = nowIso;
@@ -1479,12 +1699,17 @@ export async function resumeRun(opts = {}, deps) {
       whitelist,
       round: freshState.currentRound + 1,
       mode: useFresh ? 'exec' : 'resume',
+      checkout,
       verdict,
       lockPath: lockRes.lockPath,
       d,
     });
     res.usedFresh = useFresh;
     return res;
+  } catch (error) {
+    if (checkout) return checkoutFailed(error, freshState, dataDir, runDir, d);
+    if (isolated(freshState, contract)) return worktreeFailure(error);
+    throw error;
   } finally {
     releaseLock(lockRes.lockPath, { runId });
   }
@@ -1503,6 +1728,7 @@ export async function applyPatchRun(opts = {}, deps) {
   }
 
   const { state, wsHash, runDir } = found;
+  if (isolated(state, readRunContract(runDir))) return needsHuman('worktree_writeback_unavailable');
   if (state.state !== RUN_STATES.PATCH_READY) {
     return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_state', state: state.state };
   }
@@ -1543,6 +1769,7 @@ export async function applyPatchRun(opts = {}, deps) {
   }
 
   try {
+    if (worktreeOwner(dataDir, wsHash)) return needsHuman('worktree_pending');
     const gitBin = d.gitBin || resolveGitBinary({ env: d.env, platform: d.platform }).command;
     const baselineDir = getBaselineDir(dataDir, wsHash, runId, targetRound);
     if (existsSync(baselineDir)) {
@@ -1709,6 +1936,10 @@ export async function auditRun(opts = {}, deps) {
   }
 
   const { wsHash, runDir } = found;
+  if (isolated(found.state, readRunContract(runDir))) {
+    return withWorktree(dataDir, runId, found, d, ctx => auditCheckout(ctx, opts, d));
+  }
+  if (opts.cleanup) return needsHuman('not_a_worktree_run');
   const nowMs = d.now();
   const nowIso = new Date(nowMs).toISOString();
   checkAndRecoverStaleLock({
@@ -1813,6 +2044,7 @@ export async function approveRun(opts = {}, deps) {
   }
 
   const { state, runDir } = found;
+  if (isolated(state, readRunContract(runDir))) return needsHuman('worktree_writeback_required');
   if (state.state === RUN_STATES.PATCH_READY) {
     return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'patch_not_applied', message: 'Apply and verify the patch before approving.' };
   }
@@ -2025,12 +2257,28 @@ export function escalateRun(opts = {}, deps) {
   if (!found) {
     return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'run_not_found', message: `Run not found: ${runId}` };
   }
-  const { state, runDir } = found;
+  const lock = lifecycleLock(dataDir, found.wsHash, runId, d);
+  if (!lock.ok) return needsHuman('lock_conflict');
+  try {
+    const state = readRunState(dataDir, found.wsHash, runId);
+    if (!state) return needsHuman('run_not_found');
+    return recordEscalation(dataDir, found.runDir, state, reason, d);
+  } finally {
+    releaseLock(lock.lockPath, { runId });
+  }
+}
+
+function recordEscalation(dataDir, runDir, state, reason, d) {
+  const { runId } = state;
   if (TERMINAL_STATES.includes(state.state)) {
     return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'already_terminal', state: state.state };
   }
   const nowIso = new Date(d.now()).toISOString();
   state.state = RUN_STATES.ESCALATED;
+  if (isolated(state)) {
+    state.cleanupStatus = 'retained';
+    state.cleanupReason = 'manual_disposition_required';
+  }
   state.reason = applyRedact(d.redact, reason || 'escalated_by_user');
   state.escalatedAt = nowIso;
   state.updatedAt = nowIso;
@@ -2044,7 +2292,7 @@ export function escalateRun(opts = {}, deps) {
  * Transitions SCOPE_VIOLATION -> SCOPE_REVERTED when rolling back currentRound with < 2 consecutive violations.
  */
 export async function rollbackRun(opts = {}, deps) {
-  const { dataDir, runId, round, force = false, terminate = false } = opts || {};
+  const { dataDir, runId } = opts || {};
   const d = mergeDeps(deps);
   const found = findRunById(dataDir, runId);
   if (!found) {
@@ -2052,17 +2300,24 @@ export async function rollbackRun(opts = {}, deps) {
   }
 
   const { wsHash, runDir } = found;
+  if (isolated(found.state, readRunContract(runDir))) {
+    return withWorktree(dataDir, runId, found, d, (ctx, policy) => discardCheckout(ctx, policy, d, opts));
+  }
+  const lock = lifecycleLock(dataDir, wsHash, runId, d);
+  if (!lock.ok) return needsHuman('lock_conflict');
+  try {
+    if (worktreeOwner(dataDir, wsHash)) return needsHuman('worktree_pending');
+    return await rollbackSource(opts, found, d);
+  } finally {
+    releaseLock(lock.lockPath, { runId });
+  }
+}
+
+async function rollbackSource(opts, found, d) {
+  const { dataDir, runId, round, force = false, terminate = false } = opts;
+  const { wsHash, runDir } = found;
   const nowMs = d.now();
   const nowIso = new Date(nowMs).toISOString();
-  checkAndRecoverStaleLock({
-    dataDir,
-    wsHash,
-    nowMs,
-    isAlive: d.isProcessAlive,
-    getStartTime: d.getProcessStartTime,
-    killTree: d.killProcessTree,
-    onRecover: makeStaleRecoverHandler(dataDir, wsHash, nowIso),
-  });
 
   const state = readRunState(dataDir, wsHash, runId) || found.state;
   if (state.state === RUN_STATES.RUNNING) {
@@ -2279,6 +2534,7 @@ export async function cancelRun(opts = {}, deps) {
 
   const lockPath = getLockPath(dataDir, wsHash);
   const existingLock = readLock(lockPath);
+  if (existingLock?.lifecycle) return needsHuman('lifecycle_in_progress');
   const targetRunId = runId || existingLock?.runId || '';
   if (!found && targetRunId) {
     found = findRunById(dataDir, targetRunId, wsHash);

@@ -1,8 +1,8 @@
-// M2-A: node test/helpers/m2-acceptance-runner.mjs --gate baseline [--fork <local bare repo>]
+// node test/helpers/m2-acceptance-runner.mjs --gate baseline|worktree [--fork <local bare repo>]
 // No network or real Codex sessions. A missing fork is never counted as external evidence.
 import './isolate-tiangong-home.mjs';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,13 +11,21 @@ import { git, sha256, verifyM1Replay } from './m2-replay.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const { values } = parseArgs({ options: { gate: { type: 'string' }, fork: { type: 'string' } } });
-if (values.gate !== 'baseline') throw new Error('M2-A supports --gate baseline only');
-const files = [
+const worktree = values.gate === 'worktree';
+if (!worktree && values.gate !== 'baseline') throw new Error('Expected --gate baseline or --gate worktree');
+if (worktree && values.fork) throw new Error('--fork applies to baseline only');
+const files = worktree ? ['test/cat-ride-dragon-worktree.test.mjs'] : [
   'cat-ride-dragon-foundation', 'cat-ride-dragon-core', 'cat-ride-dragon-guards', 'cat-ride-dragon-ui',
   'cat-ride-dragon-m2a', 'blueprint', 'blueprint-evidence', 'updater',
 ].map(name => 'test/' + name + '.test.mjs');
 
-const checks = [
+const checks = worktree ? [
+  ['execution', 'G1 isolation:'],
+  ['preflight', 'G1 preflight:', 'G1 inputs:', 'G1 checkout screening:'],
+  ['locks', 'G1 occupancy:', 'G1 checks:'],
+  ['recovery', 'G1 cancellation:', 'G1 failures:', 'G1 scope:'],
+  ['cleanup-safety', 'G1 deltas:', 'G1 ownership:'],
+] : [
   ['01-context', 'BUILTIN_DENY_READ_GLOBS has', 'TaskContract rejects traversal'],
   ['02-protected-paths', 'TaskContract rejects traversal'],
   ['03-policy', 'project-policy: 原有 10 键', 'M2-A private policy'],
@@ -59,8 +67,8 @@ const report = {
 };
 const out = join(root, 'coverage', 'm2-reports');
 mkdirSync(out, { recursive: true });
-const scratch = mkdtempSync(join(tmpdir(), 'tg-m2-baseline-'));
-try {
+const scratch = mkdtempSync(join(tmpdir(), 'tg-m2-' + values.gate + '-'));
+function verifyReplay() {
   const replay = verifyM1Replay(root, join(root, 'coverage', 'm2-replay'), values.fork);
   report.replay = {
     manifest: relative(root, join(replay.dir, 'manifest.json')), sha256: replay.sha256,
@@ -71,6 +79,10 @@ try {
     record('replay-' + name, replay.steps.map((step, i) => [step.commit, run.trees[i] === step.tree]));
   }
 
+}
+
+try {
+  if (!worktree) verifyReplay();
   const result = spawnSync(process.execPath, [
     '--import', './test/helpers/isolate-tiangong-home.mjs', '--test', '--test-reporter=tap', ...files,
   ], {
@@ -82,6 +94,7 @@ try {
   });
   if (result.error) throw result.error;
   const tap = result.stdout;
+  if (worktree) report.fixturesRemoved = (tap.match(/# G1 fixture removed/g) || []).length;
   const count = key => Number(tap.match(new RegExp('^# ' + key + ' (\\d+)$', 'm'))?.[1]);
   const tests = Object.fromEntries(['tests', 'pass', 'fail', 'cancelled', 'skipped', 'todo'].map(key => [key, count(key)]));
   report.tests = { ...tests, files, exitCode: result.status, tapSha256: sha256(tap) };
@@ -101,6 +114,7 @@ try {
 } catch (error) {
   report.failure = String(error.message).split('\n')[0];
 } finally {
+  const remaining = readdirSync(scratch).filter(name => name.startsWith('tg-G1 ')).length;
   try {
     rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
   } catch {
@@ -108,12 +122,14 @@ try {
   }
   const copies = [report.replay?.local, report.replay?.fork].filter(Boolean);
   report.cleanup = { copies: copies.length, removed: copies.filter(c => c.cleaned).length, scratchRemoved: !existsSync(scratch) };
-  record('cleanup', [['copies', copies.length > 0 && copies.every(c => c.cleaned)], ['scratch', report.cleanup.scratchRemoved]]);
+  if (worktree) report.cleanup.remainingFixtures = remaining;
+  record('cleanup', [worktree ? ['worktree-fixtures', remaining === 0 && report.fixturesRemoved >= report.tests?.tests]
+    : ['copies', copies.length > 0 && copies.every(c => c.cleaned)], ['scratch', report.cleanup.scratchRemoved]]);
   const failed = report.cases.filter(c => c.status !== 'passed');
   report.status = !report.failure && !failed.length ? 'passed' : 'failed';
   report.completedAt = Date.now();
   const json = JSON.stringify(report, null, 2) + '\n';
-  const path = join(out, 'm2-baseline.json');
+  const path = join(out, 'm2-' + values.gate + '.json');
   writeFileSync(path, json);
   console.log(JSON.stringify({ status: report.status, tests: report.tests?.tests, cases: report.cases.length,
     failed, failure: report.failure, path, sha256: sha256(json) }));

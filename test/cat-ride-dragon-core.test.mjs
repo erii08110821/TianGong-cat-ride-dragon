@@ -815,7 +815,10 @@ describe('snapshot independent copy, .gitignore .env monitoring, and strict two-
       });
       assert.equal(baseRes.ok, true);
       assert.equal(baseRes.baseline.monitored['.env'].exists, true);
-      assert.ok(baseRes.baseline.monitored['.env'].sha256);
+      assert.equal(baseRes.baseline.monitored['.env'].metadataOnly, true);
+      assert.equal(baseRes.baseline.monitored['.env'].sha256, null);
+      assert.equal(baseRes.baseline.monitored['.git/config'].sha256, null);
+      assert.ok(baseRes.baseline.monitored['.gitignore'].sha256);
       assert.equal(JSON.stringify(baseRes.baseline).includes('SECRET=1'), false, 'Never store secret file contents');
 
       // Tamper .env and also overwrite pre-existing dirty outside.txt and in-scope src/a.js
@@ -827,6 +830,8 @@ describe('snapshot independent copy, .gitignore .env monitoring, and strict two-
       const diff = diffBaselineAndAfter({ baseline: baseRes.baseline, after, baselineDir, workspace: ws, writeScopes: ['src/**'], gitBin: GIT_BIN });
       const violationPaths = diff.scopeViolations.map((v) => v.path);
       assert.ok(violationPaths.includes('.env'));
+      assert.equal(after.monitored['.env'].metadataOnly, true);
+      assert.equal(diff.changes.find(ch => ch.path === '.env').afterHash, null);
       assert.ok(violationPaths.includes('outside.txt'));
 
       const rb = rollbackRound({

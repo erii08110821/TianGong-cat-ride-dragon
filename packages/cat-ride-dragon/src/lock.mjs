@@ -205,6 +205,7 @@ export function acquireLock(opts = {}) {
   const startTime = runnerStartTime !== undefined ? runnerStartTime : getStartTime(runnerPid);
   const record = {
     runId,
+    ...(opts.lifecycle ? { lifecycle: true } : {}),
     conversationId: String(conversationId || ''),
     runnerPid,
     runnerStartTime: startTime,
@@ -311,6 +312,7 @@ export async function cancelActiveRun(opts = {}) {
   if (!lock) {
     return { ok: false, reason: 'no_active_lock' };
   }
+  if (lock.lifecycle) return { ok: false, reason: 'lifecycle_in_progress' };
   if (runId && lock.runId !== runId) {
     return { ok: false, reason: 'run_mismatch', activeRunId: lock.runId };
   }
