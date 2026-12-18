@@ -46,6 +46,7 @@ export function verifyChild(raw, { id, sha, startedAt, completedAt, revision }) 
   verifyCounts(child.tests);
   check(child.cleanup?.scratchRemoved === true, 'child cleanup');
   if (id === 'G0') {
+    check(child.buildExitCode === 0, 'G0 build');
     check(child.replay?.local?.cleaned && child.replay.local.trees.length === 3 &&
       child.cleanup.copies === 1 && child.cleanup.removed === 1, 'M1 replay');
     for (let i = 1; i <= 12; i++) {

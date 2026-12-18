@@ -140,7 +140,8 @@ function verifyReplay() {
 
 function runGateTests() {
   if (!fixtureGate) verifyReplay();
-  if (distribution) {
+  // G0 updater fixtures collect the distribution, including on a clean clone.
+  if (!fixtureGate || distribution) {
     const build = spawnSync(process.execPath, ['scripts/build.mjs'], {
       cwd: root, timeout: 300_000, windowsHide: true, encoding: 'utf8',
     });

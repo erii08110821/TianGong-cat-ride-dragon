@@ -32,7 +32,7 @@ node --import ./test/helpers/isolate-tiangong-home.mjs scripts/ci-audit.mjs "$(g
 
 在完整历史的干净检出运行 `node test/helpers/m2-acceptance-runner.mjs --gate regression`。保留 ZIP 初始化仓时沿用 `7596e76` 到 `f38e022` 的路径。独立 Fork 检出须先核对远端 main、标签与上游 `05cba78`，用 `git fetch --no-tags <本地重放源仓> HEAD:refs/heads/zip-source` 导入完整源历史，按序逐个重放到新分支。仅在本地保留 zip-source。G6 逐步核对父提交、文件和模式，使用对应的第三个目标提交作为 M1 基线。Windows 仍需先设置上述 Git PATH。
 
-G6 顺序复跑 G0–G5，再独立构建、全测、打包、审计并提取严格发布说明，最后执行 R1–R5 和源码检查。R5 会再次运行全量测试。请预留两轮测试时间。报告 `coverage/m2-reports/m2-regression.json` 的 `evidence` 指向本轮子报告目录。核对退出码、各项状态与候选树，尤其要检查两轮计数、产物摘要和清理结果。真实 Codex、远端流水线及宿主加载另行验收。
+G0 先为更新测试构建本轮产物。G6 顺序复跑 G0–G5，再独立构建、全测、打包、审计并提取严格发布说明，最后执行 R1–R5 和源码检查。R5 会再次运行全量测试。请预留两轮测试时间。报告 `coverage/m2-reports/m2-regression.json` 的 `evidence` 指向本轮子报告目录。核对退出码、各项状态与候选树，尤其要检查两轮计数、产物摘要和清理结果。真实 Codex、远端流水线及宿主加载另行验收。
 
 ## 真实 CLI 验收
 
