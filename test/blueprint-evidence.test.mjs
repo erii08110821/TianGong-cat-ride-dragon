@@ -37,6 +37,76 @@ test('两路作者独立复审，精确同版的单次成功覆盖三条相同�
   assert.deepEqual(proof.reviewers, ['audit']);
 });
 
+test('Swarm 新版 worker 按成员名绑定作者，角色须为宿主原文或精确的切片负责人', () => {
+  const input = sample();
+  const [coordinator, first, second] = input.members;
+  first.name = 'Author-0';
+  first.descriptor = { typeName: 'worker', role: 'Swarm Worker (Author-0)' };
+  second.descriptor = { typeName: 'worker', role: 'author-1' };
+  coordinator.receipts.push({ name: 'invoke_subagent', passed: true, created: { id: 'other', typeName: 'self', role: 'author-0' } });
+  const proof = evaluateBlueprintEvidence(input);
+  assert.ok(proof.ok, proof.message);
+  assert.deepEqual(proof.authors, ['id0', 'id1']);
+  assert.deepEqual(proof.reviewers, ['audit']);
+});
+
+test('Swarm 描述符不能凭角色冒名、跨根认领或借用其他类型', () => {
+  for (const [name, typeName, role, parent = root] of [
+    ['other', 'worker', 'author-0'],
+    ['other', 'worker', 'Swarm Worker (other)'],
+    ['author-0', 'worker', 'Swarm Worker (author-1)'],
+    ['author-0', 'worker', 'Swarm Worker (Author-0)'],
+    ['author-0', 'worker', 'AUTHOR-0'],
+    ['author-0', 'worker', ''],
+    ['author-0', 'worker', 'author-0', 'unrelated'],
+    ['author-0', 'self', 'author-0'],
+    ['author-0', 'research', 'Swarm Worker (author-0)']
+  ]) {
+    const input = sample();
+    Object.assign(input.members[1], { name, parent, descriptor: { typeName, role } });
+    assert.match(evaluateBlueprintEvidence(input).message, /实施者身份.*s0/, JSON.stringify({ name, typeName, role, parent }));
+  }
+});
+
+test('当前或接力前的主规划已创建同 ID 子代理时，不能退回 Swarm 名称匹配', () => {
+  const input = sample();
+  const [coordinator, author] = input.members;
+  author.descriptor = { typeName: 'worker', role: 'Swarm Worker (author-0)' };
+  const receipt = { name: 'invoke_subagent', passed: true, created: { id: author.id, typeName: 'self', role: author.name } };
+  coordinator.receipts.push(receipt);
+  assert.match(evaluateBlueprintEvidence(input).message, /实施者身份.*s0/);
+  coordinator.receipts.pop();
+  const previousId = createHash('sha256').update(JSON.stringify('previous')).digest('hex');
+  input.previousRoots = ['previous'];
+  input.members.push({ ...member(previousId, '', 'main', [receipt]), parent: '' });
+  assert.match(evaluateBlueprintEvidence(input).message, /实施者身份.*s0/);
+  author.descriptor = null;
+  assert.match(evaluateBlueprintEvidence(input).message, /实施者身份.*s0/);
+});
+
+test('只读及沙箱子代理即使回执完全匹配也不能充当作者', () => {
+  for (const typeName of ['research', 'browser', 'image-generator']) {
+    const input = sample();
+    const [coordinator, author] = input.members;
+    const role = author.name;
+    author.name = typeName;
+    author.descriptor = { typeName, role };
+    coordinator.receipts.push({ name: 'invoke_subagent', passed: true, created: { id: author.id, typeName, role } });
+    assert.match(evaluateBlueprintEvidence(input).message, /实施者身份.*s0/, typeName);
+  }
+});
+
+test('Swarm 新旧宿主均不得把内置子代理或系统观察员按同名作者放行', () => {
+  for (const name of ['research', 'Browser', 'image-generator', 'self', 'monitor', 'narrator']) {
+    const input = sample();
+    input.phase.stages.build.waves[0].slices[0].owner = name;
+    input.members[1].name = name;
+    assert.match(evaluateBlueprintEvidence(input).message, /实施者身份.*s0/, name);
+    input.members[1].descriptor = { typeName: 'worker', role: `Swarm Worker (${name})` };
+    assert.match(evaluateBlueprintEvidence(input).message, /实施者身份.*s0/, name);
+  }
+});
+
 for (const [name, change] of Object.entries({
   '同一身份换名字': s => { s.members[3].id = 'id1'; },
   '冒用协调者身份': s => { s.members[3].id = rootHash; },

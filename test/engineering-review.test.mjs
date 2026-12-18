@@ -79,6 +79,22 @@ function fixture(t, { strategy = 'single' } = {}) {
     state: () => getStateKey(key, opts()), raw: () => readFileSync(getStatePath(dataDir, key), 'utf8') };
 }
 
+test('切片重放读取宿主 Swarm 描述符，绑定会话 ID 和真实写作者', t => {
+  const f = fixture(t);
+  const bp = f.current(), phase = bp.phases[0], slice = phase.stages.build.waves[0].slices[0];
+  const dir = join(f.opts().appDataDir, 'brain', 'root', '.system_generated', 'subagents');
+  mkdirSync(dir, { recursive: true });
+  const replay = (conversationId, role) => {
+    writeFileSync(join(dir, 'eng.json'), JSON.stringify({ conversationId, subagentDescriptor: { typeName: 'worker', role } }));
+    return checkSliceDelivery(bp, phase, slice, 'replay', f.opts());
+  };
+  const proof = replay('eng', 'Swarm Worker (eng)');
+  assert.ok(proof.ok, proof.message);
+  assert.equal(proof.receiptRef, f.state().receiptRef);
+  assert.match(replay('eng', 'Swarm Worker (other)').message, /未获授权成员写入/);
+  assert.match(replay('other', 'Swarm Worker (eng)').message, /证据不可读/);
+});
+
 test('已验收候选仅一处返修：无关并发不干扰，独立完整读回后还须主规划重新机检，检查点重入幂等', t => {
   const f = fixture(t);
   const reference = f.state().receiptRef;

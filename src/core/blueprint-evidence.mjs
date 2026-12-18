@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   getAntigravityRoot,
   isSwarmSystemRoleName,
+  isSwarmWorkerName,
   readConversationFamilySummaries,
   READ_ONLY_OR_SANDBOX_SUBAGENTS
 } from './antigravity-db.mjs';
@@ -481,11 +482,20 @@ function resolveMemberIdentityMatcher(members, root, previousRoots = []) {
   );
   const owns = (member, owner) => {
     if (!allowedRoots.has(member.parent)) return false;
-    if (!member.descriptor) return String(member.name || '').toLowerCase() === String(owner || '').toLowerCase() && !created.some(c => c.id === member.id);
     const matches = created.filter(c => c.id === member.id);
-    if (matches.length !== 1 || READ_ONLY_OR_SANDBOX_SUBAGENTS.has(matches[0].typeName)) return false;
-    return matches[0].role === owner && member.descriptor.role === owner &&
-      member.descriptor.typeName === matches[0].typeName && member.name === matches[0].typeName;
+    const { name, descriptor } = member;
+    // 同 ID 有直接派工回执时只认该回执，缺失描述符、重复或冲突均不能回退到 Swarm。
+    if (matches.length) {
+      const [createdAgent] = matches;
+      if (matches.length !== 1 || !descriptor || READ_ONLY_OR_SANDBOX_SUBAGENTS.has(createdAgent.typeName)) return false;
+      return createdAgent.role === owner && descriptor.role === owner &&
+        descriptor.typeName === createdAgent.typeName && name === createdAgent.typeName;
+    }
+    if (typeof name !== 'string' || name.toLowerCase() !== String(owner || '').toLowerCase()) return false;
+    if (!isSwarmWorkerName(name) || isSwarmSystemRoleName(name)) return false;
+    // 旧宿主无描述符。新版 swarm add 同时写入 worker 描述符，角色必须与成员或负责人精确对应。
+    return descriptor == null || (descriptor.typeName === 'worker' &&
+      (descriptor.role === `Swarm Worker (${name})` || descriptor.role === owner));
   };
   return { coordinator, allCoordinators, allowedRoots, allowedRootHashes, created, owns };
 }
