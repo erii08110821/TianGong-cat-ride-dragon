@@ -4,6 +4,7 @@
  * 若 CHANGELOG.md 中未找到对应版本段，则自动从近期 Git 提交记录汇总正文兜底。
  */
 
+import { FORK_REPOSITORY } from '../src/core/fork-meta.mjs';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
@@ -35,6 +36,13 @@ export function buildReleaseNotes(
   if (existsSync(changelogPath)) {
     const md = readFileSync(changelogPath, 'utf8');
     const extracted = extractChangelogSection(md, cleanVer);
+    if (strict && extracted && cleanVer === JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version) {
+      // Older upstream sections reuse the same version numbers.
+      const first = md.match(/^##[ \t]+v?(\d+\.\d+\.\d+)(?=$|[ \t（(])/m)?.[1];
+      if (first !== cleanVer || !extracted.includes(FORK_REPOSITORY) || !extracted.includes('猫猫骑龙')) {
+        throw new Error('CHANGELOG.md does not identify the current Fork release');
+      }
+    }
     if (extracted) return extracted;
   }
 

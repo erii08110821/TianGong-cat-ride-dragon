@@ -1,11 +1,13 @@
 import './helpers/isolate-tiangong-home.mjs';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fullTestSummary, runVerification } from '../scripts/lib/verification.mjs';
-import { verifyChild } from './helpers/m2-regression.mjs';
+import { verifyReleaseLock } from '../scripts/lib/release-lock.mjs';
+import { buildReleaseNotes } from '../scripts/extract-release-notes.mjs';
+import { verifyMcpServer, verifyChild } from './helpers/m2-regression.mjs';
 import { git, sha256 } from './helpers/m2-replay.mjs';
 
 test('G6 counters: require both batches and all execution groups, zero skips, matching totals and exit code', () => {
@@ -79,4 +81,36 @@ test('G6 interval: audit committed, staged, unstaged and untracked paths exactly
   assert.equal(info.scanned, 4);
   write('unknown.binary');
   assert.equal(audit().ok, false);
+});
+
+test('G6 release: reject version drift, lockfile changes, extra MCP tools and upstream namesakes', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-release-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const read = path => readFileSync(path, 'utf8');
+  const pkg = JSON.parse(read('package.json'));
+  const lock = JSON.parse(read('package-lock.json'));
+  const old = structuredClone(lock);
+  old.version = old.packages[''].version = '1.0.1';
+  assert.ok(verifyReleaseLock(pkg, lock, old));
+  assert.throws(() => verifyReleaseLock(pkg, { ...lock, version: '0.0.0' }, old), /drift/);
+  lock.packages['node_modules/zod'].version = '0.0.0';
+  assert.throws(() => verifyReleaseLock(pkg, lock, old), /graph/);
+  const server = read('src/mcp/server.mjs');
+  const previous = server.replace("'" + pkg.version + "'", "'0.1.0'");
+  const verify = src => verifyMcpServer(previous, src, '0.1.0', pkg.version);
+  assert.equal(verify(server).length, 10);
+  assert.throws(() => verify(server.replace('memory_save', 'other_tool')), /MCP/);
+  assert.throws(() => verify(server + '\n'), /source/);
+  assert.throws(() => verify(server.replace("'" + pkg.version + "'", "'9.9.9'")), /version/);
+  const notes = () => buildReleaseNotes(pkg.version, { rootDir: dir, strict: true });
+  const section = body => '## v' + pkg.version + '\n\n' + body + '\n\n';
+  const upstream = section('Upstream');
+  const fork = section('猫猫骑龙 erii08110821/TianGong-cat-ride-dragon');
+  const write = body => writeFileSync(join(dir, 'CHANGELOG.md'), body);
+  write(fork + upstream);
+  assert.doesNotMatch(notes(), /Upstream/);
+  for (const input of [upstream, upstream + fork, '## v9.9.9\n\n' + fork]) {
+    write(input);
+    assert.throws(notes, /Fork/);
+  }
 });

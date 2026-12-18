@@ -59,6 +59,16 @@ export function verifyChild(raw, { id, sha, startedAt, completedAt, revision }) 
   return child;
 }
 
+export function verifyMcpServer(previous, current, from, to) {
+  const tools = text => [...text.matchAll(/server\.registerTool\(\s*'([^']+)'/g)].map(m => m[1]);
+  const names = tools(previous);
+  check(names.length > 0 && JSON.stringify(names) === JSON.stringify(tools(current)), 'MCP tools changed');
+  const fallback = version => "export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '" + version + "';";
+  check(previous.split(fallback(from)).length === 2 &&
+    current === previous.replace(fallback(from), fallback(to)), 'unexpected MCP source or version');
+  return names;
+}
+
 export function verifySource(root) {
   const baseCommit = verifiedHistory(root).m1;
   const read = p => readFileSync(join(root, p));
@@ -94,8 +104,12 @@ export function verifySource(root) {
   }
 
   const paths = ['rules/AGENTS.md', 'src/mcp', 'mcp_config.json'];
-  check(!git(root, 'diff', '--name-only', baseCommit, '--', ...paths) &&
+  const server = 'src/mcp/server.mjs';
+  const changed = git(root, 'diff', '--name-only', baseCommit, '--', ...paths).split('\n').filter(Boolean);
+  check(changed.every(path => path === server) && !git(root, 'diff', '--summary', baseCommit, '--', ...paths) &&
     !git(root, 'ls-files', '--others', '--exclude-standard', '--', ...paths), 'rules or MCP changed');
+  const mcpTools = verifyMcpServer(git(root, 'show', baseCommit + ':' + server) + '\n',
+    read(server).toString(), base.version, manifest.version);
   const skills = list => list.filter(p => /^skills\/[^/]+\/SKILL\.md$/.test(p)).sort();
   const baseline = skills(git(root, 'ls-tree', '--name-only', '-r', baseCommit, 'skills').split('\n'));
   check(JSON.stringify(skills(names)) === JSON.stringify(baseline), 'skill inventory');
@@ -105,7 +119,7 @@ export function verifySource(root) {
     check(current && current === header(git(root, 'show', baseCommit + ':' + path)), 'skill header');
   }
   return { utf8Files: text.length, rulesBytes, installerBom: true, installShLf: true, skills: baseline.length,
-    runtimeModules: entries.length, externalRuntimeImports: 0, reverseCoreImports: 0, newMcpTools: 0 };
+    runtimeModules: entries.length, externalRuntimeImports: 0, reverseCoreImports: 0, mcpTools, newMcpTools: 0 };
 }
 
 export function runRegression({ root, out, scratch, report, revision, record }) {

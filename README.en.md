@@ -12,11 +12,11 @@ Use Node.js 22.13 or newer. The fork shares the `tiangong` plugin ID and directo
 
 > Download tiangong-v*.zip from https://github.com/erii08110821/TianGong-cat-ride-dragon/releases/latest, verify the source and version, wait for backup confirmation before replacing an existing installation, and put the contents of the tiangong-v*/ folder in ~/.gemini/config/plugins/tiangong/ while preserving user data and other plugins. Stop if the asset is missing.
 
-For manual installation, follow the same layout. Place `plugin.json` directly in `tiangong/`. Refresh Antigravity and check the fork and version in the About panel. No compilation or `node_modules` is required. Idle auto-install is off by default. The `.bundle.gz.sha256` digest covers the update `.bundle.gz` only. If no release is available, use the [isolated source checks](CONTRIBUTING.md).
+For manual installation, follow the same layout. Place `plugin.json` directly in `tiangong/`. Refresh Antigravity and check the fork and version in the About panel. No compilation or `node_modules` is required. By default, the plugin checks for updates at startup. Idle auto-install is off by default. The `.bundle.gz.sha256` digest covers the update `.bundle.gz` only. If no release is available, use the [isolated source checks](CONTRIBUTING.md).
 
 ## First task
 
-1. Install Git and the official Codex CLI. Sign in locally. Run Doctor in Settings › Agent Guards and Orchestration. Enable Cat Ride Dragon only after reviewing what code and context the model will receive. From the plugin root, grant trust for the exact project with `node dist/catdragon-cli.mjs trust --workspace "<repo>" --json`. Append `--revoke` to withdraw trust.
+1. Install Git and the official Codex CLI. Sign in locally. Run Doctor in Settings › Agent Guards and Orchestration. Doctor checks the environment and login status. It does not grant repository access. Enable Cat Ride Dragon only after reviewing what code and context the model will receive. From the plugin root, grant trust for the exact project with `node dist/catdragon-cli.mjs trust --workspace "<repo>" --json`. Append `--revoke` to withdraw trust.
 2. Choose a mode. Project policy may tighten your choice. Review every verification command because it can run in your source checkout.
 
 | Mode | Where edits happen | When to use it |
