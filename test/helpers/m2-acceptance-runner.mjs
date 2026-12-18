@@ -1,4 +1,4 @@
-// node test/helpers/m2-acceptance-runner.mjs --gate baseline|worktree [--fork <local bare repo>]
+// node test/helpers/m2-acceptance-runner.mjs --gate baseline|worktree|integration [--fork <local bare repo>]
 // No network or real Codex sessions. A missing fork is never counted as external evidence.
 import './isolate-tiangong-home.mjs';
 import { spawnSync } from 'node:child_process';
@@ -12,14 +12,25 @@ import { git, sha256, verifyM1Replay } from './m2-replay.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const { values } = parseArgs({ options: { gate: { type: 'string' }, fork: { type: 'string' } } });
 const worktree = values.gate === 'worktree';
-if (!worktree && values.gate !== 'baseline') throw new Error('Expected --gate baseline or --gate worktree');
-if (worktree && values.fork) throw new Error('--fork applies to baseline only');
-const files = worktree ? ['test/cat-ride-dragon-worktree.test.mjs'] : [
+const integration = values.gate === 'integration';
+const fixtureGate = worktree ? 'G1' : integration ? 'G2' : '';
+if (!fixtureGate && values.gate !== 'baseline') throw new Error('Expected --gate baseline, worktree or integration');
+if (fixtureGate && values.fork) throw new Error('--fork applies to baseline only');
+const files = integration ? [
+  'test/cat-ride-dragon-integration.test.mjs', 'test/cat-ride-dragon-foundation.test.mjs', 'test/cat-ride-dragon-ui.test.mjs',
+] : worktree ? ['test/cat-ride-dragon-worktree.test.mjs'] : [
   'cat-ride-dragon-foundation', 'cat-ride-dragon-core', 'cat-ride-dragon-guards', 'cat-ride-dragon-ui',
   'cat-ride-dragon-m2a', 'blueprint', 'blueprint-evidence', 'updater',
 ].map(name => 'test/' + name + '.test.mjs');
 
-const checks = worktree ? [
+const checks = integration ? [
+  ['net-changes', 'G2 net:', 'G2 fresh:'],
+  ['review', 'G2 review:', 'G2 restrictions:'],
+  ['authorization', 'G2 authorization:', 'G2 conflicts:'],
+  ['verification', 'G2 receipts:', 'G2 verification:', 'G2 postcheck:'],
+  ['recovery', 'G2 rollback:', 'G2 interruption:', 'G2 crash:'],
+  ['configuration', 'M2-C worktree policy', 'cat-ride-dragon UI: DOM AST'],
+] : worktree ? [
   ['execution', 'G1 isolation:'],
   ['preflight', 'G1 preflight:', 'G1 inputs:', 'G1 checkout screening:'],
   ['locks', 'G1 occupancy:', 'G1 checks:'],
@@ -82,7 +93,7 @@ function verifyReplay() {
 }
 
 try {
-  if (!worktree) verifyReplay();
+  if (!fixtureGate) verifyReplay();
   const result = spawnSync(process.execPath, [
     '--import', './test/helpers/isolate-tiangong-home.mjs', '--test', '--test-reporter=tap', ...files,
   ], {
@@ -94,11 +105,12 @@ try {
   });
   if (result.error) throw result.error;
   const tap = result.stdout;
-  if (worktree) report.fixturesRemoved = (tap.match(/# G1 fixture removed/g) || []).length;
+  if (fixtureGate) report.fixturesRemoved = tap.split('# ' + fixtureGate + ' fixture removed').length - 1;
   const count = key => Number(tap.match(new RegExp('^# ' + key + ' (\\d+)$', 'm'))?.[1]);
   const tests = Object.fromEntries(['tests', 'pass', 'fail', 'cancelled', 'skipped', 'todo'].map(key => [key, count(key)]));
   report.tests = { ...tests, files, exitCode: result.status, tapSha256: sha256(tap) };
   const passed = [...tap.matchAll(/^\s*ok \d+ - (.+)$/gm)].map(m => m[1]);
+  if (fixtureGate) report.fixtureTests = passed.filter(title => title.startsWith(fixtureGate + ' ')).length;
   for (const [id, ...names] of checks) {
     record(id, names.map(name => {
       const title = passed.find(s => s.includes(name));
@@ -114,7 +126,7 @@ try {
 } catch (error) {
   report.failure = String(error.message).split('\n')[0];
 } finally {
-  const remaining = readdirSync(scratch).filter(name => name.startsWith('tg-G1 ')).length;
+  const remaining = readdirSync(scratch).filter(name => name.startsWith('tg-' + fixtureGate + ' ')).length;
   try {
     rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
   } catch {
@@ -122,8 +134,9 @@ try {
   }
   const copies = [report.replay?.local, report.replay?.fork].filter(Boolean);
   report.cleanup = { copies: copies.length, removed: copies.filter(c => c.cleaned).length, scratchRemoved: !existsSync(scratch) };
-  if (worktree) report.cleanup.remainingFixtures = remaining;
-  record('cleanup', [worktree ? ['worktree-fixtures', remaining === 0 && report.fixturesRemoved >= report.tests?.tests]
+  if (fixtureGate) report.cleanup.remainingFixtures = remaining;
+  record('cleanup', [fixtureGate ? ['worktree-fixtures', remaining === 0 && report.fixtureTests > 0
+    && report.fixturesRemoved >= report.fixtureTests]
     : ['copies', copies.length > 0 && copies.every(c => c.cleaned)], ['scratch', report.cleanup.scratchRemoved]]);
   const failed = report.cases.filter(c => c.status !== 'passed');
   report.status = !report.failure && !failed.length ? 'passed' : 'failed';

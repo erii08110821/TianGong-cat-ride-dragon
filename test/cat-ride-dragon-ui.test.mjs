@@ -720,6 +720,9 @@ test('cat-ride-dragon UI: DOM AST、设置双向读写、Doctor/Runs 四态、Fo
   const sandboxSel = findAstNodeById([fsCrd], 'crd-default-sandbox');
   const sandboxVals = (sandboxSel[2] || []).filter((n) => Array.isArray(n) && n[0] === 'option').map((n) => n[1]?.value);
   assert.deepEqual(sandboxVals, ['workspace-write', 'read-only'], '绝不可在 UI 提供 danger-full-access');
+  const workspaceSel = findAstNodeById([fsCrd], 'crd-workspace-mode');
+  assert.deepEqual(workspaceSel[2].filter(n => Array.isArray(n) && n[0] === 'option').map(n => n[1].value),
+    ['in-place', 'worktree', 'patch-only']);
 
   // 打包并运行真实 UI 控制器与 app.ts 交互测试
   const built = await esbuild.build({
@@ -1012,6 +1015,10 @@ test('cat-ride-dragon UI: DOM AST、设置双向读写、Doctor/Runs 四态、Fo
     globsTa.value = 'secrets/**\n*.local\nsecrets/**';
     globsTa.dispatch('change');
 
+    const workspaceInput = sr.getElementById('crd-workspace-mode');
+    assert.equal(workspaceInput.value, 'in-place');
+    workspaceInput.value = 'worktree';
+    workspaceInput.dispatch('change');
     const timeoutInput = sr.getElementById('crd-timeout-sec');
     timeoutInput.value = '1200';
     timeoutInput.dispatch('change');
@@ -1019,11 +1026,13 @@ test('cat-ride-dragon UI: DOM AST、设置双向读写、Doctor/Runs 四态、Fo
     await waitFor(() => loadSettings({ dataDir }).modules.catRideDragon.timeoutSec === 1200);
     const savedCrd = loadSettings({ dataDir }).modules.catRideDragon;
     assert.equal(savedCrd.enabled, true);
+    assert.equal(savedCrd.defaultWorkspaceMode, 'worktree');
     assert.deepEqual(savedCrd.extraDenyReadGlobs, ['secrets/**', '*.local']);
 
     sr.getElementById('btn-crd-reset').click();
     await waitFor(() => loadSettings({ dataDir }).modules.catRideDragon.enabled === false);
     assert.equal(loadSettings({ dataDir }).modules.catRideDragon.timeoutSec, 900);
+    assert.equal(loadSettings({ dataDir }).modules.catRideDragon.defaultWorkspaceMode, 'in-place');
 
     // 「系统与关于」Fork 基线与只跳 Releases（不改写 repository）
     sr.getElementById('snav-about').click();

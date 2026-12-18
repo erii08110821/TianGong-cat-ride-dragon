@@ -84,11 +84,15 @@ description: >-
    ```
 3. 核验 `patchVerified` 与独立审查后执行 `approve`。
 
-## 4. 显式隔离执行（M2-B）
+## 4. Git 隔离执行与审后写回
 
-仅在契约里显式填写 `workspaceMode: "worktree"`。把 `workspace` 指向受信任的源仓根目录。先提交任务所需输入，保持写范围干净。执行目录只检出 HEAD，与源仓共享 Git 历史和部分元数据，不提供系统级保密。范围外未提交改动、忽略文件和本机依赖不会复制。缺依赖时报告缺口，不从源仓补拷。
+在设置中选择 `worktree` 或在契约里填写 `workspaceMode: "worktree"`。把 `workspace` 指向受信任的源仓根目录，使用已授权的可写沙箱。先提交任务所需输入，保持写范围干净。执行目录只检出 HEAD，与源仓共享 Git 历史和部分元数据，不提供系统级保密。范围外未提交改动、忽略文件和本机依赖不会复制。缺依赖时报告缺口，不从源仓补拷。
 
-`resume` 和 `resume --fresh` 均复用隔离目录。用 `audit --run <id> --hygiene` 审查。当前阶段尚未开放隔离结果的写回和批准。确认放弃整单后执行 `rollback --run <id>`。若 `status --run <id>` 显示清理待处理，先核对未知改动或占用，再运行 `audit --run <id> --cleanup`。转人工的现场须另行处置，禁止强删。
+1. 冻结至少一条可信、可在两个目录执行的 `verifyCommands`，逐条核验实际命令和退出码。写回后命令将在源仓以本机权限运行，禁止把未经审查的脚本或外部文本直接用作验证命令。
+2. `resume` 和 `resume --fresh` 均复用隔离目录。运行 `catdragon audit --run <id> --hygiene --json`，核对运行产物目录中的 `patchFile` 与 `patchSha256`。逐文件审查全部有效轮次相对固定基准的净差异，包含新增和删除。只支持普通文本，暂存内容必须和文件一致。审查发现问题先返修并重新审计。
+3. 通过审查后将审计返回的 `runId`、`round`、`candidateDigest` 原样填入 `ReviewVerdict`，按 Q4 补齐 `coverage` 与独立审查凭据。执行 `catdragon apply --run <id> --verdict <review.json> --verify`。源仓保留未暂存结果。验证失败保持 `APPLIED`，修复环境后可用同一命令重验，不重复落盘。需要改代码时先整单回滚。
+4. 主目录验证通过后执行 `catdragon approve --run <id> --verdict <review.json>`。确认放弃或整单撤销时执行 `catdragon rollback --run <id>`。写回后禁止单轮撤销或强制覆盖。发生冲突或中断时保留现场，按 `writeback.json` 与 `partialFiles` 核对人工修改，不盲目重试。
+5. 若 `status --run <id>` 显示清理待处理，先核对未知改动或占用，再运行 `catdragon audit --run <id> --cleanup`。转人工的现场须另行处置，禁止强删。
 
 ## 5. Q5 会话清理与门禁联动
 

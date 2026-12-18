@@ -44,7 +44,7 @@ const TOAST_AUTO_HIDE_MS = 2800;
 const VALID_EFFORTS = new Set<string>(['', 'low', 'medium', 'high', 'xhigh']);
 const VALID_PROXY_MODES = new Set<string>(['inherit_system', 'none']);
 const VALID_SANDBOXES = new Set<string>(['workspace-write', 'read-only']);
-const VALID_WORKSPACE_MODES = new Set<string>(['in-place', 'patch-only']);
+const VALID_WORKSPACE_MODES = new Set<string>(['in-place', 'worktree', 'patch-only']);
 
 const RUN_STATUS_META: Record<string, { label: string; tagClass: string }> = {
   CONTRACT_FROZEN: { label: '契约冻结', tagClass: 'act-overwrite' },

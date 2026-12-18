@@ -217,7 +217,7 @@ function formatUsage() {
     '  trust    --workspace <dir> [--revoke] [--reason <text>] [--data-dir <dir>] [--json]',
     '  dispatch --contract <file|-> [--conversation-id <id>] [--workspace <dir>] [--data-dir <dir>] [--json]',
     '  resume   --run <id> --verdict <file|-> [--fresh] [--data-dir <dir>] [--json]',
-    '  apply    --run <id> [--round <n>] [--verify] [--data-dir <dir>] [--json]',
+    '  apply    --run <id> [--round <n>] [--verdict <file|->] [--verify] [--data-dir <dir>] [--json]',
     '  status   [--workspace <dir>] [--run <id>] [--conversation-id <id>] [--data-dir <dir>] [--json]',
     '  audit    --run <id> [--round <n>] [--hygiene | --cleanup] [--data-dir <dir>] [--json]',
     '  approve  --run <id> --verdict <file|-> [--data-dir <dir>] [--json]',
@@ -544,12 +544,16 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
       if (!runId) {
         return failInvalid(command, '--run <id> is required for apply.', { asJson, writeOut });
       }
+      const review = flags.verdict === undefined ? null : await readJsonArg(flags.verdict, 'verdict', { cwd, ioOpts });
+      if (review && !review.ok) return failInvalid(command, review.error, { asJson, writeOut });
       const res = await applyPatchRun(
         {
           dataDir,
           runId,
           round: roundParsed.value,
           verify: Boolean(flags.verify),
+          verdict: review?.value,
+          force: Boolean(flags.force),
         },
         buildDeps(),
       );

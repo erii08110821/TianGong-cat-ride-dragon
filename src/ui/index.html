@@ -1348,9 +1348,10 @@
                                 <label for="crd-workspace-mode">默认工作区模式</label>
                                 <select id="crd-workspace-mode" name="catRideDragon.defaultWorkspaceMode" aria-describedby="crd-workspace-mode-hint">
                                   <option value="in-place">in-place（就地沙箱 + 独立快照）</option>
+                                  <option value="worktree">worktree（Git 隔离，审后写回）</option>
                                   <option value="patch-only">patch-only（只读产出补丁）</option>
                                 </select>
-                                <span id="crd-workspace-mode-hint" class="hint">仓库未初始化 Windows 沙箱时可切换为 <code>patch-only</code></span>
+                                <span id="crd-workspace-mode-hint" class="hint">worktree 需要受信任的 Git 仓库、已提交的任务输入和可写沙箱。审查后显式写回并验证。未初始化 Windows 沙箱时可切换为 <code>patch-only</code>。</span>
                               </div>
                             </div>
 

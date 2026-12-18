@@ -16,7 +16,7 @@ import {
 } from './path-utils.mjs';
 
 class WorktreeError extends Error {}
-function requireCheck(condition, reason) {
+export function requireCheck(condition, reason) {
   if (!condition) throw new WorktreeError(reason);
 }
 
@@ -26,7 +26,7 @@ export function worktreeFailure(error) {
     message: 'Isolated checkout unavailable (' + reason + '). No in-place fallback.' };
 }
 
-const digest = value => sha256Buffer(Buffer.from(JSON.stringify(value)));
+export const digest = value => sha256Buffer(Buffer.from(JSON.stringify(value)));
 const same = (a, b) => relative(resolve(a), resolve(b)) === '';
 const entries = output => output.split('\0').filter(Boolean);
 const stat = path => lstatSync(path, { throwIfNoEntry: false });
@@ -60,7 +60,7 @@ function git(ctx, cwd, args, reason = 'worktree_git_failed') {
   }
 }
 
-function directoryId(path) {
+export function directoryId(path) {
   const info = lstatSync(path, { bigint: true });
   requireCheck(info.isDirectory() && same(realpathSync(path), path), 'worktree_path_redirected');
   return [realpathSync(path), String(info.dev), String(info.ino), String(info.birthtimeNs)];
@@ -99,7 +99,7 @@ function registration(ctx, source, root) {
   return matches[0];
 }
 
-function validatePath(path, globs) {
+export function validatePath(path, globs) {
   requireCheck(path && !/[\\:\x00-\x1f]/.test(path)
     && !path.split('/').some(p => !p || p === '.' || p === '..' || p.toLowerCase() === '.git'),
   'worktree_unsupported_path');
@@ -121,7 +121,7 @@ function checkedIndex(ctx, dir) {
 
 // Only inspect tree names and modes before checkout. In particular, no cat-file,
 // content diff, hashing or copying of denied paths or untracked source files.
-function checkSource(ctx, source, identity) {
+function checkSource(ctx, source, identity, appliedPaths = new Set()) {
   const { contract, globs } = ctx;
   const gitDir = identity.gitDir[0];
   for (const name of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'index.lock']) {
@@ -134,17 +134,17 @@ function checkSource(ctx, source, identity) {
     validatePath(match[1], globs);
     tracked.add(match[1]);
   }
-  checkedIndex(ctx, source);
+  const index = checkedIndex(ctx, source);
   const dirty = entries(git(ctx, source, ['status', '--porcelain=v1', '--no-renames', '-z', '-uno']))
     .map(item => item.slice(3));
   // Includes ignored names, without reading their contents or collapsing directories.
   dirty.push(...entries(git(ctx, source, ['ls-files', '--others', '-z'])));
   const required = [...contract.writeScopes, ...contract.contextFiles, ...contract.readOnlyScopes];
-  requireCheck(!dirty.some(path => matchWriteScope(path, required)), 'worktree_dirty_inputs');
+  requireCheck(!dirty.some(path => !appliedPaths.has(path) && matchWriteScope(path, required)), 'worktree_dirty_inputs');
   for (const path of contract.contextFiles) {
     requireCheck(tracked.has(path), 'worktree_input_not_committed');
   }
-  return dirty.length > 0;
+  return { outsideDirty: dirty.length > 0, index };
 }
 
 function pointer(path) {
@@ -227,7 +227,7 @@ function delta(before, after) {
     const b = current.get(path);
     if (a?.file === b?.file && a?.stage === b?.stage) continue;
     changes.push({ path, changeType: !a?.file ? 'added' : !b?.file ? 'deleted' : 'modified',
-      staged: a?.stage !== b?.stage, before: a?.file ?? null, after: b?.file ?? null });
+      staged: (a?.stage ?? null) !== (b?.stage ?? null), before: a?.file ?? null, after: b?.file ?? null });
   }
   return changes;
 }
@@ -237,7 +237,7 @@ export function createWorktree(ctx) {
   const { source, root, parent, metadata } = paths;
   const sourceIdentity = identify(ctx, source);
   requireCheck(!stat(root) && !registration(ctx, source, root), 'worktree_target_occupied');
-  const outsideDirty = checkSource(ctx, source, sourceIdentity);
+  const { outsideDirty } = checkSource(ctx, source, sourceIdentity);
   mkdirSync(parent, { recursive: true });
   directoryId(parent);
   const token = randomUUID();
@@ -249,8 +249,20 @@ export function createWorktree(ctx) {
     requireCheck(!busy && digest(identify(ctx, source)) === digest(sourceIdentity), 'worktree_source_changed');
     const base = inventory(ctx, root);
     requireCheck(base.records.every(([, file, stage]) => file && stage), 'worktree_incomplete_checkout');
-    atomicWriteJsonSync(metadata, { ...owner, linked, base: base.records });
-    return { root, fingerprint: base.fingerprint, baseCommit: sourceIdentity.head, outsideDirty };
+    // Bind existing parent directories independently of file content. A new
+    // directory containing byte-identical copies is still a different target.
+    const required = [...ctx.contract.writeScopes, ...ctx.contract.readOnlyScopes, ...ctx.contract.contextFiles];
+    const parents = new Map();
+    for (const [path] of base.records) {
+      if (!matchWriteScope(path, required)) continue;
+      for (let dir = dirname(path); dir !== '.' && !parents.has(dir); dir = dirname(dir)) {
+        parents.set(dir, directoryId(join(source, dir)));
+      }
+    }
+    const binding = { ...owner, linked, base: base.records, sourceParents: [...parents] };
+    atomicWriteJsonSync(metadata, binding);
+    return { root, fingerprint: base.fingerprint, baseCommit: sourceIdentity.head, outsideDirty,
+      bindingDigest: digest(binding) };
   } catch (error) {
     // A partial checkout is evidence, not permission to remove an arbitrary directory.
     if (!stat(root) && !registration(ctx, source, root)) releaseOwner(ctx, token);
@@ -268,6 +280,8 @@ export function inspectWorktree(ctx, { afterRun = false, resume = false } = {}) 
   'worktree_owner_mismatch');
   const identity = identify(ctx, source);
   requireCheck(digest(identity) === digest(owner.sourceIdentity), 'worktree_source_changed');
+  requireCheck(ctx.state.baseCommit === identity.head && (!ctx.state.bindingDigest
+    || ctx.state.bindingDigest === digest(saved)), 'worktree_binding_mismatch');
   if (resume) checkSource(ctx, source, identity);
   const { linked, busy } = verifyRegistration(ctx, paths, identity);
   requireCheck(digest(linked) === digest(saved.linked), 'worktree_identity_mismatch');
@@ -277,7 +291,46 @@ export function inspectWorktree(ctx, { afterRun = false, resume = false } = {}) 
     requireCheck(scan.fingerprint === ctx.state.worktreeFingerprint, 'worktree_unexpected_changes');
   }
   if (resume) requireCheck(!busy, 'worktree_busy');
-  return { root, busy, changes, records: scan.records, fingerprint: scan.fingerprint, token: owner.token };
+  return { root, busy, changes, records: scan.records, fingerprint: scan.fingerprint, token: owner.token, base: saved.base };
+}
+
+// The detached tree may already have been retired when undoing an approved run.
+// Re-derive source identity and index from the immutable dispatch binding.
+export function inspectSource(ctx, appliedPaths) {
+  const { source, metadata } = layout(ctx);
+  const saved = readJsonSafe(metadata).value;
+  const identity = identify(ctx, source);
+  requireCheck(ctx.state.bindingDigest && ctx.state.bindingDigest === digest(saved)
+    && saved.contractDigest === digest(ctx.contract) && identity.head === ctx.state.baseCommit
+    && digest(identity) === digest(saved.sourceIdentity), 'worktree_source_changed');
+  const owner = worktreeOwner(ctx.dataDir, ctx.wsHash);
+  requireCheck(ctx.state.cleanupStatus === 'cleaned' ? !owner : owner?.token === saved.token, 'worktree_owner_mismatch');
+  for (const [rel, id] of saved.sourceParents) {
+    requireCheck(digest(directoryId(join(source, rel))) === digest(id), 'worktree_parent_changed');
+  }
+  const { index } = checkSource(ctx, source, identity, appliedPaths);
+  const required = [...ctx.contract.writeScopes, ...ctx.contract.readOnlyScopes, ...ctx.contract.contextFiles];
+  const inputs = new Map();
+  for (const [path, file, stage] of saved.base) {
+    if (!matchWriteScope(path, required)) continue;
+    requireCheck(stage === index.get(path), 'worktree_source_index_changed');
+    inputs.set(path, file);
+  }
+  for (const path of index.keys()) {
+    requireCheck(inputs.has(path) || !matchWriteScope(path, required), 'worktree_source_index_changed');
+  }
+  return inputs;
+}
+
+export function checkStagedFile(ctx, scan, change, baseMode, stage) {
+  if (!change.staged) return;
+  if (!change.after) {
+    requireCheck(change.before && !stage, 'worktree_ambiguous_stage');
+    return;
+  }
+  requireCheck(stage && (!baseMode || stage.startsWith(baseMode + ':')), 'worktree_ambiguous_stage');
+  const oid = git(ctx, scan.root, ['hash-object', '--', change.path]);
+  requireCheck(stage.endsWith(':' + oid), 'worktree_ambiguous_stage');
 }
 
 export function roundChanges(before, after) {

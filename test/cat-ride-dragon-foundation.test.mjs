@@ -299,7 +299,7 @@ test('settings: 老配置迁移、saveSettings 透传 forkOrigin、importSetting
     assert.equal(sanitized.modules.catRideDragon.defaultReasoningEffort, '');
     assert.equal(sanitized.modules.catRideDragon.proxyMode, 'inherit_system');
     assert.equal(sanitized.modules.catRideDragon.defaultSandbox, 'workspace-write');
-    assert.equal(sanitized.modules.catRideDragon.defaultWorkspaceMode, 'in-place');
+    assert.equal(sanitized.modules.catRideDragon.defaultWorkspaceMode, 'worktree');
     assert.equal(sanitized.modules.catRideDragon.disableCodexMcp, true);
     assert.equal(sanitized.modules.catRideDragon.autoDeleteThreadOnClose, false);
     assert.equal(sanitized.modules.catRideDragon.timeoutSec, 60);
@@ -479,7 +479,7 @@ test('project-policy: 原有 10 键保持不变且 4 类 catRideDragon 策略算
     'catRideDragon.runHygieneAudit'
   ]);
   assert.deepEqual(REPO_POLICY_ENUM_ORDER_MAP['catRideDragon.defaultSandbox'], ['workspace-write', 'read-only']);
-  assert.deepEqual(REPO_POLICY_ENUM_ORDER_MAP['catRideDragon.defaultWorkspaceMode'], ['in-place', 'patch-only']);
+  assert.deepEqual(REPO_POLICY_ENUM_ORDER_MAP['catRideDragon.defaultWorkspaceMode'], ['in-place', 'worktree', 'patch-only']);
   assert.deepEqual(REPO_POLICY_UNION_ARRAY_KEYS, ['catRideDragon.extraDenyReadGlobs']);
   assert.equal(CAT_DRAGON_HARD_DENIED_KEYS.length, 10);
 
@@ -697,4 +697,27 @@ test('M2-A private policy cannot widen repository limits or grant blueprint acce
   assert.equal(result.sources['catRideDragon.maxRounds'], 'repo');
   assert.equal(result.sources['catRideDragon.timeoutSec'], 'private');
   assert.ok(result.relaxedKeys.includes('catRideDragon.defaultSandbox'));
+});
+
+test('M2-C worktree policy only tightens mode without granting sandbox or module access', t => {
+  const root = mkdtempSync(join(tmpdir(), 'tg-m2c-policy-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const ws = join(root, 'repo');
+  const dataDir = join(root, 'data');
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
+  const base = cloneDefaults();
+  base.modules.catRideDragon.defaultSandbox = 'read-only';
+  writeFileSync(getRepoPolicyPath(ws), JSON.stringify({ version: 1, overrides: {
+    'catRideDragon.defaultWorkspaceMode': 'worktree',
+    'catRideDragon.defaultSandbox': 'workspace-write',
+    'catRideDragon.enabled': true,
+  } }));
+  for (const initial of ['in-place', 'patch-only']) {
+    base.modules.catRideDragon.defaultWorkspaceMode = initial;
+    const result = resolveEffectivePolicy(base, ws, { dataDir });
+    const policy = result.settings.modules.catRideDragon;
+    assert.equal(policy.defaultWorkspaceMode, initial === 'in-place' ? 'worktree' : 'patch-only');
+    assert.equal(policy.defaultSandbox, 'read-only');
+    assert.equal(policy.enabled, false);
+  }
 });

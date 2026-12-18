@@ -308,6 +308,9 @@ export function validateTaskContract(raw, opts = {}) {
   }
 
   const sandbox = raw.sandbox ?? (workspaceMode === 'patch-only' ? 'read-only' : DEFAULT_SETTINGS.defaultSandbox);
+  if (workspaceMode === 'worktree' && sandbox !== 'workspace-write') {
+    errors.push({ field: 'sandbox', message: 'worktree requires an authorized workspace-write sandbox.' });
+  }
   if (!SANDBOX_ORDER.includes(sandbox)) {
     errors.push({
       field: 'sandbox',
@@ -494,6 +497,10 @@ export function validateReviewVerdict(raw) {
   if (raw.round !== undefined && (!Number.isInteger(raw.round) || raw.round < 1)) {
     errors.push({ field: 'round', message: 'round must be a positive integer.' });
   }
+  if (raw.candidateDigest !== undefined && (typeof raw.candidateDigest !== 'string'
+      || !/^[0-9a-f]{64}$/.test(raw.candidateDigest))) {
+    errors.push({ field: 'candidateDigest', message: 'Expected a SHA256 candidate digest.' });
+  }
 
   if (!VALID_DECISIONS.includes(raw.decision)) {
     errors.push({
@@ -598,6 +605,7 @@ export function validateReviewVerdict(raw) {
     verdict: {
       ...(raw.runId ? { runId: raw.runId } : {}),
       ...(raw.round !== undefined ? { round: raw.round } : {}),
+      ...(raw.candidateDigest !== undefined ? { candidateDigest: raw.candidateDigest } : {}),
       decision: raw.decision,
       findings,
       coverage,

@@ -38,7 +38,10 @@ import {
   updateLockChildPid,
 } from './lock.mjs';
 import { applyUnifiedDiff, extractUnifiedDiff, validatePatchPaths } from './patch.mjs';
+import { buildCandidate } from './candidate.mjs';
+import { applyWriteback, checkApplied, rollbackWriteback, transactionPending } from './writeback.mjs';
 import {
+  checkoutGitEnv, digest, requireCheck,
   createWorktree, inspectWorktree, recordWorktreeRound, removeWorktree, roundChanges, worktreeFailure, worktreeOwner,
 } from './worktree.mjs';
 import {
@@ -49,6 +52,7 @@ import {
   normalizeRelPath,
   readJsonSafe,
   realpathWithParent,
+  sha256File,
 } from './path-utils.mjs';
 import {
   captureBaseline,
@@ -282,7 +286,7 @@ function worktreeContext(dataDir, found, contract, policy, d) {
   return {
     dataDir, state, wsHash, runDir, runId: state.runId, contract,
     gitBin: d.gitBin || resolveGitBinary({ env: d.env, platform: d.platform }).command,
-    globs: policy.extraDenyReadGlobs,
+    globs: policy.extraDenyReadGlobs, policy, limits: { ...SNAPSHOT_LIMITS, ...d.limits },
   };
 }
 
@@ -297,7 +301,7 @@ function lifecycleLock(dataDir, wsHash, runId, d) {
 
 // Serialize inspection and disposal with dispatch/resume. A lock holder can
 // change during async policy resolution: always reread state under the lock.
-async function withWorktree(dataDir, runId, found, d, operation) {
+async function withWorktree(dataDir, runId, found, d, operation, writing = false) {
   const { wsHash, runDir } = found;
   const lock = lifecycleLock(dataDir, wsHash, runId, d);
   if (!lock.ok) return needsHuman('lock_conflict');
@@ -309,8 +313,29 @@ async function withWorktree(dataDir, runId, found, d, operation) {
         || state.workspace !== contract.workspace || d.workspaceKey(contract.workspace) !== wsHash) {
       return needsHuman('worktree_binding_mismatch');
     }
-    const { policy } = normalizePolicy(await d.resolveEffectivePolicy({ workspace: contract.workspace, dataDir }));
+    const protectedAction = writing === true || (writing === 'rollback' && transactionPending({ state, runDir }));
+    if (protectedAction) {
+      const denial = writeDenial(d, dataDir, contract, { state, wsHash });
+      if (denial) return denial;
+    }
+    const effective = normalizePolicy(await d.resolveEffectivePolicy({ workspace: contract.workspace, dataDir }));
+    const { policy } = effective;
+    requireCheck(digest(readRunState(dataDir, wsHash, runId)) === digest(state)
+      && digest(readRunContract(runDir)) === digest(contract), 'worktree_run_changed');
     const ctx = worktreeContext(dataDir, { state, wsHash, runDir }, contract, policy, d);
+    ctx.lockPath = lock.lockPath;
+    ctx.dailyReview = effective.dailyReview;
+    ctx.authorize = () => {
+      const active = readLock(lock.lockPath);
+      requireCheck(active?.runId === runId && active.runnerPid === process.pid && active.lifecycle, 'lock_conflict');
+      const denial = writeDenial(d, dataDir, contract, ctx);
+      requireCheck(!denial, denial?.reason);
+      requireCheck(effective.globalEnabled && policy.enabled, 'disabled');
+      requireCheck(isTrustedEntry(dataDir, wsHash), 'workspace_untrusted');
+      requireCheck(contract.sandbox === 'workspace-write' && clampContractToPolicy(contract, policy).ok, 'policy_violation');
+      requireCheck(digest(readRunContract(runDir)) === digest(contract), 'worktree_binding_mismatch');
+    };
+    if (protectedAction) ctx.authorize();
     return await operation(ctx, policy);
   } catch (error) {
     return worktreeFailure(error);
@@ -344,8 +369,18 @@ function cleanupCheckout(ctx, d) {
 
 async function discardCheckout(ctx, policy, d, opts) {
   const { state, dataDir, runDir, runId } = ctx;
-  if (TERMINAL_STATES.includes(state.state)) return needsHuman('already_terminal');
-  if (state.applied || state.state === RUN_STATES.APPLIED) return needsHuman('worktree_writeback_required');
+  if (TERMINAL_STATES.includes(state.state) && state.state !== RUN_STATES.APPROVED) return needsHuman('already_terminal');
+  let undo = { restored: [], removed: [], partialFiles: [] };
+  if (transactionPending(ctx)) {
+    if (opts.round != null || opts.force) return needsHuman('worktree_whole_rollback_required');
+    if (state.blueprintDelivery) return needsHuman('blueprint_reconciliation_required');
+    undo = rollbackWriteback(ctx, ctx.authorize);
+    if (undo.partialFiles.length) return interruptedWrite(ctx, d, undo);
+    state.applied = false;
+    state.sourceVerified = false;
+  } else if (state.state === RUN_STATES.APPLIED || state.state === RUN_STATES.APPROVED) {
+    return needsHuman('worktree_journal_mismatch');
+  }
   if (opts.round != null) {
     if (opts.round !== state.currentRound || state.state !== RUN_STATES.SCOPE_VIOLATION || opts.terminate) {
       return needsHuman('worktree_whole_rollback_required');
@@ -373,11 +408,10 @@ async function discardCheckout(ctx, policy, d, opts) {
     appendAuditEvent(runDir, { type: 'scope_reverted', round: opts.round });
     return { ...rb, runId, state: state.state };
   }
-  // Before integration, abandoning the complete run never restores files to
-  // the source. Persist the terminal decision before attempting disposal.
+  // Persist the terminal decision before attempting disposal.
   state.state = RUN_STATES.ROLLED_BACK;
-  state.reason = 'worktree_discarded';
-  state.cleanupStatus = 'pending';
+  state.reason = state.writebackDigest ? 'worktree_restored' : 'worktree_discarded';
+  if (state.cleanupStatus !== 'cleaned') state.cleanupStatus = 'pending';
   state.updatedAt = new Date(d.now()).toISOString();
   persistStateAndIndex(dataDir, state);
   appendAuditEvent(runDir, { type: 'rolled_back', reason: state.reason });
@@ -385,7 +419,179 @@ async function discardCheckout(ctx, policy, d, opts) {
   const warnings = [];
   const threadDeleted = result.ok && await maybeDeleteThreadOnClose(state, policy, getAdapter(d), d, runDir, warnings);
   if (threadDeleted) persistStateAndIndex(dataDir, state);
-  return { ...result, warnings, threadDeleted, restored: [], removed: [], partialFiles: [], conflicts: [] };
+  return { ...result, warnings, threadDeleted, ...undo, conflicts: [] };
+}
+
+function reviewCoverage(verdict, changedFiles, totalLines, dailyReview) {
+  // Coverage check: every changed file must be recorded as inspected or inapplicable.
+  const coverageMap = new Map();
+  for (const c of verdict.coverage) {
+    coverageMap.set(normalizeRelPath(c.file), c.state);
+  }
+  const missingFiles = [];
+  const blockedFiles = [];
+  for (const file of changedFiles) {
+    const norm = normalizeRelPath(file);
+    const st = coverageMap.get(norm);
+    if (!st) missingFiles.push(norm);
+    else if (st === 'blocked') blockedFiles.push(norm);
+  }
+  if (missingFiles.length > 0 || blockedFiles.length > 0) {
+    return {
+      ok: false,
+      exitCode: EXIT_CODES.INVALID_CONTRACT,
+      reason: 'incomplete_coverage',
+      missingFiles,
+      blockedFiles,
+      message: 'ReviewVerdict.coverage must mark every changed file as inspected or inapplicable.',
+    };
+  }
+
+  // Q4 threshold check: independent reviewerRef required once cumulative threshold is met.
+  const substantiveFiles = changedFiles.filter((f) => !LOCKFILE_RE.test(f)).length;
+  const needsIndependent = substantiveFiles >= dailyReview.minSubstantiveFiles
+    || totalLines >= dailyReview.minChangedLines;
+  if (needsIndependent && !verdict.reviewerRef) {
+    return {
+      ok: false,
+      exitCode: EXIT_CODES.NEEDS_HUMAN,
+      reason: 'independent_reviewer_required',
+      threshold: dailyReview,
+      actual: { substantiveFiles, totalLines },
+      message: `Change meets review threshold (${dailyReview.minSubstantiveFiles} files / ${dailyReview.minChangedLines} lines); independent reviewerRef is required.`,
+    };
+  }
+  return { ok: true, substantiveFiles };
+}
+
+function interruptedWrite(ctx, d, undo) {
+  const { state, dataDir, runDir, runId } = ctx;
+  state.state = RUN_STATES.FAILED;
+  state.sourceVerified = false;
+  state.reason = undo.partialFiles.length ? 'worktree_partial_restore' : 'worktree_write_interrupted';
+  state.updatedAt = new Date(d.now()).toISOString();
+  persistStateAndIndex(dataDir, state);
+  appendAuditEvent(runDir, { type: state.reason, ...undo });
+  return { ok: false, exitCode: EXIT_CODES.WARNING, runId, state: state.state, reason: state.reason, ...undo };
+}
+
+function checkCheckoutReview(ctx, candidate, raw) {
+  const { runId, contract, state, runDir, dailyReview } = ctx;
+  const round = state.currentRound;
+  const validated = validateReviewVerdict(raw);
+  const v = validated.verdict;
+  requireCheck(validated.ok && v.decision === 'approve' && v.runId === runId && v.round === round
+    && v.candidateDigest === candidate.candidateDigest, 'worktree_verdict_mismatch');
+  requireCheck(!v.findings.some(f => BLOCKING_SEVERITIES.has(f.severity)), 'blocking_findings_present');
+  requireCheck(new Set(v.coverage.map(c => c.file)).size === v.coverage.length, 'incomplete_coverage');
+  const coverage = reviewCoverage(v, candidate.changes.map(c => c.path), candidate.diffStat.totalLines, dailyReview);
+  requireCheck(coverage.ok, coverage.reason);
+  const receipt = readRoundReceipt(runDir, round);
+  requireCheck(receipt?.runId === runId && receipt.round === round && digest(receipt) === state.roundReceiptDigest
+    && receipt.state === RUN_STATES.IN_REVIEW && receipt.status === 'completed' && receipt.processExitCode === 0
+    && !receipt.scopeViolations.length && !receipt.commandReceiptDiscrepancy, 'worktree_incomplete_receipt');
+  const latest = new Map(receipt.commandReceipts.map(r => [r.command.trim(), r]));
+  requireCheck(contract.verifyCommands.length && contract.verifyCommands.every(cmd => {
+    const result = latest.get(cmd.trim());
+    return tokenizeSimpleCommand(cmd).ok && result?.ok && result.exitCode === 0 && result.status === 'completed';
+  }), 'missing_verification_receipt');
+  const path = join(runDir, candidate.patchFile);
+  requireCheck(existsSync(path) && sha256File(path) === candidate.patchSha256, 'worktree_review_patch_mismatch');
+  return v;
+}
+
+function passedSourceVerification(ctx, candidate) {
+  const { state, contract, runDir } = ctx;
+  const evidence = readJsonSafe(join(runDir, 'source-verification.json')).value;
+  return state.sourceVerified && evidence && digest(evidence) === state.verificationDigest
+    && evidence.candidateDigest === candidate.candidateDigest && evidence.runId === state.runId
+    && evidence.round === state.currentRound && evidence.results.length === contract.verifyCommands.length
+    && evidence.results.every((r, i) => r.command === contract.verifyCommands[i] && r.ok === true && r.exitCode === 0);
+}
+
+async function verifySource(ctx, d, candidate) {
+  const { state, runId, dataDir, runDir, contract } = ctx;
+  state.sourceVerified = false;
+  state.verificationDigest = null;
+  state.reason = 'source_verification_pending';
+  state.updatedAt = new Date(d.now()).toISOString();
+  persistStateAndIndex(dataDir, state);
+  const results = [];
+  for (const command of contract.verifyCommands) {
+    ctx.authorize();
+    let result;
+    try {
+      result = await (d.runVerifyCommand || execVerifyCommandDefault)(command, {
+        workspace: contract.workspace, env: { ...checkoutGitEnv(), GIT_OPTIONAL_LOCKS: '0' },
+        timeoutMs: Math.min(120000, contract.timeoutSec * 1000),
+        onSpawn: childPid => updateLockChildPid(ctx.lockPath, { runId, childPid }),
+      });
+    } catch {
+      result = null;
+    } finally {
+      updateLockChildPid(ctx.lockPath, { runId, childPid: null });
+    }
+    results.push({ command, exitCode: result?.exitCode ?? null,
+      ok: result?.command === command && result.ok === true && result.exitCode === 0,
+      outputExcerpt: applyRedact(d.redact, String(result?.outputExcerpt || '').slice(0, 500)) });
+  }
+  const evidence = { runId, round: state.currentRound, candidateDigest: candidate.candidateDigest, results };
+  atomicWriteJsonSync(join(runDir, 'source-verification.json'), evidence);
+  const effective = normalizePolicy(await d.resolveEffectivePolicy({ workspace: contract.workspace, dataDir }));
+  requireCheck(effective.globalEnabled && digest(effective.policy) === digest(ctx.policy)
+    && digest(readRunState(dataDir, ctx.wsHash, runId)) === digest(state), 'worktree_run_changed');
+  ctx.authorize();
+  inspectWorktree(ctx);
+  checkApplied(ctx, candidate);
+  state.sourceVerified = results.length > 0 && results.every(r => r.ok);
+  state.verificationDigest = digest(evidence);
+  state.reason = state.sourceVerified ? '' : 'verification_failed';
+  state.updatedAt = new Date(d.now()).toISOString();
+  persistStateAndIndex(dataDir, state);
+  appendAuditEvent(runDir, { type: 'source_verification', ok: state.sourceVerified, digest: state.verificationDigest });
+  return { ok: state.sourceVerified, exitCode: state.sourceVerified ? EXIT_CODES.OK : EXIT_CODES.ERROR,
+    runId, state: state.state, reason: state.reason, candidateDigest: candidate.candidateDigest, verifyReceipts: results };
+}
+
+async function integrateCheckout(ctx, opts, d, approving) {
+  const { state, runDir, dataDir, runId, policy } = ctx;
+  if (opts.force || opts.verifyResults != null || (opts.round != null && opts.round !== state.currentRound)
+      || (!approving && opts.verify !== true)) return needsHuman('worktree_verify_required');
+  const applied = state.state === RUN_STATES.APPLIED && state.applied;
+  if (!applied && (approving || state.state !== RUN_STATES.IN_REVIEW || transactionPending(ctx))) {
+    return needsHuman('worktree_writeback_required');
+  }
+  const scan = inspectWorktree(ctx);
+  const candidate = buildCandidate(ctx, scan);
+  const verdict = checkCheckoutReview(ctx, candidate, opts.verdict);
+  if (applied) {
+    checkApplied(ctx, candidate);
+  } else {
+    atomicWriteJsonSync(join(runDir, 'writeback-review.json'), verdict);
+    const undo = applyWriteback(ctx, scan, candidate, ctx.authorize, () => persistStateAndIndex(dataDir, state));
+    if (undo) return interruptedWrite(ctx, d, undo);
+    state.state = RUN_STATES.APPLIED;
+    state.applied = true;
+    state.changedFileCount = candidate.changes.length;
+    state.appliedAt = new Date(d.now()).toISOString();
+    persistStateAndIndex(dataDir, state);
+    appendAuditEvent(runDir, { type: 'worktree_applied', candidateDigest: candidate.candidateDigest });
+  }
+  if (!approving) return verifySource(ctx, d, candidate);
+  if (!passedSourceVerification(ctx, candidate)) return needsHuman('verification_failed');
+  ctx.authorize();
+  writeVerdict(runDir, state.currentRound, verdict);
+  state.state = RUN_STATES.APPROVED;
+  state.reviewerRef = verdict.reviewerRef;
+  state.approvedAt = state.updatedAt = new Date(d.now()).toISOString();
+  state.cleanupStatus = 'pending';
+  persistStateAndIndex(dataDir, state);
+  appendAuditEvent(runDir, { type: 'approved', candidateDigest: candidate.candidateDigest, reviewerRef: verdict.reviewerRef });
+  const result = cleanupCheckout(ctx, d);
+  const warnings = [];
+  const threadDeleted = result.ok && await maybeDeleteThreadOnClose(state, policy, getAdapter(d), d, runDir, warnings);
+  if (threadDeleted) persistStateAndIndex(dataDir, state);
+  return { ...result, warnings, threadDeleted };
 }
 
 async function auditCheckout(ctx, opts, d) {
@@ -405,11 +611,23 @@ async function auditCheckout(ctx, opts, d) {
   if (unexpected) violations.push({ path: '*', reason: 'worktree_unexpected_changes' });
   const hygiene = opts.hygiene
     ? await d.hygieneAudit({ workspace: scan.root, files: changedFiles, dataDir: ctx.dataDir }) : null;
+  let review = {};
+  if (!violations.length && changedFiles.length && [RUN_STATES.IN_REVIEW, RUN_STATES.APPLIED].includes(state.state)) {
+    try {
+      const current = opts.hygiene ? inspectWorktree(ctx) : scan;
+      const { patch, patchFile, patchSha256, candidateDigest, diffStat } = buildCandidate(ctx, current);
+      atomicWriteFileSync(join(runDir, patchFile), patch);
+      review = { candidateDigest, patchFile, patchSha256, diffStat };
+    } catch (error) {
+      review = { reason: worktreeFailure(error).reason };
+      violations.push({ path: '*', reason: review.reason });
+    }
+  }
   // Never replace the trusted round receipt or its cleanup fingerprint on audit.
   return {
     ok: !violations.length, exitCode: violations.length ? EXIT_CODES.WARNING : EXIT_CODES.OK,
     runId, round, state: state.state, changedFiles, changes: scan.changes, scopeViolations: violations,
-    diffStat: receipt?.diffStat, commandReceipts: receipt?.commandReceipts || [], hygiene,
+    diffStat: receipt?.diffStat, commandReceipts: receipt?.commandReceipts || [], hygiene, ...review,
     ...(unexpected ? { reason: 'worktree_unexpected_changes' } : {}),
   };
 }
@@ -594,7 +812,7 @@ function tokenizeSimpleCommand(cmd) {
   return { ok: true, argv: tokens };
 }
 
-function execVerifyCommandDefault(command, { workspace, env, timeoutMs = 120000 }) {
+function execVerifyCommandDefault(command, { workspace, env, timeoutMs = 120000, onSpawn }) {
   const parsed = tokenizeSimpleCommand(command);
   if (!parsed.ok) {
     return Promise.resolve({ command, ok: false, exitCode: null, error: parsed.error, outputExcerpt: '' });
@@ -617,8 +835,20 @@ function execVerifyCommandDefault(command, { workspace, env, timeoutMs = 120000 
       resolvePromise({ command, ok: false, exitCode: null, error: err.message, outputExcerpt: '' });
       return;
     }
+    let timedOut = false;
+    if (child.pid && onSpawn) {
+      try {
+        if (!onSpawn(child.pid)) throw new Error('Lock lost');
+      } catch {
+        timedOut = true;
+        killProcessTree(child.pid);
+      }
+    }
     const timer = setTimeout(() => {
-      if (!settled && child.pid) killProcessTree(child.pid);
+      if (!settled && child.pid) {
+        timedOut = true;
+        killProcessTree(child.pid);
+      }
     }, timeoutMs);
     const append = (d) => {
       if (output.length < 4096) output += d.toString('utf8');
@@ -635,7 +865,7 @@ function execVerifyCommandDefault(command, { workspace, env, timeoutMs = 120000 
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolvePromise({ command, ok: code === 0, exitCode: code, outputExcerpt: output.slice(0, 1000) });
+      resolvePromise({ command, ok: !timedOut && code === 0, exitCode: code, outputExcerpt: output.slice(0, 1000) });
     });
   });
 }
@@ -1192,6 +1422,7 @@ async function executeRound({
   };
 
   writeRoundReceipt(runDir, round, fullReceipt);
+  if (checkout) state.roundReceiptDigest = digest(fullReceipt);
 
   state.state = nextState;
   state.reason = reason;
@@ -1495,11 +1726,13 @@ export async function dispatchRun(opts = {}, deps) {
     if (existsSync(runDir)) return needsHuman('run_already_exists');
     const stored = redactContractForDisk(contract, d.redact);
     if (contract.workspaceMode === 'worktree') {
+      if (digest(stored.verifyCommands) !== digest(contract.verifyCommands)) return needsHuman('unsafe_verify_command');
       const ctx = worktreeContext(dataDir, { state, wsHash, runDir }, stored, policy, d);
       try {
         const created = createWorktree(ctx);
         checkout = { ctx, root: created.root };
         state.baseCommit = created.baseCommit;
+        state.bindingDigest = created.bindingDigest;
         state.worktreeFingerprint = created.fingerprint;
         state.outsideDirty = created.outsideDirty;
         state.cleanupStatus = 'retained';
@@ -1591,6 +1824,9 @@ export async function resumeRun(opts = {}, deps) {
     onRecover: makeStaleRecoverHandler(dataDir, wsHash, nowIso),
   });
   const freshState = readRunState(dataDir, wsHash, runId) || state;
+  if (isolated(freshState, contract) && transactionPending({ state: freshState, runDir })) {
+    return needsHuman('worktree_whole_rollback_required');
+  }
   if (isolated(freshState, contract) && freshState.reason === 'stale_lock_recovered') {
     return needsHuman('worktree_reconciliation_required');
   }
@@ -1728,7 +1964,9 @@ export async function applyPatchRun(opts = {}, deps) {
   }
 
   const { state, wsHash, runDir } = found;
-  if (isolated(state, readRunContract(runDir))) return needsHuman('worktree_writeback_unavailable');
+  if (isolated(state, readRunContract(runDir))) {
+    return withWorktree(dataDir, runId, found, d, ctx => integrateCheckout(ctx, opts, d, false), true);
+  }
   if (state.state !== RUN_STATES.PATCH_READY) {
     return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_state', state: state.state };
   }
@@ -2044,7 +2282,9 @@ export async function approveRun(opts = {}, deps) {
   }
 
   const { state, runDir } = found;
-  if (isolated(state, readRunContract(runDir))) return needsHuman('worktree_writeback_required');
+  if (isolated(state, readRunContract(runDir))) {
+    return withWorktree(dataDir, runId, found, d, ctx => integrateCheckout(ctx, opts, d, true), true);
+  }
   if (state.state === RUN_STATES.PATCH_READY) {
     return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'patch_not_applied', message: 'Apply and verify the patch before approving.' };
   }
@@ -2175,44 +2415,9 @@ export async function approveRun(opts = {}, deps) {
     };
   }
 
-  // Coverage check: every changed file must be recorded as inspected or inapplicable.
-  const coverageMap = new Map();
-  for (const c of verdict.coverage) {
-    coverageMap.set(normalizeRelPath(c.file), c.state);
-  }
-  const missingFiles = [];
-  const blockedFiles = [];
-  for (const file of changedFiles) {
-    const norm = normalizeRelPath(file);
-    const st = coverageMap.get(norm);
-    if (!st) missingFiles.push(norm);
-    else if (st === 'blocked') blockedFiles.push(norm);
-  }
-  if (missingFiles.length > 0 || blockedFiles.length > 0) {
-    return {
-      ok: false,
-      exitCode: EXIT_CODES.INVALID_CONTRACT,
-      reason: 'incomplete_coverage',
-      missingFiles,
-      blockedFiles,
-      message: 'ReviewVerdict.coverage must mark every changed file as inspected or inapplicable.',
-    };
-  }
-
-  // Q4 threshold check: independent reviewerRef required once cumulative threshold is met.
-  const substantiveFiles = changedFiles.filter((f) => !LOCKFILE_RE.test(f)).length;
-  const needsIndependent = substantiveFiles >= dailyReview.minSubstantiveFiles
-    || totalLines >= dailyReview.minChangedLines;
-  if (needsIndependent && !verdict.reviewerRef) {
-    return {
-      ok: false,
-      exitCode: EXIT_CODES.NEEDS_HUMAN,
-      reason: 'independent_reviewer_required',
-      threshold: dailyReview,
-      actual: { substantiveFiles, totalLines },
-      message: `Change meets review threshold (${dailyReview.minSubstantiveFiles} files / ${dailyReview.minChangedLines} lines); independent reviewerRef is required.`,
-    };
-  }
+  const checked = reviewCoverage(verdict, changedFiles, totalLines, dailyReview);
+  if (!checked.ok) return checked;
+  const { substantiveFiles } = checked;
 
   const nowIso = new Date(d.now()).toISOString();
   writeVerdict(runDir, state.currentRound, verdict);
@@ -2301,7 +2506,7 @@ export async function rollbackRun(opts = {}, deps) {
 
   const { wsHash, runDir } = found;
   if (isolated(found.state, readRunContract(runDir))) {
-    return withWorktree(dataDir, runId, found, d, (ctx, policy) => discardCheckout(ctx, policy, d, opts));
+    return withWorktree(dataDir, runId, found, d, (ctx, policy) => discardCheckout(ctx, policy, d, opts), 'rollback');
   }
   const lock = lifecycleLock(dataDir, wsHash, runId, d);
   if (!lock.ok) return needsHuman('lock_conflict');

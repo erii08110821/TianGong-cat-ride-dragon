@@ -291,7 +291,7 @@ export const REPO_POLICY_BOOL_TRUE_ONLY_KEYS = Object.freeze([
 
 export const REPO_POLICY_ENUM_ORDER_MAP = Object.freeze({
   'catRideDragon.defaultSandbox': Object.freeze(['workspace-write', 'read-only']),
-  'catRideDragon.defaultWorkspaceMode': Object.freeze(['in-place', 'patch-only'])
+  'catRideDragon.defaultWorkspaceMode': Object.freeze(['in-place', 'worktree', 'patch-only'])
 });
 
 export const REPO_POLICY_UNION_ARRAY_KEYS = Object.freeze([

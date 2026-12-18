@@ -1237,7 +1237,7 @@ export type PanelExtendedRpcMethod =
 export type CatRideDragonReasoningEffort = '' | 'low' | 'medium' | 'high' | 'xhigh';
 export type CatRideDragonProxyMode = 'inherit_system' | 'none';
 export type CatRideDragonSandbox = 'workspace-write' | 'read-only';
-export type CatRideDragonWorkspaceMode = 'in-place' | 'patch-only';
+export type CatRideDragonWorkspaceMode = 'in-place' | 'worktree' | 'patch-only';
 export type CatRideDragonLoginStatus = 'logged_in' | 'not_logged_in' | 'unknown';
 
 export interface CatRideDragonSettings {
