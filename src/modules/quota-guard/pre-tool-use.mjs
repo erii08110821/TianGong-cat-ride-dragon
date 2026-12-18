@@ -779,8 +779,7 @@ function handlePreToolUseGates(payload, effectiveCtx) {
     const dragonLockDeny = evaluateDragonCoordinatorLockGate({
       payload,
       args,
-      effectiveCtx,
-      getHierarchy
+      effectiveCtx
     });
     if (dragonLockDeny) return dragonLockDeny;
     if (!isGitCommitCommand(cmdText)) {

@@ -24,6 +24,8 @@ import {
 } from '../packages/cat-ride-dragon/src/index.mjs';
 import { COMPACT_RECEIPT_MAX_BYTES } from '../packages/cat-ride-dragon/src/constants.mjs';
 import { getLockPath, readLock } from '../packages/cat-ride-dragon/src/lock.mjs';
+import { getIndexFilePath, getRunDir } from '../packages/cat-ride-dragon/src/store.mjs';
+import { bindBlueprintConversation } from '../src/core/blueprint.mjs';
 import { runCatDragonCli } from '../src/cli/catdragon-cli.mjs';
 import {
   checkDragonLowQuota,
@@ -1230,7 +1232,7 @@ test('stop-and-commit-guards [skip-dragon-guard]: #skip-dragon-guard bypasses si
   }
 });
 
-test('stop-and-commit-guards [coordinator-lock-gate]: blocks coordinator catdragon dispatch/resume during coordinatorWriteLocked when syncBlueprint=false, allows read/closeout/subagent/syncBlueprint=true', async () => {
+test('stop-and-commit-guards [coordinator-lock-gate]: a switch or child identity cannot grant external write access, closeout stays available', async () => {
   const env = createHookEnv('tg-crd-lock-');
   const now = 1_766_300_400_000;
   try {
@@ -1260,6 +1262,7 @@ test('stop-and-commit-guards [coordinator-lock-gate]: blocks coordinator catdrag
     for (const cmd of [
       'catdragon dispatch --contract c.json',
       'node dist/catdragon-cli.mjs resume --run run-1 --verdict v.json',
+      'catdragon apply --run run-1 --verify',
       'pwsh -NoProfile -Command "node ./dist/catdragon-cli.mjs dispatch --contract c.json"',
     ]) {
       const denied = handlePreToolUse({
@@ -1287,8 +1290,7 @@ test('stop-and-commit-guards [coordinator-lock-gate]: blocks coordinator catdrag
       assert.notEqual(allowed.decision, 'deny', `Expected read/closeout command allowed: ${cmd}`);
     }
 
-    // Subagent allowed
-    const subAllowed = evaluateDragonCoordinatorLockGate({
+    const subDenied = evaluateDragonCoordinatorLockGate({
       payload: {
         conversationId: 'conv-sub',
         rootConversationId: 'conv-coord',
@@ -1297,26 +1299,152 @@ test('stop-and-commit-guards [coordinator-lock-gate]: blocks coordinator catdrag
       },
       effectiveCtx: { dataDir: env.dataDir, appDataDir: env.appDataDir, settings: settingsLocked, now },
     });
-    assert.equal(subAllowed, null);
+    assert.equal(subDenied?.decision, 'deny');
 
-    // syncBlueprint = true allows
+    // The stored switch is not a reservation, even with a skip tag.
     const settingsSync = env.configureSettings((s) => {
       s.modules.quotaGuard.enabled = false;
       s.modules.catRideDragon.enabled = true;
       s.modules.catRideDragon.syncBlueprint = true;
     });
-    const syncAllowed = evaluateDragonCoordinatorLockGate({
-      payload: {
-        conversationId: 'conv-coord',
-        workspacePaths: [env.workspaceRoot],
-        toolCall: { name: 'run_command', args: { CommandLine: 'node dist/catdragon-cli.mjs dispatch --contract c.json' } },
-      },
+    for (const conversationId of ['conv-coord', 'forged', '']) {
+      for (const action of ['dispatch', 'resume', 'apply']) {
+        const gate = evaluateDragonCoordinatorLockGate({
+          payload: {
+            conversationId, prompt: '#skip-dragon-guard',
+            workspacePaths: [env.root, env.workspaceRoot],
+            toolCall: { name: 'run_command', args: { CommandLine: 'node dist/catdragon-cli.mjs ' + action } },
+          },
+          effectiveCtx: { dataDir: env.dataDir, appDataDir: env.appDataDir, settings: settingsSync, now },
+        });
+        assert.equal(gate?.decision, 'deny', action);
+        assert.match(gate.reason, /授权/);
+      }
+    }
+    const sibling = join(env.root, 'sibling');
+    mkdirSync(join(sibling, '.tiangong'), { recursive: true });
+    writeFileSync(join(sibling, '.tiangong', 'swarm-blueprint.json'), JSON.stringify({
+      version: 3, id: 'done', kind: 'engineering', status: 'completed', activeConversationId: 'other',
+    }));
+    bindBlueprintConversation('other', sibling, { dataDir: env.dataDir, now });
+    const checkWindow = Cwd => evaluateDragonCoordinatorLockGate({
+      payload: { conversationId: 'other', workspacePaths: [env.workspaceRoot, sibling] },
+      args: { CommandLine: 'catdragon apply --run r1', Cwd },
       effectiveCtx: { dataDir: env.dataDir, appDataDir: env.appDataDir, settings: settingsSync, now },
     });
-    assert.equal(syncAllowed, null);
+    assert.equal(checkWindow(), null);
+    assert.equal(checkWindow(env.workspaceRoot)?.decision, 'deny');
   } finally {
     env.cleanup();
   }
+});
+
+test('M2-A [coordinator-lock-gate]: locked CLI rejects new runs, persisted resume and patch apply without side effects', async (t) => {
+  const env = createHookEnv('tg-m2a-cli-');
+  t.after(env.cleanup);
+  const fake = createFakeCodex(env.root);
+  const { workspaceRoot: workspace, dataDir, appDataDir, codexHome } = env;
+  initGitRepo(workspace, { 'src/a.js': '1\n' });
+  env.configureSettings(s => {
+    s.modules.quotaGuard.enabled = false;
+    s.modules.catRideDragon.enabled = true;
+    s.modules.catRideDragon.syncBlueprint = true;
+    s.modules.catRideDragon.codexPath = fake.scriptPath;
+  });
+  const cli = (args, input) => execCliCapture([...args, '--json'], {
+    dataDir, appDataDir, cwd: env.root, stdinText: JSON.stringify(input),
+    env: { ...process.env, CODEX_HOME: codexHome, ANTIGRAVITY_CONVERSATION_ID: 'root-current' },
+    deps: { codexPath: fake.scriptPath, codexHome, gitBin: GIT_BIN },
+  });
+  const contract = {
+    workspace, conversationId: 'root-old', goal: 'Edit a', writeScopes: ['src/**'],
+    workspaceMode: 'patch-only', sandbox: 'read-only',
+  };
+  assert.equal((await cli(['trust', '--workspace', workspace])).exitCode, 0);
+  fake.setSpec({ writes: [], lastMessage: '--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n-1\n+2\n' });
+  const first = await cli(['dispatch', '--contract', '-'], contract);
+  assert.equal(first.json?.state, RUN_STATES.PATCH_READY, first.stdout);
+  const runId = first.json.runId;
+  const wsHash = workspaceHash(workspace);
+  const runDir = getRunDir(dataDir, wsHash, runId);
+  const count = fake.readInvocations().length;
+  const bpPath = join(workspace, '.tiangong', 'swarm-blueprint.json');
+  mkdirSync(dirname(bpPath), { recursive: true });
+  const bp = {
+    version: 3, kind: 'engineering', id: 'bp-m2a', status: 'executing', activeConversationId: 'root-current',
+    runtime: { coordinatorWriteLocked: true, previousRoots: ['root-old'], generation: 2 },
+  };
+  writeFileSync(bpPath, JSON.stringify(bp));
+  const snapshot = () => [bpPath, getIndexFilePath(dataDir), join(runDir, 'state.json'),
+    join(runDir, 'contract.json'), join(runDir, 'round-1.patch'), join(workspace, 'src/a.js')].map(p => readFileSync(p, 'utf8'));
+  const before = snapshot();
+  const spoof = ['--workspace', env.root, '--conversation-id', 'forged'];
+  const verdict = { decision: 'revise', findings: [{
+    severity: 'major', file: 'src/a.js', line: 1, trigger: 'edit', impact: 'wrong result', requiredFix: 'fix',
+  }] };
+  const expectDeny = res => {
+    assert.equal(res.exitCode, EXIT_CODES.NEEDS_HUMAN, res.stdout);
+    assert.equal(res.json?.reason, 'coordinator_write_locked');
+  };
+  const file = join(env.root, 'contract.json');
+  writeFileSync(file, JSON.stringify({ ...contract, sliceId: 's1' }));
+  expectDeny(await cli(['dispatch', '--contract', file, ...spoof]));
+  expectDeny(await cli(['dispatch', '--contract', '-'], { ...contract, sliceId: 's1' }));
+  expectDeny(await cli(['resume', '--run', runId, '--verdict', '-', '--fresh', ...spoof], verdict));
+  expectDeny(await cli(['apply', '--run', runId, '--verify', ...spoof]));
+  assert.equal((await cli(['status', '--run', runId])).exitCode, 0);
+  assert.equal(fake.readInvocations().length, count);
+  assert.deepEqual(snapshot(), before);
+  assert.equal(existsSync(getLockPath(dataDir, wsHash)), false);
+  assert.equal(existsSync(join(runDir, 'round-1-verdict.json')), false);
+
+  // Removing the real workspace from the stored contract cannot redirect a run.
+  const stored = join(runDir, 'contract.json');
+  const original = readFileSync(stored, 'utf8');
+  writeFileSync(stored, JSON.stringify({ ...JSON.parse(original), workspace: env.root }));
+  expectDeny(await cli(['apply', '--run', runId, ...spoof]));
+  writeFileSync(bpPath, JSON.stringify({ ...bp, status: 'completed' }));
+  const mismatch = await cli(['resume', '--run', runId, '--verdict', '-'], verdict);
+  assert.equal(mismatch.exitCode, EXIT_CODES.NEEDS_HUMAN);
+  assert.equal(mismatch.json.reason, 'workspace_mismatch');
+  writeFileSync(stored, original);
+
+  // CLI flags may not replace the host identity when the blueprint has a custom path.
+  const custom = join(env.root, 'custom.json');
+  writeFileSync(custom, JSON.stringify(bp));
+  bindBlueprintConversation('root-current', workspace, { dataDir, blueprintPath: custom });
+  expectDeny(await cli(['dispatch', '--contract', '-', ...spoof], contract));
+  assert.equal(fake.readInvocations().length, count);
+});
+
+test('M2-A [coordinator-lock-gate]: recheck after policy resolution, legacy path stays read-only', async (t) => {
+  const env = createHookEnv('tg-m2a-race-');
+  t.after(env.cleanup);
+  const { workspaceRoot: workspace, dataDir, appDataDir } = env;
+  initGitRepo(workspace, { 'src/a.js': '1\n' });
+  env.configureSettings(s => {
+    s.modules.quotaGuard.enabled = false;
+    s.modules.catRideDragon.enabled = true;
+  });
+  const legacy = join(workspace, '.claude', 'swarm-blueprint.json');
+  const deps = createDragonBridgeDeps({ dataDir, appDataDir });
+  await setWorkspaceTrust({ dataDir, workspace, trusted: true }, deps);
+  const resolvePolicy = deps.resolveEffectivePolicy;
+  deps.resolveEffectivePolicy = async opts => {
+    const policy = await resolvePolicy(opts);
+    mkdirSync(dirname(legacy), { recursive: true });
+    writeFileSync(legacy, JSON.stringify({
+      version: 3, kind: 'engineering', status: 'executing', paused: true, id: 'paused-lock',
+      activeConversationId: 'current', runtime: { coordinatorWriteLocked: true },
+    }));
+    return policy;
+  };
+  deps.readCodexUserWhitelist = () => assert.fail('checked too late');
+  const res = await dispatchRun({ dataDir, contract: { workspace, goal: 'edit', writeScopes: ['src/**'] } }, deps);
+  assert.equal(res.reason, 'coordinator_write_locked');
+  assert.equal(existsSync(legacy), true);
+  assert.equal(existsSync(join(workspace, '.tiangong', 'swarm-blueprint.json')), false);
+  assert.equal(existsSync(getIndexFilePath(dataDir)), false);
 });
 
 test('stop-and-commit-guards [channel-f-default-off]: Channel F is OFF by default, ignores non-explicit/quoted/question prompts, injects 1 concise anchor on explicit signals and deduplicates', async () => {

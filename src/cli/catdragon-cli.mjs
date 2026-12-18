@@ -423,6 +423,8 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
     appDataDir: ioOpts.appDataDir,
     quotaSamplesPath: ioOpts.quotaSamplesPath,
     conversationId: convIdHint,
+    // An explicit flag or contract must never hide the host's blueprint binding.
+    hostConversationId: envConvId,
     overrides: {
       env,
       ...(ioOpts.deps || {}),

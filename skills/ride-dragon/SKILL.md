@@ -88,4 +88,4 @@ description: >-
 
 - **Q5 Codex 线程留存**：运行期间保留 `thread_id` 支持 `resume`；设置项 `autoDeleteThreadOnClose`（默认 `false`，仓库策略硬拒绝）开启时，`approve` 与 `rollback` 结案会自动执行 best-effort `codex delete --force <uuid>`（失败仅记告警不阻断结案）。
 - **双出口未审结门禁**：当前会话存在 `IN_REVIEW / APPLIED / PATCH_READY / SCOPE_VIOLATION / SCOPE_REVERTED / FAILED` 回合时，`Stop`（独立于 `quotaGuard.enabled`）与 `PreToolUse(git commit)` 均会拦截；若用户确需单次跳过未审结拦截，可在消息中附带 `#skip-dragon-guard`（仅跳过门禁提示并记审计事件，绝不跳过沙箱、脱敏或越界审计）。
-- **Swarm 写锁协同**：当活跃工程蓝图开启 `coordinatorWriteLocked` 且 `syncBlueprint` 为关闭态时，主规划者直接调用 `catdragon dispatch` / `resume` 会被拦截，只读/收口命令（`status` / `audit` / `rollback` / `cancel` / `doctor`）始终放行。
+- **Swarm 写锁协同**　活跃工程蓝图的 `coordinatorWriteLocked` 生效时，禁止直接运行 `catdragon dispatch`、`resume` 和 `apply`。`syncBlueprint`、会话 ID 和切片 ID 均不能授予写权。请使用蓝图原生切片派工。查询和收尾命令（`status`、`audit`、`rollback`、`cancel`、`doctor`）仍按各自条件执行。

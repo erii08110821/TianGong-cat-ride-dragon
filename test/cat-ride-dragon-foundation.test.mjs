@@ -622,7 +622,7 @@ test('project-policy: 原有 10 键保持不变且 4 类 catRideDragon 策略算
     assert.ok(repoLoaded.ignoredKeys.includes('catRideDragon.defaultSandbox'));
     assert.equal(Object.hasOwn(repoLoaded.overrides, 'catRideDragon.defaultSandbox'), false);
 
-    // 4. privateOverlay 允许局部开关/模型，但仍硬拒绝 catRideDragon.schemaVersion
+    // 4. 保留局部偏好，但不能越过全局关闭或写权限限制。
     const savedPriv = savePrivatePolicyOverlay(wsRoot, {
       overrides: {
         'catRideDragon.schemaVersion': 9,
@@ -652,10 +652,49 @@ test('project-policy: 原有 10 键保持不变且 4 类 catRideDragon 策略算
 
     const withPriv = resolveEffectivePolicy(strictBase, wsRoot, { dataDir, now: 1_800_000_020_000 });
     assert.equal(withPriv.settings.modules.catRideDragon.schemaVersion, 1);
-    assert.equal(withPriv.settings.modules.catRideDragon.enabled, true);
+    assert.equal(withPriv.settings.modules.catRideDragon.enabled, false);
     assert.equal(withPriv.settings.modules.catRideDragon.defaultSandbox, 'read-only');
     assert.ok(withPriv.deniedKeys.includes('catRideDragon.schemaVersion'));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('M2-A private policy cannot widen repository limits or grant blueprint access', t => {
+  const root = mkdtempSync(join(tmpdir(), 'tg-m2a-policy-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const ws = join(root, 'project');
+  const dataDir = join(root, 'data');
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
+  const base = cloneDefaults();
+  base.modules.catRideDragon.enabled = true;
+  writeFileSync(getRepoPolicyPath(ws), JSON.stringify({ version: 1, overrides: {
+    'catRideDragon.defaultSandbox': 'read-only',
+    'catRideDragon.defaultWorkspaceMode': 'patch-only',
+    'catRideDragon.maxRounds': 2,
+    'catRideDragon.extraDenyReadGlobs': ['**/private/**'],
+  } }));
+  savePrivatePolicyOverlay(ws, { overrides: {
+    'modules.catRideDragon.syncBlueprint': true,
+    'catRideDragon.enabled': false,
+    'catRideDragon.defaultSandbox': 'workspace-write',
+    'catRideDragon.defaultWorkspaceMode': 'in-place',
+    'catRideDragon.maxRounds': 4,
+    'catRideDragon.disableCodexMcp': false,
+    'catRideDragon.extraDenyReadGlobs': ['**/temp/**'],
+    'catRideDragon.timeoutSec': 120,
+  } }, { dataDir });
+  const result = resolveEffectivePolicy(base, ws, { dataDir });
+  const policy = result.settings.modules.catRideDragon;
+  assert.equal(policy.defaultSandbox, 'read-only');
+  assert.equal(policy.defaultWorkspaceMode, 'patch-only');
+  assert.equal(policy.maxRounds, 2);
+  assert.equal(policy.disableCodexMcp, true);
+  assert.equal(policy.enabled, false);
+  assert.equal(policy.syncBlueprint, false);
+  assert.equal(policy.timeoutSec, 120);
+  assert.deepEqual(policy.extraDenyReadGlobs, ['**/private/**', '**/temp/**']);
+  assert.equal(result.sources['catRideDragon.maxRounds'], 'repo');
+  assert.equal(result.sources['catRideDragon.timeoutSec'], 'private');
+  assert.ok(result.relaxedKeys.includes('catRideDragon.defaultSandbox'));
 });

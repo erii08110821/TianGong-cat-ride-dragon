@@ -6,13 +6,17 @@
  * Zero third-party runtime dependencies (Node.js built-ins only).
  */
 
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { readQuotaSamples } from '../../core/antigravity-db.mjs';
+import { getBlueprintBinding, readBlueprint } from '../../core/blueprint.mjs';
+import { REPO_FILE_NAMES, getRepoTiangongPath } from '../../core/repo-tiangong.mjs';
 import { resolveEffectivePolicy } from '../../core/project-policy.mjs';
 import { redactCredentialText, redactSensitiveText } from '../../core/privacy-redact.mjs';
 import { auditWorkspaceHygiene, formatHygieneFindings } from '../../core/repo-hygiene-audit.mjs';
 import { DEFAULT_SETTINGS, getPluginDataDir, loadSettings } from '../../core/settings.mjs';
 import { wrapUntrustedContent } from '../../core/untrusted-fence.mjs';
-import { workspaceHash } from '../../core/workspace-key.mjs';
+import { normalizeWorkspaceRoot, resolveGitMainWorktreeRoot, workspaceHash } from '../../core/workspace-key.mjs';
 import { isConversationInWindDown } from '../quota-guard/helpers.mjs';
 
 /**
@@ -24,6 +28,48 @@ import { isConversationInWindDown } from '../quota-guard/helpers.mjs';
 export function redactDragonText(input) {
   const step1 = redactSensitiveText(String(input ?? ''));
   return redactCredentialText(step1);
+}
+
+// Read only. resolveBlueprintPath can migrate legacy files, and a conversation
+// binding alone can point away from the actual target. Neither is authorization.
+export function findDragonWriteLock({ workspaces, conversationIds, workspacePaths = [], dataDir, now }) {
+  const paths = new Set();
+  const roots = new Set(workspaces.filter(dir => typeof dir === 'string' && dir.trim() && !dir.includes('\0')));
+  for (const id of new Set(conversationIds)) {
+    if (!id) continue;
+    const binding = getBlueprintBinding(id, { dataDir, now });
+    if (binding?.blueprintPath && existsSync(binding.blueprintPath)) {
+      paths.add(binding.blueprintPath);
+      if (binding.workspaceRoot) roots.add(binding.workspaceRoot);
+    }
+  }
+  // A window can list unrelated repositories. Prefer an explicit target or
+  // current binding there. The runner always supplies actual paths directly.
+  if (workspacePaths.length === 1 || roots.size === 0) {
+    for (const path of workspacePaths) roots.add(path);
+  }
+  function addRoot(root) {
+    const path = getRepoTiangongPath(root, 'blueprint');
+    paths.add(existsSync(path) ? path : join(root, '.claude', REPO_FILE_NAMES.blueprint));
+  }
+  for (const workspace of roots) {
+    if (typeof workspace !== 'string' || !workspace.trim() || workspace.includes('\0')) continue;
+    const root = normalizeWorkspaceRoot(workspace, { collapseWorktree: false, requireExists: false });
+    for (let dir = resolve(root); ; dir = dirname(dir)) {
+      addRoot(dir);
+      if (existsSync(join(dir, '.git'))) {
+        addRoot(resolveGitMainWorktreeRoot(dir));
+        break;
+      }
+      if (dirname(dir) === dir) break;
+    }
+  }
+  for (const path of paths) {
+    const bp = readBlueprint(path);
+    if (bp?.kind === 'engineering' && bp.runtime?.coordinatorWriteLocked === true
+        && !['draft', 'completed', 'abandoned'].includes(bp.status)) return bp;
+  }
+  return null;
 }
 
 /**
@@ -139,6 +185,7 @@ export function checkDragonLowQuota({
  *   appDataDir?: string,
  *   quotaSamplesPath?: string,
  *   conversationId?: string,
+ *   hostConversationId?: string,
  *   now?: () => number,
  *   overrides?: Record<string, unknown>
  * }} [opts]
@@ -149,6 +196,7 @@ export function createDragonBridgeDeps(opts = {}) {
     appDataDir,
     quotaSamplesPath,
     conversationId = '',
+    hostConversationId = '',
     now,
     overrides = {}
   } = opts || {};
@@ -172,6 +220,14 @@ export function createDragonBridgeDeps(opts = {}) {
     },
 
     workspaceKey: (workspace) => workspaceHash(workspace, { requireExists: false }),
+
+    isCoordinatorWriteLocked: ({ workspaces, conversationIds, dataDir: callDataDir }) =>
+      Boolean(findDragonWriteLock({
+        workspaces,
+        conversationIds: [...conversationIds, conversationId, hostConversationId],
+        dataDir: callDataDir || dataDir,
+        now: getNowMs(),
+      })),
 
     redact: (input) => redactDragonText(input),
 

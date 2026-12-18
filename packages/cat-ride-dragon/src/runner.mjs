@@ -146,6 +146,7 @@ export function createDefaultDeps(overrides = {}) {
       reason: 'no_hygiene_auditor_injected',
     }),
     workspaceKey: (workspace) => defaultWorkspaceKey(workspace),
+    isCoordinatorWriteLocked: () => false,
     checkLowQuota: async () => ({
       blocked: false,
       mode: 'normal',
@@ -171,6 +172,25 @@ export function createDefaultDeps(overrides = {}) {
 function mergeDeps(deps) {
   if (!deps) return createDefaultDeps();
   return createDefaultDeps(deps);
+}
+
+// Synchronous host preflight. Check before policy loading (which can migrate
+// repo files), after async calls, and after a potentially slow snapshot.
+function writeDenial(d, dataDir, contract, { state, wsHash, conversationId } = {}) {
+  if (d.isCoordinatorWriteLocked({
+    dataDir,
+    workspaces: [contract.workspace, state?.workspace],
+    conversationIds: [contract.conversationId, state?.conversationId, conversationId],
+  })) {
+    return {
+      ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'coordinator_write_locked',
+      message: 'Engineering blueprint write lock active. External dispatch, resume and apply require authorization.',
+    };
+  }
+  if (state && (state.workspace !== contract.workspace || d.workspaceKey(contract.workspace) !== wsHash)) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'workspace_mismatch' };
+  }
+  return null;
 }
 
 function getAdapter(d) {
@@ -595,20 +615,21 @@ async function executeRound({
     skipBackup: contract.workspaceMode === 'patch-only',
   });
 
-  if (!baseRes.ok) {
+  const failure = baseRes.ok ? writeDenial(d, dataDir, contract, { state, wsHash }) : baseRes;
+  if (failure) {
     const nowIso = new Date(d.now()).toISOString();
     state.state = RUN_STATES.FAILED;
-    state.reason = baseRes.reason || 'snapshot_failed';
+    state.reason = failure.reason || 'snapshot_failed';
     state.updatedAt = nowIso;
-    persistStateAndIndex(dataDir, state, baseRes.message || 'Snapshot failed.');
+    persistStateAndIndex(dataDir, state, failure.message || 'Snapshot failed.');
     return {
       ok: false,
-      exitCode: baseRes.exitCode || EXIT_CODES.ERROR,
+      exitCode: failure.exitCode || EXIT_CODES.ERROR,
       runId: state.runId,
       round,
       state: state.state,
       reason: state.reason,
-      message: baseRes.message,
+      message: failure.message,
     };
   }
 
@@ -1157,6 +1178,8 @@ export async function dispatchRun(opts = {}, deps) {
     return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_args', message: 'dataDir and contract are required.' };
   }
 
+  const initialDenial = writeDenial(d, dataDir, rawContract, { conversationId });
+  if (initialDenial) return initialDenial;
   const { globalEnabled, policy } = normalizePolicy(
     await d.resolveEffectivePolicy({ workspace: rawContract.workspace, dataDir }),
   );
@@ -1219,6 +1242,8 @@ export async function dispatchRun(opts = {}, deps) {
   }
 
   const contract = clamped.contract;
+  const denied = writeDenial(d, dataDir, contract, { conversationId: rawContract.conversationId });
+  if (denied) return denied;
   const whitelist = d.readCodexUserWhitelist({ codexHome: d.codexHome, env: d.env, homeDir: d.homeDir });
 
   if (d.platform === 'win32' && contract.workspaceMode !== 'patch-only' && contract.sandbox === 'workspace-write' && !whitelist.windowsSandbox) {
@@ -1339,6 +1364,8 @@ export async function resumeRun(opts = {}, deps) {
     return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'contract_missing', message: 'Stored contract.json is missing.' };
   }
 
+  const initialDenial = writeDenial(d, dataDir, contract, found);
+  if (initialDenial) return initialDenial;
   const { globalEnabled, policy } = normalizePolicy(
     await d.resolveEffectivePolicy({ workspace: contract.workspace, dataDir }),
   );
@@ -1351,6 +1378,8 @@ export async function resumeRun(opts = {}, deps) {
     return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'low_quota', message: quota.reason || 'Blocked by low-quota protection.' };
   }
 
+  const denied = writeDenial(d, dataDir, contract, found);
+  if (denied) return denied;
   const nowMs = d.now();
   const nowIso = new Date(nowMs).toISOString();
   checkAndRecoverStaleLock({
@@ -1482,7 +1511,11 @@ export async function applyPatchRun(opts = {}, deps) {
   if (!contract) {
     return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'contract_missing' };
   }
+  const initialDenial = writeDenial(d, dataDir, contract, found);
+  if (initialDenial) return initialDenial;
   const { policy } = normalizePolicy(await d.resolveEffectivePolicy({ workspace: contract.workspace, dataDir }));
+  const denied = writeDenial(d, dataDir, contract, found);
+  if (denied) return denied;
 
   const targetRound = round ?? state.currentRound;
   const patchPath = join(runDir, `round-${targetRound}.patch`);
@@ -1529,6 +1562,8 @@ export async function applyPatchRun(opts = {}, deps) {
     if (!baseRes.ok) {
       return { ok: false, exitCode: baseRes.exitCode || EXIT_CODES.ERROR, reason: baseRes.reason, message: baseRes.message };
     }
+    const lateDenial = writeDenial(d, dataDir, contract, found);
+    if (lateDenial) return lateDenial;
     writeRoundBaseline(runDir, targetRound, baseRes.baseline);
 
     const applied = applyUnifiedDiff({

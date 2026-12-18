@@ -929,6 +929,21 @@ function applyRepoUnionArray(effective, key, repoVal, baseVal, curVal, sources) 
   sources[key] = addedFromRepo ? 'repo' : 'global';
 }
 
+// The private overlay runs last. Compare against the already tightened value,
+// so a rejected preference also keeps its original policy source.
+function relaxesDragonPolicy(key, value, current) {
+  if (key === 'catRideDragon.enabled' || key === 'catRideDragon.syncBlueprint') {
+    return value === true && current !== true;
+  }
+  if (REPO_TIGHTEN_MAX_SET.has(key)) return value > current;
+  if (REPO_BOOL_TRUE_ONLY_SET.has(key)) return current === true && value === false;
+  if (REPO_ENUM_ORDER_SET.has(key)) {
+    const order = REPO_POLICY_ENUM_ORDER_MAP[key];
+    return order.indexOf(value) < order.indexOf(current);
+  }
+  return false;
+}
+
 /**
  * 执行 B4 四层合并算法并返回完整诊断视图（含最终生效设置、画像、来源映射与拒绝列表）
  */
@@ -1054,7 +1069,7 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot, { dataDir, n
     }
   }
 
-  // 第 1 层：本机私有 overlay（最后应用，除硬拒绝键外直接覆盖）
+  // 第 1 层：本机私有 overlay（最后应用，不能放宽猫猫骑龙的执行权限）
   const prePrivateEffective = structuredClone(effective);
   const prePrivateSources = { ...sources };
   const privateAppliedKeys = [];
@@ -1096,7 +1111,19 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot, { dataDir, n
       );
       if (!typeValid) continue;
 
-      if (setSettingByKey(effective, key, privVal)) {
+      const current = getSettingByKey(prePrivateEffective, key) ?? defVal;
+      if (relaxesDragonPolicy(key, privVal, current)) {
+        if (!relaxedKeys.includes(key)) relaxedKeys.push(key);
+        emitPolicyEvent('policy_relax_denied', {
+          action: 'deny', target: key, reason: `私有策略尝试放宽 ${key}，已保留原约束`,
+          dataDir, now, emitEvents
+        });
+        continue;
+      }
+      const next = REPO_UNION_ARRAY_SET.has(key)
+        ? sanitizePolicyGlobs([...current, ...privVal])
+        : privVal;
+      if (setSettingByKey(effective, key, next)) {
         sources[key] = 'private';
         privateAppliedKeys.push({ key, privVal });
       }

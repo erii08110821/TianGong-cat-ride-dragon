@@ -4,12 +4,11 @@
  *    - Strictly scoped by exact non-empty `conversationId` (never wildcards empty ID).
  *    - Pending runs from other conversations in the same workspace emit a lightweight non-blocking hint only.
  *    - Supports `#skip-dragon-guard` single-turn bypass (with audit event).
- * 2. `evaluateDragonCoordinatorLockGate`: blocks coordinator `run_command` calling `catdragon dispatch|resume`
- *    when an active engineering blueprint has `coordinatorWriteLocked === true` and `syncBlueprint === false`.
+ * 2. `evaluateDragonCoordinatorLockGate`: preflights dispatch, resume and apply.
+ *    The runner checks the actual contract again independently of the shell.
  * Zero third-party runtime dependencies (Node.js built-ins only).
  */
 
-import { existsSync } from 'node:fs';
 import {
   PENDING_GATE_STATES,
   listPendingRuns,
@@ -19,12 +18,6 @@ import {
   isAutomationHookPayload,
   readQuotaSamples,
 } from '../../core/antigravity-db.mjs';
-import {
-  getBlueprintBinding,
-  readBlueprint,
-  resolveBlueprintPath,
-  resolveWorkspaceHintFromPayload,
-} from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { workspaceHash } from '../../core/workspace-key.mjs';
 import {
@@ -40,9 +33,9 @@ import {
   tokenizeShellArgs,
 } from '../quota-guard/live-verification-guard.mjs';
 import { extractWrappedShellInnerCommand } from '../quota-guard/repo-hygiene-guard.mjs';
-import { redactDragonText } from './bridge.mjs';
+import { findDragonWriteLock, redactDragonText } from './bridge.mjs';
 
-const BLOCKED_COORDINATOR_SUBCOMMANDS = new Set(['dispatch', 'resume']);
+const BLOCKED_COORDINATOR_SUBCOMMANDS = new Set(['dispatch', 'resume', 'apply']);
 const NODE_BINARIES = new Set(['node', 'node.exe', 'bun', 'deno', 'tsx']);
 const NODE_VALUE_FLAGS = new Set([
   '-r', '--require', '--import', '--loader', '--experimental-loader',
@@ -368,19 +361,17 @@ function detectBlockedCatDragonSubcommand(commandText, depth = 0) {
 }
 
 /**
- * Blocks top-level coordinator `run_command` invoking `catdragon dispatch` or `catdragon resume`
- * when an active engineering blueprint has `coordinatorWriteLocked === true` and `syncBlueprint === false`.
+ * A child identity or syncBlueprint switch never grants external write authority.
  * Allows read/closeout commands (`status`, `audit`, `rollback`, `cancel`, `doctor`, etc.).
  */
 export function evaluateDragonCoordinatorLockGate({
   payload = {},
   args,
   effectiveCtx = {},
-  getHierarchy,
 } = {}) {
   const settings = effectiveCtx?.settings;
   const crd = settings?.modules?.catRideDragon;
-  if (!settings?.enabled || !crd?.enabled || crd?.syncBlueprint) {
+  if (!settings?.enabled || !crd?.enabled) {
     return null;
   }
 
@@ -392,45 +383,19 @@ export function evaluateDragonCoordinatorLockGate({
   if (!blockedSubcommand) return null;
 
   const conversationId = String(payload?.conversationId || '').trim();
-  if (!conversationId) return null;
-
-  if (payload?.rootConversationId && payload.rootConversationId !== conversationId) {
-    return null;
-  }
-
   const dataDir = effectiveCtx?.dataDir;
-  const appDataDir = effectiveCtx?.appDataDir;
   const now = effectiveCtx?.now ?? Date.now();
-  const hierarchy = typeof getHierarchy === 'function'
-    ? getHierarchy()
-    : getConversationHierarchy(conversationId, {
-        appDataDir,
-        resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now }),
-      });
-  if (hierarchy?.self?.isChild) return null;
-
-  const wsHint = resolveWorkspaceHintFromPayload(payload);
-  const binding = getBlueprintBinding(conversationId, { dataDir, now });
-  if (!wsHint && !binding) return null;
-
-  const bpPath = resolveBlueprintPath(conversationId, {
-    workspaceRoot: wsHint,
-    workspacePaths: payload?.workspacePaths,
-    cwd: payload?.cwd,
+  const bp = findDragonWriteLock({
+    workspaces: [effectiveArgs.Cwd, effectiveArgs.cwd, payload.workspaceRoot, payload.cwd],
+    workspacePaths: Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [],
+    conversationIds: [conversationId, payload.rootConversationId],
     dataDir,
     now,
   });
-  const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
-  if (!bp || bp.kind !== 'engineering') return null;
-  if (bp.status === 'completed' || bp.status === 'abandoned' || bp.status === 'draft') return null;
-
-  const isOwnerOrPrevRoot = bp.activeConversationId === conversationId
-    || (Array.isArray(bp.runtime?.previousRoots) && bp.runtime.previousRoots.includes(conversationId));
-  if (!isOwnerOrPrevRoot) return null;
-  if (bp.runtime?.coordinatorWriteLocked !== true) return null;
+  if (!bp) return null;
 
   const reason = [
-    `【天工主规划写锁联动】当前会话处于活跃工程蓝图（${bp.id}）主规划写锁生效期且未开启 syncBlueprint，禁止直接通过 run_command 调用 catdragon ${blockedSubcommand} 绕过蓝图切片写锁。`,
+    `【天工主规划写锁联动】工程蓝图（${bp.id}）写锁生效，catdragon ${blockedSubcommand} 缺少外部派工授权。syncBlueprint 开关不能授予写权。`,
     '只读查询与收口命令（status / audit / rollback / cancel / doctor）仍可直接执行；如需派单修改代码，请按工程蓝图切片派工或先结案当前蓝图。',
   ].join('\n');
 

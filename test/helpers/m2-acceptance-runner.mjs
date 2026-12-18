@@ -1,0 +1,121 @@
+// M2-A: node test/helpers/m2-acceptance-runner.mjs --gate baseline [--fork <local bare repo>]
+// No network or real Codex sessions. A missing fork is never counted as external evidence.
+import './isolate-tiangong-home.mjs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { git, sha256, verifyM1Replay } from './m2-replay.mjs';
+
+const root = fileURLToPath(new URL('../../', import.meta.url));
+const { values } = parseArgs({ options: { gate: { type: 'string' }, fork: { type: 'string' } } });
+if (values.gate !== 'baseline') throw new Error('M2-A supports --gate baseline only');
+const files = [
+  'cat-ride-dragon-foundation', 'cat-ride-dragon-core', 'cat-ride-dragon-guards', 'cat-ride-dragon-ui',
+  'cat-ride-dragon-m2a', 'blueprint', 'blueprint-evidence', 'updater',
+].map(name => 'test/' + name + '.test.mjs');
+
+const checks = [
+  ['01-context', 'BUILTIN_DENY_READ_GLOBS has', 'TaskContract rejects traversal'],
+  ['02-protected-paths', 'TaskContract rejects traversal'],
+  ['03-policy', 'project-policy: 原有 10 键', 'M2-A private policy'],
+  ['04-contract', 'clampContractToPolicy rejects loosening'],
+  ['05-disabled-trust-lock', 'gates: disabled, untrusted workspace'],
+  ['06-stale-lock', 'stale_lock_recovered marks crashed run'],
+  ['07-copy', 'independent copyFileSync backup'],
+  ['08-rollback', 'two-phase rollback aborts'],
+  ['09-ignored', '.gitignore-ignored'],
+  ['10-pending', '[stop-outside-qg-shortcircuit]', '[commit-gate]', '[conversation-isolation]'],
+  ['11-cancel', 'dual-PID cancel kills childPid'],
+  ['12-jsonl', 'forged command receipt self-report'],
+  ['compatibility', 'settings: 老配置迁移', 'updater & release-package:', 'updater E2E:', '旧图保持原指纹',
+    'cat-ride-dragon 诊断脱敏', 'cat-ride-dragon RPC: doctor', 'cat-ride-dragon RPC: runs',
+    '[cli-entry]', 'patch-only full flow', 'Q4 review threshold', 'zero reverse imports'],
+  ['G3-denials', '[coordinator-lock-gate]: a switch', '[coordinator-lock-gate]: locked CLI',
+    '[coordinator-lock-gate]: recheck', '[coordinator-lock-gate]: compound',
+    'Swarm 新版 worker', '主规划已创建同 ID 子代理', '只读及沙箱子代理'],
+  ['worktree-spike', 'M2-A binary replay', 'M2-A detached worktree', 'M2-A unavailable worktree'],
+];
+
+function record(id, assertions) {
+  const items = assertions.map(([name, ok]) => ({ id: name, status: ok ? 'passed' : 'failed' }));
+  const status = items.length && items.every(item => item.status === 'passed') ? 'passed' : 'failed';
+  report.cases.push({ id, status, assertions: items });
+}
+
+function revision() {
+  const head = git(root, 'rev-parse', 'HEAD');
+  const diff = git(root, 'diff', '--no-ext-diff', '--no-textconv', '--binary', '--full-index', 'HEAD');
+  const untracked = git(root, 'ls-files', '--others', '--exclude-standard', '-z');
+  const candidateTree = !untracked && !git(root, 'diff', '--name-only') ? git(root, 'write-tree') : null;
+  return { head, candidateTree, worktreeSha256: sha256(head + '\0' + diff + '\0' + untracked), untracked: untracked.split('\0').filter(Boolean).length };
+}
+
+const report = {
+  gate: values.gate, startedAt: Date.now(), platform: process.platform, arch: process.arch,
+  node: process.version, git: git(root, '--version'), revision: revision(), cases: [],
+};
+const out = join(root, 'coverage', 'm2-reports');
+mkdirSync(out, { recursive: true });
+const scratch = mkdtempSync(join(tmpdir(), 'tg-m2-baseline-'));
+try {
+  const replay = verifyM1Replay(root, join(root, 'coverage', 'm2-replay'), values.fork);
+  report.replay = {
+    manifest: relative(root, join(replay.dir, 'manifest.json')), sha256: replay.sha256,
+    baseTree: replay.baseTree, local: replay.local, fork: replay.fork || null,
+  };
+  for (const [name, run] of [['zip', replay.local], ['fork', replay.fork]]) {
+    if (!run) continue;
+    record('replay-' + name, replay.steps.map((step, i) => [step.commit, run.trees[i] === step.tree]));
+  }
+
+  const result = spawnSync(process.execPath, [
+    '--import', './test/helpers/isolate-tiangong-home.mjs', '--test', '--test-reporter=tap', ...files,
+  ], {
+    cwd: root, encoding: 'utf8', timeout: 600_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true,
+    env: {
+      ...process.env, TMP: scratch, TEMP: scratch, TMPDIR: scratch, CODEX_HOME: join(scratch, 'fake-home'),
+      ANTIGRAVITY_CDP_PORT_FILE: join(scratch, 'nonexistent.port'),
+    },
+  });
+  if (result.error) throw result.error;
+  const tap = result.stdout;
+  const count = key => Number(tap.match(new RegExp('^# ' + key + ' (\\d+)$', 'm'))?.[1]);
+  const tests = Object.fromEntries(['tests', 'pass', 'fail', 'cancelled', 'skipped', 'todo'].map(key => [key, count(key)]));
+  report.tests = { ...tests, files, exitCode: result.status, tapSha256: sha256(tap) };
+  const passed = [...tap.matchAll(/^\s*ok \d+ - (.+)$/gm)].map(m => m[1]);
+  for (const [id, ...names] of checks) {
+    record(id, names.map(name => {
+      const title = passed.find(s => s.includes(name));
+      return [title || name, Boolean(title)];
+    }));
+  }
+  record('suite', [
+    ['process-exit', result.status === 0], ['tests', tests.tests > 0 && tests.tests === tests.pass],
+    ...['fail', 'cancelled', 'skipped', 'todo'].map(key => [key, tests[key] === 0]),
+    ['same-revision', report.revision.worktreeSha256 === revision().worktreeSha256],
+  ]);
+  if (result.status !== 0) report.failure = tap.match(/^\s*not ok \d+ - .+$/m)?.[0]?.trim() || 'test process failed';
+} catch (error) {
+  report.failure = String(error.message).split('\n')[0];
+} finally {
+  try {
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+  } catch {
+    report.failure ||= 'Unable to clean temporary test directory';
+  }
+  const copies = [report.replay?.local, report.replay?.fork].filter(Boolean);
+  report.cleanup = { copies: copies.length, removed: copies.filter(c => c.cleaned).length, scratchRemoved: !existsSync(scratch) };
+  record('cleanup', [['copies', copies.length > 0 && copies.every(c => c.cleaned)], ['scratch', report.cleanup.scratchRemoved]]);
+  const failed = report.cases.filter(c => c.status !== 'passed');
+  report.status = !report.failure && !failed.length ? 'passed' : 'failed';
+  report.completedAt = Date.now();
+  const json = JSON.stringify(report, null, 2) + '\n';
+  const path = join(out, 'm2-baseline.json');
+  writeFileSync(path, json);
+  console.log(JSON.stringify({ status: report.status, tests: report.tests?.tests, cases: report.cases.length,
+    failed, failure: report.failure, path, sha256: sha256(json) }));
+  if (report.status !== 'passed') process.exitCode = 1;
+}
