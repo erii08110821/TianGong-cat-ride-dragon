@@ -43,10 +43,12 @@ import {
 import { readRunState } from '../../packages/cat-ride-dragon/src/store.mjs';
 import { createDragonBridgeDeps } from '../../src/modules/cat-ride-dragon/bridge.mjs';
 import { dispatchHookEvent } from '../../src/hooks/dispatch.mjs';
-import { collectReleaseBundle, REQUIRED_CORE_FILES, DEPLOY_FILES } from '../../src/core/release-package.mjs';
+import { REQUIRED_CORE_FILES, DEPLOY_FILES } from '../../src/core/release-package.mjs';
 import { cloneDefaults, saveSettings } from '../../src/core/settings.mjs';
 import { workspaceHash } from '../../src/core/workspace-key.mjs';
 import { runCatDragonCli } from '../../src/cli/catdragon-cli.mjs';
+import { npmCommand, testSummary } from '../../scripts/lib/verification.mjs';
+import { releaseVersion, verifyDistribution } from '../../scripts/verify-distribution.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -108,19 +110,18 @@ function hasUtf8Bom(buf) {
 
 function runSubprocess(cmd, args, { cwd = REPO_ROOT, env = process.env, timeoutMs = 600_000 } = {}) {
   const childEnv = ensureGitOnEnv(env);
-  const useShell = process.platform === 'win32' && /\.cmd$/i.test(cmd);
   const res = spawnSync(cmd, args, {
     cwd,
     env: childEnv,
     encoding: 'utf8',
     timeout: timeoutMs,
     maxBuffer: 32 * 1024 * 1024,
-    shell: useShell,
+    shell: false,
     windowsHide: true,
   });
   return {
     ok: res.status === 0 && !res.error,
-    status: res.status ?? (res.error ? 1 : 0),
+    status: res.status ?? 1,
     stdout: String(res.stdout || ''),
     stderr: String(res.stderr || ''),
     error: res.error ? String(res.error.message || res.error) : '',
@@ -223,7 +224,7 @@ function runGatePackaging() {
   let changelogOk = false;
   try {
     const buf = readFileSync(join(REPO_ROOT, 'CHANGELOG.md'));
-    const extract = runSubprocess(process.execPath, ['scripts/extract-release-notes.mjs', '0.1.0', '--strict']);
+    const extract = runSubprocess(process.execPath, ['scripts/extract-release-notes.mjs', releaseVersion(), '--strict']);
     changelogOk = !hasUtf8Bom(buf)
       && extract.ok
       && extract.stdout.includes('rules/AGENTS.md')
@@ -578,17 +579,22 @@ function runGateAudit() {
 }
 
 function runGateFullSuite() {
-  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const buildRes = runSubprocess(npmCmd, ['run', 'build'], { timeoutMs: 300_000 });
+  const run = (op, timeoutMs = 300_000) => {
+    const res = runSubprocess(...npmCommand(op), { timeoutMs });
+    const summary = op === 'test' ? testSummary(res) : { ok: res.ok, exitCode: res.status };
+    if (!summary.ok) process.exitCode = summary.exitCode || 1;
+    process.stdout.write(JSON.stringify({ operation: op, ...summary }) + '\n');
+    return summary;
+  };
+  const buildRes = run('build');
   const buildOk = buildRes.ok && existsSync(join(REPO_ROOT, 'dist', 'catdragon-cli.mjs'));
 
-  const testRes = runSubprocess(npmCmd, ['test'], { timeoutMs: 900_000 });
-  const releaseRes = runSubprocess(npmCmd, ['run', 'build:release'], { timeoutMs: 300_000 });
-  let releaseOk = releaseRes.ok;
+  const testRes = buildOk && run('test', 1_800_000);
+  const releaseRes = testRes?.ok && run('build:release');
+  let releaseOk = Boolean(releaseRes?.ok);
   if (releaseOk) {
     try {
-      const bundle = collectReleaseBundle(REPO_ROOT);
-      releaseOk = Boolean(bundle?.version && Array.isArray(bundle?.files) && bundle.files.length >= REQUIRED_CORE_FILES.length);
+      verifyDistribution(join(REPO_ROOT, 'release'));
     } catch {
       releaseOk = false;
     }
@@ -597,7 +603,7 @@ function runGateFullSuite() {
   return [
     buildCase('full-build-test-release', [
       ['build-ok', buildOk],
-      ['npm-test-ok', testRes.ok],
+      ['npm-test-ok', Boolean(testRes?.ok)],
       ['release-bundle-ok', releaseOk],
     ]),
   ];
@@ -1073,7 +1079,7 @@ async function main() {
 
   process.stdout.write(`Report: ${reportPath}\n`);
   process.stdout.write(`TG-ACCEPTANCE-V1 ${sha256}\n`);
-  process.exitCode = allPassed ? 0 : 1;
+  process.exitCode = allPassed ? 0 : (process.exitCode || 1);
 }
 
 main().catch((err) => {

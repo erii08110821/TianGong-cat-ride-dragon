@@ -1,8 +1,31 @@
 # 天工 · 猫猫骑龙（TianGong-cat-ride-dragon）
 
+[English](README.en.md) · [修改声明](NOTICE-FORK.md) · [安全报告](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
+
+`erii08110821/TianGong-cat-ride-dragon` 维护者于 2026-12-17 至 2026-12-18 修改上游 `v1.0.1`（`05cba78`），增加 Codex 协同、隔离写回、蓝图交接、运行状态与独立分发渠道。
+
 > **社区 Fork 声明**：本项目为基于上游 [`jlxzl/TianGong`](https://github.com/jlxzl/TianGong)（`v1.0.1`）创建的独立 Fork 仓库（`erii08110821/TianGong-cat-ride-dragon`），遵循 `GPL-3.0-only` 开源协议并保留上游版权与修改声明；独立核心目录 `packages/cat-ride-dragon/` 自身保留 `MIT` 许可且零反向依赖天工 `src/`。
 
 面向 Antigravity 2.0 的可扩展多模块个人效率与守护插件底座，在继承上游天工全部能力的基础上原生集成 **猫猫骑龙（`cat-ride-dragon` / `catdragon` / `/ride-dragon`）跨家族 Codex CLI 沙箱协同与双出口审改闭环**，并内置 **全链路上下文洞察与会话三 Tab（Context Insights & Fleet）**、**天工目录、即时记忆与主动演进**、**额度守卫、事中安全围栏与 Swarm 编排增强（Quota Guard）**、**本地开发服务器管理（Dev Servers）** 与 **Google Flow 独立配额生图编排（`flow-image`）** 核心能力。
+
+## 从一件小任务开始
+
+先按下方[安装说明](#安装与使用)安装并刷新插件。准备 Git、官方 Codex CLI 和可用的本机登录，在「设置 › Agent 守卫与编排」运行 Doctor。只有了解将发送给模型的代码范围后，才开启模块并授权具体仓库。可从插件根目录运行 `node dist/catdragon-cli.mjs trust --workspace "<仓库根目录>" --json`，撤销时追加 `--revoke`。登录、信任和单次任务授权各自独立。
+
+| 执行模式 | 何时选用 | 回到源仓的时机 |
+| --- | --- | --- |
+| `in-place`（默认） | 允许直接编辑当前工作区 | 执行时已写入，审后批准或回滚 |
+| `worktree` | Git 有 HEAD，所需输入已提交，写范围干净 | 在独立检出审查净差异，显式 `apply --verify` 后才写回 |
+| `patch-only` | 只读执行或希望先看补丁 | 先审查补丁，再由主控显式应用和验证 |
+
+在一个有 `src/demo.js` 的练习仓库中发送：
+
+> /ride-dragon 在 worktree 中仅给 src/demo.js 的导出函数补一行注释。验证用 node --check src/demo.js。先给我看契约和待发送文件，批准后派工。交回时展示净差异和验证结果，等我确认才写回，不要提交。
+
+1. 核对写范围、验证命令和会话归属。隔离目录只检出 HEAD，共享 Git 元数据，缺少未提交文件及本机依赖。验证命令也会在源仓执行。仓库策略可以收紧模式。蓝图联动默认关闭，开启后仍要由根会话预留已批准的 `catdragon` 切片，交回后另做独立验收。
+2. 到「守护与能力 › 生效能力与配表」查看本机所有工作区的未审结数和最近 20 条记录。运行 `status` 和 `audit` 核对本次差异、轮次及摘要。按 [审查协议](skills/ride-dragon/SKILL.md) 生成裁决后，依次执行 `apply --verify`、主目录复验与 `approve`。保持结果未提交。
+3. 写回冲突时停下，先保留人工修改并核对 HEAD、索引、写回日志和备份。验证失败保持 `APPLIED`，修正环境后用同一裁决重验。代码需要返工时先整单 `rollback`，检测到二改就转人工。只在确认无未知改动后用 `audit --cleanup` 重试清理。
+4. 排障可从面板导出脱敏诊断，核对分模式计数、清理待办、错误码与完整性。数据不完整时按下限解释，分享前仍须人工检查。切回旧版或上游前停止派工，保留证据，处理未审结任务、工作树及蓝图预留，关闭模块，退出宿主并恢复匹配版本备份。旧版可能把未知模式当作原地执行。维护者同步上游见 [映射与合并清单](docs/upstream-map.md)。
 
 ## 核心能力
 
@@ -76,15 +99,14 @@
 
 > 环境要求：已安装 Antigravity 2.0，本机已安装 Node.js `>= 22.13`。
 >
-> **从 `v0.4.x` 升级提示**：首次升级至包含「本地开发服务器管理」与 Sidecar 底座的新版本时，请使用下方任一方式执行一次覆盖安装并重启 Antigravity 以激活 Sidecar；激活后，后续版本均支持包含 Sidecar 在内的后台静默热更新。
+> 本 Fork 和上游共用 `tiangong` 标识及安装位置。切换前先收尾、备份插件和数据并退出宿主。仅使用目标 Fork 已发布的资产，若尚无正式 Release 请等待或在隔离目录构建验证。
 
 ### 方式一：发给 Agent 自动安装（推荐）
 
-将下面这段话直接发给 Antigravity 对话框即可自动完成安装（免编译、保留其他插件与现有配置）：
+一句话安装指令（先确认已备份并可安全切换）
 
 ```text
-请帮我安装 Antigravity 插件「天工 · 猫猫骑龙（TianGong-cat-ride-dragon）」：https://github.com/erii08110821/TianGong-cat-ride-dragon/releases/latest
-从最新 Release 下载 tiangong-v*.zip，将压缩包内 tiangong-v*/ 子目录中的全部文件（确保 plugin.json、hooks.json、dist/、sidecars/ 等直接位于目标根目录，不要多套一层版本号文件夹）覆盖到 ~/.gemini/config/plugins/tiangong/ 目录（保留其他插件和已有配置），完成后刷新插件列表并告知安装结果。
+请从 https://github.com/erii08110821/TianGong-cat-ride-dragon/releases/latest 下载正式 tiangong-v*.zip，核对版本和来源后把 tiangong-v*/ 子目录内容安装到 ~/.gemini/config/plugins/tiangong/，保留用户数据和其他插件，若有旧版先等我确认备份，找不到匹配资产就停止。
 ```
 
 ### 方式二：下载 Release ZIP 免编译安装
@@ -93,26 +115,11 @@
 2. 解压压缩包后，将包内 `tiangong-v*/` 子目录中的全部文件覆盖至 Antigravity 插件目录（确保 `plugin.json` 直接位于 `tiangong/` 根目录，不要保留多余的版本号嵌套目录）：
    - Windows：`%USERPROFILE%\.gemini\config\plugins\tiangong\`
    - macOS / Linux：`~/.gemini/config/plugins/tiangong/`
-3. 刷新或重启 Antigravity，侧栏出现「天工」图标即可使用（后续版本支持空闲静默自动热更新并在更新后自动弹出更新说明）。
+3. 刷新或重启 Antigravity，核对「系统与关于」中的 Fork 来源及版本。空闲自动安装默认关闭。`.bundle.gz.sha256` 校验的是热更新 `.bundle.gz`，请勿将它当成 ZIP 摘要。
 
-### 方式三：从源码安装
+### 从源码验证
 
-Windows（PowerShell）：
-
-```powershell
-npm install
-npm run build
-npm run install:plugin
-```
-
-macOS / Linux（Bash）：
-
-```bash
-npm install
-bash scripts/install.sh
-```
-
-`scripts/install.sh` 支持 `--target-dir <dir>` 与 `--skip-build`，部署前会检查完整产物清单并在空闲时优雅重启在途 Sidecar。安装完成后重启或刷新 Antigravity 插件列表，即可在左侧栏「自定义」下方打开「天工」面板，并在会话概览面板使用「服务器」区块。
+按 [贡献指南](CONTRIBUTING.md) 在隔离目录运行 G5，安装包内不需要 `node_modules`。Windows 的 Codex 调用细节见 [兼容记录](docs/codex-cli-compat.md)。
 
 ### 卸载方式
 
@@ -143,6 +150,32 @@ bash scripts/uninstall.sh
 
 Copyright (C) 2026 jlxzl
 Fork modifications Copyright (C) 2026 erii08110821/TianGong-cat-ride-dragon
+
+安装包内的独立核心沿用以下 [MIT 许可声明](packages/cat-ride-dragon/LICENSE)。完整源码和根目录许可见 [对应版本标签](https://github.com/erii08110821/TianGong-cat-ride-dragon/tags)。
+
+```text
+MIT License
+
+Copyright (c) 2026 cat-ride-dragon contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 本项目衍生自上游 [`jlxzl/TianGong`](https://github.com/jlxzl/TianGong)，整体基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源免费提供，个人与日常工作均可自由下载使用。任何基于本项目的修改、二次开发或重新打包分发，均须遵循 GPL-3.0 协议公开完整源代码并保留版权与许可声明，禁止闭源套壳（独立核心目录 `packages/cat-ride-dragon/` 自身附带 `MIT` 协议）。
 

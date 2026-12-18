@@ -11,7 +11,15 @@ const quick = [
 
 const timing = 'test/fresh-env-e2e.test.mjs';
 // 让耗时较长的文件尽早进入并行队列，避免最后只剩一份回放占用单个进程。
-const slow = ['dev-servers-supervisor', 'dev-servers-topo', 'w2b-replay'].map(name => 'test/' + name + '.test.mjs');
+const slow = ['dev-servers-supervisor', 'w2b-replay'].map(name => 'test/' + name + '.test.mjs');
+
+// Keep the regular batch's 500 ms HTTP cancellation / 1500 ms stop checks
+// away from concurrent process-tree and Git worktree suites. No retries.
+export function executionWaves(batch) {
+  const latency = 'test/dev-servers-topo.test.mjs';
+  if (batch.length < 2 || !batch.includes(latency)) return [batch];
+  return [[latency], batch.filter(file => file !== latency)];
+}
 
 export function batches(files) {
   const regular = files.filter(file => file !== timing);
@@ -57,6 +65,7 @@ async function importers(root, files) {
 
 // 产物、浏览器脚本和静态资源主要经子进程、文件读取或内联加载，需要额外映射。
 const indirect = [
+  [/^(?:\.github\/workflows\/|scripts\/(?:ci-|verify-|build-release|lib\/verification)|test\/helpers\/(?:m2-distribution|m2-acceptance|p2-acceptance)|(?:README(?:\.en)?|NOTICE-FORK|CONTRIBUTING|SECURITY|CHANGELOG)\.md|docs\/(?:upstream-map|codex-cli-compat)\.md|skills\/ride-dragon\/SKILL\.md)/, /^cat-ride-dragon-distribution\./],
   [/^src\/ui\/(?:app\.ts|cat-ride-dragon-.*\.ts|index\.html|styles\.css)$/, /^cat-ride-dragon-ui\./],
   [/^test\/helpers\/m2-panel\.mjs$/, /^(settings-panel|cat-ride-dragon-panel)\./],
   [/^src\/ui\/|^src\/sidecar\/.*\.js$/, /^(ui-|context-|session-|settings-panel|fleet-ui|insights-overview|sidecar-bridge|mcp-and-bundle|w3a-build-sidecar)/],

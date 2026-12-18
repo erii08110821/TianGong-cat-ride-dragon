@@ -95,7 +95,7 @@ function makeMinimalValidBundle(overrides = {}) {
   };
 }
 
-test('fork-meta 与 0.1.0 版本身份契约', () => {
+test('fork-meta 与发行版本身份契约', () => {
   assert.equal(FORK_ORIGIN, 'cat-ride-dragon');
   assert.equal(FORK_SCHEMA_VERSION, 1);
   assert.equal(FORK_REPOSITORY, 'erii08110821/TianGong-cat-ride-dragon');
@@ -117,9 +117,9 @@ test('fork-meta 与 0.1.0 版本身份契约', () => {
 
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
   const plugin = JSON.parse(readFileSync('plugin.json', 'utf8'));
-  assert.equal(pkg.version, '0.1.0');
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
   assert.equal(plugin.name, 'tiangong');
-  assert.equal(plugin.version, '0.1.0');
+  assert.equal(plugin.version, pkg.version);
   assert.equal(plugin.displayName, '天工 · 猫猫骑龙');
   assert.equal(plugin.homepage, FORK_REPOSITORY_URL);
   assert.equal(plugin.repository, FORK_REPOSITORY_URL);

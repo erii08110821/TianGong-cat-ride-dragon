@@ -49,3 +49,9 @@
 - **新增分发文件同步三处**：凡新增随插件分发的文件（`skills/`、`rules/`、`dist/` 等），必须同步核对 `scripts/build.mjs`（如属 `dist/*.mjs` 产物）、`src/core/release-package.mjs`（`DEPLOY_FILES` 与路径白名单）、`scripts/install.ps1`（`$files`）与防漂移单测（`test/policy-drift.test.mjs`）；特别注意 `dist/hygiene-audit-cli.mjs` 在接入发版打包时须确保三端同步且 `REQUIRED_CORE_FILES` 完整登记。
 - **Windows 编码硬红线**：`scripts/install.ps1` 必须保留 UTF-8 带 BOM；所有 JSON、`.mjs`、`.ts`、`.js`、`.md` 必须 UTF-8 无 BOM；提交、文档与测试零本机绝对路径与隐私信息。
 - **缓存敏感项准确披露**：凡触及 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter 或 `mcp_config.json`/MCP 工具清单的改动，汇报与发版说明必须如实声明缓存影响，且禁止用 `npm run install:plugin` 直接覆盖本机运行目录。
+
+### 猫猫骑龙分发
+
+- 以同一提交复验三端 CI、显式文件清单和提交区间，核对扫描数和测试计数。
+- G5 从新构建检查 ZIP、bundle、SHA256、来源、完整 JSON 体积、逐文件内容与隔离启动清理。真实宿主加载单独取证。
+- 核对双语指引、许可与缓存影响。发布作业只消费受保护标签的既有产物，验证权限和环境审核配置。

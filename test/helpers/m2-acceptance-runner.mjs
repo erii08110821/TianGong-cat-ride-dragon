@@ -1,4 +1,4 @@
-// node test/helpers/m2-acceptance-runner.mjs --gate baseline|worktree|integration|blueprint|panel [--fork <local bare repo>]
+// node test/helpers/m2-acceptance-runner.mjs --gate baseline|worktree|integration|blueprint|panel|distribution [--fork <local bare repo>]
 // No network or real Codex sessions. A missing fork is never counted as external evidence.
 import './isolate-tiangong-home.mjs';
 import { spawnSync } from 'node:child_process';
@@ -8,6 +8,8 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { git, sha256, verifyM1Replay } from './m2-replay.mjs';
+import { releaseVersion } from '../../scripts/verify-distribution.mjs';
+import { DEPLOY_FILES } from '../../src/core/release-package.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const { values } = parseArgs({ options: { gate: { type: 'string' }, fork: { type: 'string' } } });
@@ -15,10 +17,14 @@ const worktree = values.gate === 'worktree';
 const integration = values.gate === 'integration';
 const blueprint = values.gate === 'blueprint';
 const panel = values.gate === 'panel';
-const fixtureGate = worktree ? 'G1' : integration ? 'G2' : blueprint ? 'G3' : panel ? 'G4' : '';
-if (!fixtureGate && values.gate !== 'baseline') throw new Error('Expected --gate baseline, worktree, integration, blueprint or panel');
+const distribution = values.gate === 'distribution';
+const fixtureGate = worktree ? 'G1' : integration ? 'G2' : blueprint ? 'G3' : panel ? 'G4' : distribution ? 'G5' : '';
+if (!fixtureGate && values.gate !== 'baseline') throw new Error('Expected --gate baseline, worktree, integration, blueprint, panel or distribution');
 if (fixtureGate && values.fork) throw new Error('--fork applies to baseline only');
-const files = panel ? [
+const files = distribution ? [
+  'test/cat-ride-dragon-distribution.test.mjs', 'test/cat-ride-dragon-foundation.test.mjs',
+  'test/mcp-and-bundle.test.mjs', 'test/policy-drift.test.mjs', 'test/updater.test.mjs',
+] : panel ? [
   'test/cat-ride-dragon-panel.test.mjs', 'test/settings-panel.test.mjs', 'test/cat-ride-dragon-ui.test.mjs',
   'test/diagnostic-export.test.mjs', 'test/cat-ride-dragon-guards.test.mjs', 'test/cat-ride-dragon-foundation.test.mjs',
 ] : blueprint ? [
@@ -32,7 +38,12 @@ const files = panel ? [
   'cat-ride-dragon-m2a', 'blueprint', 'blueprint-evidence', 'updater',
 ].map(name => 'test/' + name + '.test.mjs');
 
-const checks = panel ? [
+const checks = distribution ? [
+  ['bundle', 'G5 package:', 'fork-meta 与发行版本身份契约'],
+  ['negative', 'G5 manifest:', 'G5 zip:', 'updater & release-package:', 'updater E2E:'],
+  ['ci', 'G5 workflow:', 'G5 subprocess:'],
+  ['docs', 'G5 docs:', '站内文档链接回归'],
+] : panel ? [
   ['counts', 'G4 paging:', 'G4 archive:'],
   ['read-only', 'G4 saturation:', 'G4 cache:', 'G4 partial:'],
   ['status-card', 'G4 card:', 'G4 lifecycle:', 'settings-panel: 静态模板 AST'],
@@ -119,6 +130,14 @@ function verifyReplay() {
 
 try {
   if (!fixtureGate) verifyReplay();
+  if (distribution) {
+    const build = spawnSync(process.execPath, ['scripts/build.mjs'], {
+      cwd: root, timeout: 300_000, windowsHide: true, encoding: 'utf8',
+    });
+    report.buildExitCode = build.status ?? 1;
+    record('build', [['fresh-build', !build.error && build.status === 0]]);
+    if (build.error || build.status !== 0) throw new Error('Build failed');
+  }
   const result = spawnSync(process.execPath, [
     '--import', './test/helpers/isolate-tiangong-home.mjs', '--test', '--test-reporter=tap', ...files,
   ], {
@@ -130,6 +149,17 @@ try {
   });
   if (result.error) throw result.error;
   const tap = result.stdout;
+  if (distribution) {
+    const metadata = tap.match(/^# G5 artifacts (.+)$/m)?.[1];
+    const pkg = metadata && JSON.parse(metadata);
+    report.distribution = pkg;
+    record('artifacts', [
+      ['identity', pkg?.version === releaseVersion() && pkg?.forkOrigin === 'cat-ride-dragon'],
+      ['manifest', pkg?.fileCount === DEPLOY_FILES.length && pkg?.skills > 0],
+      ['checksums', pkg?.assets.length === 3 && pkg.assets.every(a => a.bytes > 0 && /^[0-9a-f]{64}$/.test(a.sha256))],
+      ['budgets', pkg?.assets[0].bytes <= 16 * 1024 * 1024 && pkg.jsonBytes > 0 && pkg.jsonBytes <= 24 * 1024 * 1024],
+    ]);
+  }
   if (fixtureGate) report.fixturesRemoved = tap.split('# ' + fixtureGate + ' fixture removed').length - 1;
   const count = key => Number(tap.match(new RegExp('^# ' + key + ' (\\d+)$', 'm'))?.[1]);
   const tests = Object.fromEntries(['tests', 'pass', 'fail', 'cancelled', 'skipped', 'todo'].map(key => [key, count(key)]));
@@ -147,7 +177,9 @@ try {
     ...['fail', 'cancelled', 'skipped', 'todo'].map(key => [key, tests[key] === 0]),
     ['same-revision', report.revision.worktreeSha256 === revision().worktreeSha256],
   ]);
-  if (result.status !== 0) report.failure = tap.match(/^\s*not ok \d+ - .+$/m)?.[0]?.trim() || 'test process failed';
+  if (result.status !== 0) report.failure = distribution
+    ? (tap.match(/^not ok \d+ - (G5 [a-z-]+):/m)?.[1] || 'distribution tests failed')
+    : tap.match(/^\s*not ok \d+ - .+$/m)?.[0]?.trim() || 'test process failed';
 } catch (error) {
   report.failure = String(error.message).split('\n')[0];
 } finally {
@@ -160,7 +192,7 @@ try {
   const copies = [report.replay?.local, report.replay?.fork].filter(Boolean);
   report.cleanup = { copies: copies.length, removed: copies.filter(c => c.cleaned).length, scratchRemoved: !existsSync(scratch) };
   if (fixtureGate) report.cleanup.remainingFixtures = remaining;
-  record('cleanup', [fixtureGate ? ['worktree-fixtures', remaining === 0 && report.fixtureTests > 0
+  record('cleanup', [fixtureGate ? [distribution ? 'package-fixtures' : 'worktree-fixtures', remaining === 0 && report.fixtureTests > 0
     && report.fixturesRemoved >= report.fixtureTests]
     : ['copies', copies.length > 0 && copies.every(c => c.cleaned)], ['scratch', report.cleanup.scratchRemoved]]);
   const failed = report.cases.filter(c => c.status !== 'passed');

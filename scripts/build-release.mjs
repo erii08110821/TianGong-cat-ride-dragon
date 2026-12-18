@@ -9,6 +9,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { verifyDistribution } from './verify-distribution.mjs';
 import {
   buildZipFromBundle,
   collectReleaseBundle,
@@ -33,7 +34,10 @@ writeFileSync(join(outDir, bundleName), gzBytes);
 writeFileSync(join(outDir, `${bundleName}.sha256`), `${gzSha256}  ${bundleName}\n`, 'utf8');
 writeFileSync(join(outDir, zipName), zipBytes);
 
+const { summary } = verifyDistribution(outDir);
 console.log(JSON.stringify({
+  forkOrigin: summary.forkOrigin,
+  jsonBytes: summary.jsonBytes,
   version: bundle.version,
   files: bundle.files.length,
   bundle: bundleName,

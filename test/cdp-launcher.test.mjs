@@ -346,11 +346,22 @@ test('configureLaunchers & restoreLaunchers: Linux .desktop 修补与无损还�
   }
 });
 
-test('configureLaunchers & restoreLaunchers: Windows PowerShell 5.1 多快捷方式真实 COM 修补与无损还原回归', { skip: process.platform !== 'win32' }, () => {
+const nativeLauncherCase = process.platform === 'win32'
+  ? 'Windows PowerShell 5.1 多快捷方式真实 COM 修补与无损还原回归'
+  : '原生无快捷方式环境保持原状且不调用 Windows COM';
+test('configureLaunchers & restoreLaunchers: ' + nativeLauncherCase, () => {
   const dir = mkdtempSync(join(tmpdir(), 'tg-win-lnk-real-'));
   try {
     const lnkDir = join(dir, 'shortcuts');
     const dataDir = join(dir, 'data');
+    if (process.platform !== 'win32') {
+      const options = { dataDir, home: dir, desktopDir: lnkDir, systemDesktopDirs: [],
+        wsl: false, psRunner: () => assert.fail('Unexpected PowerShell') };
+      assert.deepEqual(configureLaunchers(options), { updated: [], patchedCount: 0 });
+      assert.deepEqual(restoreLaunchers(options), { restored: [] });
+      assert.ok(!existsSync(lnkDir));
+      return;
+    }
     mkdirSync(lnkDir, { recursive: true });
     mkdirSync(dataDir, { recursive: true });
 

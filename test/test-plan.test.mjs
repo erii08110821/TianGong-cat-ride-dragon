@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { batches, gitChanges, planTests } from '../scripts/test-plan.mjs';
+import { batches, executionWaves, gitChanges, planTests } from '../scripts/test-plan.mjs';
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'tg-plan-'));
@@ -25,18 +25,25 @@ test('全量自动纳入所有测试且每个文件只执行一次，计时独�
   const expected = readdirSync('test').filter(file => file.endsWith('.test.mjs')).map(file => 'test/' + file).sort();
   const groups = batches(files);
   assert.deepEqual(groups[0], ['test/fresh-env-e2e.test.mjs']);
+  const waves = groups.map(executionWaves);
+  assert.equal(waves.length, 2);
+  assert.deepEqual(waves[0], [groups[0]]);
+  assert.deepEqual(waves[1][0], ['test/dev-servers-topo.test.mjs']);
+  assert.deepEqual(waves.flat(2).sort(), expected);
+  assert.deepEqual(executionWaves(waves[1][0]), [waves[1][0]]);
   assert.deepEqual(groups.flat().sort(), expected);
   assert.deepEqual(batches(groups[0]), [groups[0]]);
   assert.deepEqual(batches(['test/x.test.mjs']), [['test/x.test.mjs']]);
   assert.ok(groups[1].slice(0, 3).includes('test/w2b-replay.test.mjs'));
 });
 
-test('首批失败仍执行第二批，两个进程均有预载，最终退出码保持失败', t => {
+test('首批失败仍执行第二批，各执行组均有预载，最终退出码保持失败', t => {
   const { root, write } = fixture(t);
   write('dist/hook-dispatch.mjs');
   write('test/helpers/isolate-tiangong-home.mjs', 'globalThis.preloaded = true;');
   const prefix = "import test from 'node:test'; import assert from 'node:assert/strict';";
   write('test/fresh-env-e2e.test.mjs', prefix + "test('first', () => { assert.ok(globalThis.preloaded); assert.fail('first-batch-error'); });");
+  write('test/dev-servers-topo.test.mjs', prefix + "test('latency', () => { assert.ok(globalThis.preloaded); console.log('latency-done'); });");
   write('test/other.test.mjs', prefix + "test('second', () => { assert.ok(globalThis.preloaded); console.log('second-batch-done'); });");
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
@@ -47,7 +54,8 @@ test('首批失败仍执行第二批，两个进程均有预载，最终退出�
   assert.match(result.stdout, /first-batch-error/);
   assert.match(result.stdout, /second-batch-done/);
   if (Number(process.versions.node.split('.')[0]) >= 24) {
-    assert.match(result.stdout, /合计 2 条，通过 1，失败 1/);
+    assert.match(result.stdout, /latency-done[\s\S]*second-batch-done/);
+    assert.match(result.stdout, /合计 3 条，通过 2，失败 1/);
   }
 });
 

@@ -1,0 +1,63 @@
+name: Verify TianGong
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        node: ['24']
+        profile: [full]
+        include:
+          - os: ubuntu-latest
+            node: '22.13.0'
+            profile: core
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      TG_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Clean install and verify on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\Git\cmd;$env:PATH"
+          $nodeDir = Split-Path (Get-Command node.exe).Source
+          if (!(Test-Path -LiteralPath 'C:\Program Files\nodejs')) {
+            New-Item -ItemType Junction -Path 'C:\Program Files\nodejs' -Target $nodeDir | Out-Null
+          }
+          & 'C:\Program Files\nodejs\npm.cmd' ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node scripts/ci-verify.mjs full
+          exit $LASTEXITCODE
+      - name: Clean install and verify on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          npm ci
+          node scripts/ci-verify.mjs ${{ matrix.profile }}
+      - name: Keep only sanitized counts and checksums
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checks-${{ matrix.os }}-${{ matrix.node }}
+          path: coverage/ci/summary.json
+          if-no-files-found: error
+          retention-days: 14

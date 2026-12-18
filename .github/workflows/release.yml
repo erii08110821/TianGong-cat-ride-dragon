@@ -2,81 +2,93 @@ name: Release TianGong Plugin
 
 on:
   push:
-    tags:
-      - 'v*.*.*'
+    tags: ['v*.*.*']
   workflow_dispatch:
     inputs:
-      tag:
-        description: '发布标签（留空则自动按 plugin.json 版本生成 v<version>）'
-        required: false
-        default: ''
+      publish:
+        description: Publish an existing protected version tag after approval
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-release:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+  verify:
+    uses: ./.github/workflows/ci.yml
 
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+  package:
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.build.outputs.tag }}
+      manifest: ${{ steps.build.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Resolve and validate release version
-        id: meta
+      - id: build
+        shell: bash
         run: |
-          PKG_VER=$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")
-          PLG_VER=$(node -p "JSON.parse(require('fs').readFileSync('plugin.json','utf8')).version")
-          if [ "$PKG_VER" != "$PLG_VER" ]; then
-            echo "package.json ($PKG_VER) 与 plugin.json ($PLG_VER) 版本不一致"
-            exit 1
-          fi
-          if [ "${{ github.event_name }}" = "push" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          elif [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="v${PKG_VER}"
-          fi
-          if [ "$TAG" != "v${PKG_VER}" ]; then
-            echo "Tag ($TAG) 与版本号 (v${PKG_VER}) 不一致"
-            exit 1
-          fi
-          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
-      - name: Build and run full test suite
-        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version=$(node --input-type=module -e "import {releaseVersion} from './scripts/verify-distribution.mjs'; console.log(releaseVersion())")
+          tag="v$version"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "$tag"; fi
+          npm ci
           npm run build
-          npm test
+          npm run build:release
+          node scripts/extract-release-notes.mjs "$version" release/notes.md --strict
+          cd release
+          sha256sum "tiangong-$tag.zip" "tiangong-$tag.bundle.gz" "tiangong-$tag.bundle.gz.sha256" notes.md > checksums
+          echo "manifest=$(sha256sum checksums | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ github.sha }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Build validated release bundle and checksum
-        run: npm run build:release
-
-      - name: Publish GitHub Release
+  publish:
+    needs: [verify, package]
+    if: >-
+      github.repository == 'erii08110821/TianGong-cat-ride-dragon' &&
+      github.ref_type == 'tag' && github.ref_protected &&
+      github.ref_name == needs.package.outputs.tag &&
+      (github.event_name == 'push' || inputs.publish == true)
+    runs-on: ubuntu-latest
+    environment: release
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ github.sha }}
+          path: release
+      - name: Verify tag and publish once
+        shell: bash
+        working-directory: release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ needs.package.outputs.manifest }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          VER="${{ steps.meta.outputs.version }}"
-          BUNDLE="release/tiangong-v${VER}.bundle.gz"
-          SHA="${BUNDLE}.sha256"
-          ZIP="release/tiangong-v${VER}.zip"
-          NOTES_FILE="release/release-notes-${VER}.md"
-          node scripts/extract-release-notes.mjs "${VER}" "${NOTES_FILE}" --strict
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "天工 TianGong ${TAG}" --notes-file "${NOTES_FILE}"
-            gh release upload "$TAG" "$BUNDLE" "$SHA" "$ZIP" --clobber
-          else
-            gh release create "$TAG" "$BUNDLE" "$SHA" "$ZIP" \
-              --title "天工 TianGong ${TAG}" \
-              --notes-file "${NOTES_FILE}"
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "$MANIFEST  checksums" | sha256sum --check -
+          sha256sum --check checksums
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)" = "$GITHUB_SHA"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists"
+            exit 1
           fi
+          gh release create "$tag" --verify-tag --repo "$GITHUB_REPOSITORY" \
+            "tiangong-$tag.zip" "tiangong-$tag.bundle.gz" "tiangong-$tag.bundle.gz.sha256" \
+            --title "天工 · 猫猫骑龙 $tag" --notes-file notes.md

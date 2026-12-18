@@ -291,7 +291,12 @@ export function collectReleaseBundle(sourceRoot) {
 
 export function encodeReleaseBundle(bundle) {
   const validated = validateReleaseBundle(bundle);
-  return gzipSync(Buffer.from(JSON.stringify(validated), 'utf8'), { level: 9 });
+  // The updater limits the entire JSON stream including base64 and metadata.
+  const json = Buffer.from(JSON.stringify(validated), 'utf8');
+  if (json.length > MAX_BUNDLE_UNZIPPED_BYTES) throw new Error('安装包 JSON 体积超出上限');
+  const gzip = gzipSync(json, { level: 9 });
+  if (gzip.length > MAX_BUNDLE_RAW_BYTES) throw new Error('安装包压缩体积超出上限');
+  return gzip;
 }
 
 export function decodeReleaseBundle(gzBytes, expectedVersion = '') {
