@@ -319,7 +319,9 @@ export function parseCmdShim(shimPath, opts = {}) {
   const tokenRe = /"([^"\r\n]+?\.(?:mjs|cjs|js|exe))"|([^\s"'\r\n]+?\.(?:mjs|cjs|js|exe))/gi;
   let match;
   while ((match = tokenRe.exec(expanded)) !== null) {
-    const rawCandidate = (match[1] || match[2] || '').trim();
+    // Batch syntax uses backslashes even when the shim is inspected on POSIX.
+    const rawCandidate = (match[1] || match[2] || '').trim().replaceAll('\\', '/');
+    if (process.platform !== 'win32' && /^(?:[a-z]:|\/\/)/i.test(rawCandidate)) continue;
     if (!rawCandidate || rawCandidate.includes('%') || rawCandidate.includes('$')) continue;
     const candidate = isAbsolute(rawCandidate) || /^[A-Za-z]:[\\/]/.test(rawCandidate)
       ? resolve(rawCandidate)

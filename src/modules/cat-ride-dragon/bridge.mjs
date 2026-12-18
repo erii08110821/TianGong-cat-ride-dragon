@@ -7,7 +7,8 @@
  */
 
 import { existsSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join, parse, resolve } from 'node:path';
 import { readQuotaSamples } from '../../core/antigravity-db.mjs';
 import { getBlueprintBinding, readBlueprint } from '../../core/blueprint.mjs';
 import { REPO_FILE_NAMES, getRepoTiangongPath } from '../../core/repo-tiangong.mjs';
@@ -27,7 +28,15 @@ import { dragonAction } from './blueprint.mjs';
  * @returns {string}
  */
 export function redactDragonText(input) {
-  const step1 = redactSensitiveText(String(input ?? ''));
+  // Isolated profiles and self-hosted runners may live outside standard home roots.
+  let raw = String(input ?? '');
+  const home = homedir();
+  if (home && home !== parse(home).root) {
+    const literal = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = process.platform === 'win32' ? literal.replaceAll('\\\\', '[\\\\/]+') : literal;
+    raw = raw.replace(new RegExp(pattern + '(?=$|[\\\\/\\s"\\x27:;,)}\\]>])', process.platform === 'win32' ? 'gi' : 'g'), '<USER_HOME>');
+  }
+  const step1 = redactSensitiveText(raw);
   return redactCredentialText(step1);
 }
 

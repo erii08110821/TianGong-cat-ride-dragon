@@ -665,6 +665,8 @@ test('cli-11-commands [bridge-di]: bridge injects clamped project-policy, dailyR
     const redacted = redactDragonText(`err=${fakeSecret} home=${homeSample} bidi=\u202E`);
     assert.equal(redacted.includes('sk-proj-'), false);
     assert.equal(redacted.includes(homedir()), false);
+    assert.ok(redacted.includes('<USER_HOME>'));
+    assert.ok(redacted.includes('session-1'));
     assert.equal(redacted.includes('\u202E'), false);
 
     const deps = createDragonBridgeDeps({

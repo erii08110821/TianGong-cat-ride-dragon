@@ -552,6 +552,11 @@ describe('codex discovery, whitelist TOML parser, env builder, and golden argv b
       assert.deepEqual(parsedExe.prefixArgs, []);
       assert.equal(parsedExe.kind, 'binary');
 
+      writeFileSync(exeShim, '@ECHO off\r\n"%dp0%/vendor\\codex-real.exe" %*\r\n', 'utf8');
+      assert.equal(parseCmdShim(exeShim).command, fakeExe);
+      writeFileSync(exeShim, '@ECHO off\r\n"%~dp0\\vendor\\missing.exe" %*\r\n', 'utf8');
+      assert.equal(parseCmdShim(exeShim).ok, false);
+
       // Windows AppX dynamic discovery fallback
       const appxRoot = join(dir, 'AppxCodex');
       const appxExe = join(appxRoot, 'app', 'resources', 'codex.exe');
