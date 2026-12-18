@@ -70,10 +70,11 @@ function requireG6(revision) {
   return digest;
 }
 
-export async function runReal({ legacy = false, model = 'gpt-5.4' } = {}) {
-  if (globalThis.__tiangongTestHomeIsolated || process.env.CI || !/^[a-zA-Z0-9._-]{1,64}$/.test(model)) {
+export async function runReal({ legacy = false, model = '' } = {}) {
+  if (globalThis.__tiangongTestHomeIsolated || process.env.CI || (model && !/^[a-zA-Z0-9._-]{1,64}$/.test(model))) {
     throw Error('Real acceptance requires a separate local CLI process');
   }
+  if (!legacy && !model) throw Error('Specify an authorized CLI model with --model');
   const report = { gate: legacy ? 'R6' : 'codex-e2e', round: randomBytes(16).toString('hex'), model,
     executor: 'official-cli', host: 'simulated', startedAt: Date.now(), node: process.version,
     git: git(root, '--version'), platform: process.platform, arch: process.arch, cases: [], status: 'failed' };

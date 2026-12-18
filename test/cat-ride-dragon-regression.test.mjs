@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { receiptCommand } from '../packages/cat-ride-dragon/src/runner.mjs';
 import { ids, verifyRound, runReal } from './helpers/m2-codex-e2e.mjs';
-import { threadLedger } from './helpers/codex-fixture.mjs';
+import { diffEvidence, threadLedger } from './helpers/codex-fixture.mjs';
 import { fullTestSummary, runVerification } from '../scripts/lib/verification.mjs';
 import { verifyReleaseLock } from '../scripts/lib/release-lock.mjs';
 import { buildReleaseNotes } from '../scripts/extract-release-notes.mjs';
@@ -120,13 +120,31 @@ test('G6 release: reject version drift, lockfile changes, extra MCP tools and up
 
 test('G7 commands: only a standalone verification command matches a shell receipt', () => {
   const cmd = 'node verify.mjs';
-  for (const text of [cmd, '/bin/bash -lc \'' + cmd + "'", '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "' + cmd + '"']) {
+  const pwsh = '<USER_HOME>\\\\.cache\\\\codex-runtimes\\\\codex-primary-runtime\\\\dependencies\\\\native\\\\powershell\\\\pwsh.exe';
+  const desktop = '"' + pwsh + '" -Command \'' + cmd + "'";
+  assert.notEqual(receiptCommand(desktop.replace('codex-runtimes', 'other')), cmd);
+  assert.notEqual(receiptCommand(desktop + ' && echo ok'), cmd);
+  for (const text of [cmd, desktop, '/bin/bash -lc \'' + cmd + "'", '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "' + cmd + '"']) {
     assert.equal(receiptCommand(text), cmd);
   }
   for (const text of ['echo ' + cmd, '/bin/sh -c "echo node verify.mjs"', 'pwsh -Command "node verify.mjs; exit 0"',
     'tool -Command "node verify.mjs"', 'pwsh -Command "node verify.mjs" extra']) {
     assert.notEqual(receiptCommand(text), cmd);
   }
+});
+
+test('G7 diagnostics: retain diff counts and violation categories without raw paths', () => {
+  const record = diffEvidence({ receipt: { changedFiles: ['src/fixture', 'private-name'],
+    diffStat: { filesChanged: 2, added: 1, modified: 1 }, scopeViolations: [
+      { path: '.agents/private-name', reason: 'protected_or_sensitive_modified' },
+      { path: 'private-name', reason: 'unknown-private-message' },
+    ] } });
+  assert.equal(record.files, 2);
+  assert.equal(record.diff.modified, 1);
+  assert.equal(record.violations[0].group, '.agents');
+  assert.equal(record.violations[0].reason, 'protected_or_sensitive_modified');
+  assert.equal(record.violations[1].reason, 'other');
+  assert.doesNotMatch(JSON.stringify(record), /private/);
 });
 
 test('G7 cleanup: reject unowned resume and pending deletion, never delete ephemeral or closed sessions', async () => {

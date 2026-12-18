@@ -36,7 +36,7 @@ G0 先为更新测试构建本轮产物。G6 顺序复跑 G0–G5，再独立构
 
 ## 真实 CLI 验收
 
-取得合成样例、临时仓授权与模型额度许可后，在刚通过 G6 的同一干净检出使用独立终端运行 `node test/helpers/m2-codex-e2e.mjs --allow-real`。默认模型为 `gpt-5.4`，可用 `--model` 指定已获准的模型。Windows 使用非提权沙箱。保留 CLI 自身的登录环境，不加载单测预载，不设置模拟 CODEX_HOME。真实 CLI 只接收本轮临时仓，蓝图宿主使用隔离模拟，不能代替 G8。
+取得合成样例、临时仓授权与模型额度许可后，在刚通过 G6 的同一干净检出使用独立终端运行 `node test/helpers/m2-codex-e2e.mjs --allow-real --model <模型名>`。请先用官方 CLI 确认可用模型，填写已获准的名称。R6 旧入口也支持 `--model`。Windows 使用非提权沙箱，原地写入的临时仓先以空命令初始化沙箱，再采集基线，以免首次配置访问权限触发受保护文件检查。保留 CLI 自身的登录环境，不加载单测预载，不设置模拟 CODEX_HOME。真实 CLI 只接收本轮临时仓，蓝图宿主使用隔离模拟，不能代替 G8。
 
 入口校验 G6 报告、提交、目录树和分发包后顺序运行 R6 五项与 T1–T3。核对 `coverage/m2-reports/m2-codex-e2e.json` 和同名 `.sha256`。首项失败或中断后停止，检查失败项和清理计数。保留的临时目录及线程清单只用于本机恢复，不上传。旧入口 `node test/helpers/p2-acceptance-runner.mjs --gate codex-e2e` 单独执行 R6，也消耗模型额度，不能拼接进 G7。
 

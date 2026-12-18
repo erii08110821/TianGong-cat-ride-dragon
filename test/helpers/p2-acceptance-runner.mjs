@@ -578,10 +578,10 @@ function runGateFullSuite() {
   ];
 }
 
-async function runGateCodexE2e() {
+async function runGateCodexE2e(model) {
   const { runReal } = await import('./m2-codex-e2e.mjs');
   const { legacyNames } = await import('./codex-scenarios.mjs');
-  const report = await runReal({ legacy: true });
+  const report = await runReal({ legacy: true, model });
   return [buildCase('codex-e2e-5-flows', legacyNames.map((name, index) =>
     [name, report.cases[index]?.status === 'passed' && (index !== 4 || report.status === 'passed')]))];
 }
@@ -589,7 +589,7 @@ async function runGateCodexE2e() {
 async function main() {
   const flags = parseCliArgs(process.argv.slice(2));
   if (flags.help || !flags.gate) {
-    process.stdout.write('Usage: node test/helpers/p2-acceptance-runner.mjs --gate <cli-guards|packaging|ui-rpc|audit|full-suite|codex-e2e> [--report <path>]\n');
+    process.stdout.write('Usage: node test/helpers/p2-acceptance-runner.mjs --gate <cli-guards|packaging|ui-rpc|audit|full-suite|codex-e2e> [--report <path>] [--model <name>]\n');
     process.exitCode = flags.help ? 0 : 2;
     return;
   }
@@ -612,7 +612,7 @@ async function main() {
   else if (gate === 'ui-rpc') cases = runGateUiRpc();
   else if (gate === 'audit') cases = runGateAudit();
   else if (gate === 'full-suite') cases = runGateFullSuite();
-  else if (gate === 'codex-e2e') cases = await runGateCodexE2e();
+  else if (gate === 'codex-e2e') cases = await runGateCodexE2e(flags.model);
 
   const completedAt = Math.max(startedAt, Date.now());
   const report = {

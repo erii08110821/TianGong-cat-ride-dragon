@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { CodexExecAdapter, rollbackRun, runDoctor, setWorkspaceTrust } from '../../packages/cat-ride-dragon/src/index.mjs';
+import { CodexExecAdapter, resolveCodexBinary, rollbackRun, runDoctor, setWorkspaceTrust } from '../../packages/cat-ride-dragon/src/index.mjs';
 import { isValidUuid } from '../../packages/cat-ride-dragon/src/path-utils.mjs';
 import { getLockPath } from '../../packages/cat-ride-dragon/src/lock.mjs';
 import { getRunDir } from '../../packages/cat-ride-dragon/src/store.mjs';
@@ -43,6 +43,25 @@ export function clean(c) {
   return c?.removed === true && c.locks === 0 && c.worktrees === 0 && c.children === 0 &&
     c.pending === 0 && c.unknown === false && c.started > 0 &&
     c.started === c.ephemeral + c.automatic + c.explicit;
+}
+
+// Compact receipts are enough for these tiny fixtures. Never export paths,
+// model messages, arguments, or thread identifiers with the report.
+export function diffEvidence(result) {
+  const r = result.receipt || result;
+  const files = r.changedFiles?.length;
+  const number = n => Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+  const d = r.diffStat;
+  const diff = d && { files: number(d.filesChanged), added: number(d.added), deleted: number(d.deleted),
+    modified: number(d.modified), insertions: number(d.insertions), deletions: number(d.deletions) };
+  const violations = r.scopeViolations?.map(({path, reason}) => {
+    const root = String(path).split(/[\\/]/)[0];
+    const group = ['*', 'src', 'verify.mjs', 'outside.txt', '.gitignore', '.git', '.codex', '.agents',
+      '.gemini', '.tiangong'].includes(root) ? root : 'other';
+    return { group, pathSha256: sha256(String(path)),
+      reason: /^(?:protected_or_sensitive_modified|outside_write_scopes|max_diff_(?:files|lines)_exceeded|after_scan_failed|worktree_unexpected_changes|patch_only_modified_workspace|invalid_patch_path)$/.test(reason) ? reason : 'other' };
+  });
+  return { files, diff, violations, truncated: r.truncated, discrepancy: r.commandReceiptDiscrepancy };
 }
 
 function observe(evidence, base, env, signal, spawnFn) {
@@ -141,6 +160,21 @@ export async function runSample(id, scenario, { signal, model, spawnFn = spawn }
       before = registrations();
       const trust = setWorkspaceTrust({ dataDir, workspace: ws }, deps);
       check('trusted-only-fixture', trust.ok && trust.trusted);
+      // The Windows sandbox sets ACLs on first use. Initialize it on this
+      // disposable repository before snapshotting sensitive Git metadata.
+      // Do not relax metadata checks or initialize on the user's workspace.
+      if (spawnFn === spawn && process.platform === 'win32' && /^R6-[1245]$/.test(id)) {
+        stage = 'sandbox-initialization';
+        const cli = resolveCodexBinary({ codexPath: 'codex', env });
+        check('sandbox-cli', cli.ok);
+        const probe = spawnSync(cli.command, [...cli.prefixArgs, 'sandbox',
+          '-c', 'windows.sandbox="unelevated"', '-c', 'sandbox_mode="workspace-write"',
+          '--', process.execPath, '-e', 'process.exit(0)'],
+        { cwd: ws, env, windowsHide: true, timeout: 30000, stdio: 'ignore' });
+        evidence.sandboxExit = probe.status;
+        check('sandbox-initialized', !probe.error && probe.status === 0 &&
+          !git(ws, 'status', '--porcelain') && registrations() === before);
+      }
       tree = f.tree = join(dataDir, 'dragon-worktrees', trust.wsHash, run.runId);
       lock = getLockPath(dataDir, trust.wsHash);
       owner = join(dataDir, 'dragon-runs', trust.wsHash, 'worktree-owner.json');
@@ -150,7 +184,7 @@ export async function runSample(id, scenario, { signal, model, spawnFn = spawn }
       stage = operation;
       const result = await promise;
       const record = { operation, exitCode: result.exitCode, state: result.state,
-        verify: result.verifyReceipts?.map(r => r.exitCode), files: result.changedFiles?.length };
+        verify: result.verifyReceipts?.map(r => r.exitCode), ...diffEvidence(result) };
       if (/^[a-z_]{1,64}$/i.test(result.reason || '')) record.reason = result.reason;
       evidence.operations.push(record);
       signal.throwIfAborted();
@@ -166,6 +200,7 @@ export async function runSample(id, scenario, { signal, model, spawnFn = spawn }
   try {
     for (const dir of [ws, dataDir, appDataDir]) mkdirSync(dir);
     git(ws, 'init', '-q', '-b', 'main');
+    git(ws, 'config', '--local', 'core.autocrlf', 'false');
     saveSettings(settings, { dataDir });
     const doc = await runDoctor({ dataDir, workspace: ws }, deps);
     evidence.version = doc.codex?.version?.match(/^codex-cli [0-9.a-z-]+$/i)?.[0];

@@ -1,4 +1,5 @@
 // Only structured, bounded results go to CI logs and artifacts.
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,5 +46,18 @@ try {
 } finally {
   try { rmSync(scratch, { recursive: true, force: true, maxRetries: 4 }); }
   catch { report.status = 'cleanup failed'; process.exitCode = 1; }
-  writeFileSync(join(out, 'summary.json'), JSON.stringify(report, null, 2) + '\n');
+  const json = JSON.stringify(report, null, 2) + '\n';
+  writeFileSync(join(out, 'summary.json'), json);
+  if (process.env.GITHUB_ACTIONS === 'true') {
+    // Public check annotations carry only counters, bounded test labels and
+    // the checksum of the sanitized artifact, never child stdout or errors.
+    const tests = report.steps.find(s => s.name === 'core' || s.name === 'test');
+    const notice = {
+      status: report.status, node: process.version, step: report.steps.at(-1)?.name,
+      tests: tests?.tests, pass: tests?.pass, fail: tests?.fail, skipped: tests?.skipped,
+      cancelled: tests?.cancelled, todo: tests?.todo, failedCases: tests?.failedCases,
+      sha256: createHash('sha256').update(json).digest('hex'),
+    };
+    console.log('::notice title=Verification summary::' + JSON.stringify(notice));
+  }
 }
