@@ -47,7 +47,7 @@ import { REQUIRED_CORE_FILES, DEPLOY_FILES } from '../../src/core/release-packag
 import { cloneDefaults, saveSettings } from '../../src/core/settings.mjs';
 import { workspaceHash } from '../../src/core/workspace-key.mjs';
 import { runCatDragonCli } from '../../src/cli/catdragon-cli.mjs';
-import { npmCommand, testSummary } from '../../scripts/lib/verification.mjs';
+import { fullTestSummary, npmCommand, testSummary } from '../../scripts/lib/verification.mjs';
 import { releaseVersion, verifyDistribution } from '../../scripts/verify-distribution.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -129,11 +129,14 @@ function runSubprocess(cmd, args, { cwd = REPO_ROOT, env = process.env, timeoutM
 }
 
 function runIsolatedNodeTests(testFiles, { extraArgs = [], timeoutMs = 600_000 } = {}) {
-  return runSubprocess(
+  const result = runSubprocess(
     process.execPath,
     ['--import', ISOLATE_IMPORT, '--test', ...extraArgs, ...testFiles],
     { cwd: REPO_ROOT, timeoutMs },
   );
+  const summary = testSummary(result);
+  process.stdout.write(JSON.stringify({ operation: 'unit', files: testFiles.length, ...summary }) + '\n');
+  return { ...result, ok: result.ok && summary.ok };
 }
 
 function buildCase(id, assertionPairs) {
@@ -581,7 +584,9 @@ function runGateAudit() {
 function runGateFullSuite() {
   const run = (op, timeoutMs = 300_000) => {
     const res = runSubprocess(...npmCommand(op), { timeoutMs });
-    const summary = op === 'test' ? testSummary(res) : { ok: res.ok, exitCode: res.status };
+    const summary = op === 'test'
+      ? fullTestSummary(res, readdirSync(join(REPO_ROOT, 'test')).filter(f => f.endsWith('.test.mjs')).length)
+      : { ok: res.ok, exitCode: res.status };
     if (!summary.ok) process.exitCode = summary.exitCode || 1;
     process.stdout.write(JSON.stringify({ operation: op, ...summary }) + '\n');
     return summary;

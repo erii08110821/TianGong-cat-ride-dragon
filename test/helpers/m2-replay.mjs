@@ -14,6 +14,8 @@ const M1 = [
   'f38e0228390c2ff19fdea19f41a972239c049651',
 ];
 
+export const M2_BASE = M1.at(-1);
+
 export function git(cwd, ...args) {
   const devNull = process.platform === 'win32' ? 'NUL' : '/dev/null';
   return execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.hooksPath=' + devNull, ...args], {

@@ -29,6 +29,33 @@ export function testSummary(result) {
     ok: clean && result.status === 0, exitCode: result.status ?? 1, failedCases: [...new Set([...tests, ...labels])] };
 }
 
+// npm test prints two batches. The regular batch may contain several
+// separately scheduled groups. Never accept only the first group's counters.
+export function fullTestSummary(result, fileCount) {
+  const text = result.stdout || '';
+  const files = Number(text.match(/^\[TianGong test\] 全量测试 · (\d+) 个文件/m)?.[1]);
+  const counts = ['tests', 'pass', 'fail', 'cancelled', 'skipped', 'todo'];
+  const totals = Object.fromEntries(counts.map(key => [key, 0]));
+  const parts = text.split(/^\[TianGong test\] 第 (\d+\/\d+) 批.*$/m);
+  let complete = files === fileCount && parts.length === 5 && parts[1] === '1/2' && parts[3] === '2/2';
+  const batches = [parts[2], parts[4]].map(part => {
+    const groups = (part || '').split(/^(?=[#ℹ] tests \d+)/m).filter(s => /^[#ℹ] tests \d+/.test(s));
+    const sizes = [];
+    for (const stdout of groups) {
+      const summary = testSummary({ status: 0, stdout: stdout.split('[TianGong test] 合计')[0] });
+      if (!summary.ok) complete = false;
+      for (const key of counts) totals[key] += summary[key];
+      sizes.push(summary.tests);
+    }
+    return sizes;
+  });
+  const summary = testSummary(result);
+  const footer = /^\[TianGong test\] 合计 /m.test(text);
+  const matches = footer ? counts.every(key => totals[key] === summary[key]) : Number(process.versions.node.split('.')[0]) < 24;
+  return { ...summary, ...totals, files, batches,
+    ok: complete && matches && summary.ok && batches[0].length === 1 && batches[1].length > 0 };
+}
+
 export function runVerification(command, args, options = {}) {
   const result = spawnSync(command, args, {
     encoding: 'utf8', timeout: 1_800_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true, ...options, shell: false,

@@ -12,7 +12,9 @@ function git(...args) {
 
 let base = process.argv[2];
 const tracked = git('ls-files', '-z').split('\0').filter(Boolean);
-const changed = new Set();
+const local = process.argv.includes('--include-untracked');
+const untracked = local ? git('ls-files', '--others', '--exclude-standard', '-z').split('\0').filter(Boolean) : [];
+const changed = new Set(untracked);
 if (!base || /^0+$/.test(base)) {
   // New branch/tag pushes have no before SHA. Cover the whole fork delta,
   // including a local history reconstructed from the upstream ZIP.
@@ -25,16 +27,19 @@ const paths = git('diff', '--diff-filter=ACMR', '--name-only', '-z', base, '--')
 for (const path of paths.split('\0').filter(Boolean)) changed.add(path);
 // Always cover shipped sources and maintenance tooling. Include tests in the
 // change interval (historical test corpora contain intentionally invalid data).
-const source = tracked.filter(path => !path.startsWith('test/') || changed.has(path));
+const source = [...tracked, ...untracked].filter(path => !path.startsWith('test/') || changed.has(path));
 const files = source.filter(path => path !== 'package-lock.json' && !/(?:^|\/)(?:\.env(?:\.|$)|auth\.json$)/i.test(path) &&
   /\.(?:[cm]?[jt]sx?|css|html|ps1|sh|cmd|md|ya?ml|json|svg)$/i.test(path));
 const ui = files.filter(isFrontendUiPath);
+const interval = files.filter(path => changed.has(path));
+if (local && interval.length !== changed.size) throw new Error('Incomplete interval coverage');
 if (!files.length || !ui.length || files.some(path => !lstatSync(path).isFile())) {
   throw new Error('Invalid audit inputs');
 }
 const hygiene = auditWorkspaceHygiene(files, { workspaceRoot: process.cwd() });
 const frontend = auditFrontendFiles(ui, { cwd: process.cwd(), maxFileBytes: 1024 * 1024 });
-const summary = { changed: changed.size, files: files.length, scanned: hygiene.scannedFiles.length,
+const summary = { base, changed: changed.size, untracked: untracked.length, interval: interval.length,
+  intervalUi: interval.filter(isFrontendUiPath).length, files: files.length, scanned: hygiene.scannedFiles.length,
   ui: ui.length, uiScanned: frontend.scannedFiles.length, uiFindings: frontend.findings.length,
   block: hygiene.blockCount, warn: hygiene.warnCount };
 console.log(JSON.stringify(summary));

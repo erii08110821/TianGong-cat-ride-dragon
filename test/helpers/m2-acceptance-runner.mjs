@@ -1,8 +1,8 @@
-// node test/helpers/m2-acceptance-runner.mjs --gate baseline|worktree|integration|blueprint|panel|distribution [--fork <local bare repo>]
+// node test/helpers/m2-acceptance-runner.mjs --gate baseline|worktree|integration|blueprint|panel|distribution|regression [--fork <local bare repo>]
 // No network or real Codex sessions. A missing fork is never counted as external evidence.
 import './isolate-tiangong-home.mjs';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,9 +18,10 @@ const integration = values.gate === 'integration';
 const blueprint = values.gate === 'blueprint';
 const panel = values.gate === 'panel';
 const distribution = values.gate === 'distribution';
+const regression = values.gate === 'regression';
 const fixtureGate = worktree ? 'G1' : integration ? 'G2' : blueprint ? 'G3' : panel ? 'G4' : distribution ? 'G5' : '';
-if (!fixtureGate && values.gate !== 'baseline') throw new Error('Expected --gate baseline, worktree, integration, blueprint, panel or distribution');
-if (fixtureGate && values.fork) throw new Error('--fork applies to baseline only');
+if (!fixtureGate && !regression && values.gate !== 'baseline') throw new Error('Unknown local acceptance gate');
+if (values.gate !== 'baseline' && values.fork) throw new Error('--fork applies to baseline only');
 const files = distribution ? [
   'test/cat-ride-dragon-distribution.test.mjs', 'test/cat-ride-dragon-foundation.test.mjs',
   'test/mcp-and-bundle.test.mjs', 'test/policy-drift.test.mjs', 'test/updater.test.mjs',
@@ -102,10 +103,19 @@ function record(id, assertions) {
 
 function revision() {
   const head = git(root, 'rev-parse', 'HEAD');
+  const untracked = git(root, 'ls-files', '--others', '--exclude-standard', '-z').split('\0').filter(Boolean);
+  const changes = git(root, 'diff', '--name-only', '-z', 'HEAD').split('\0');
+  if ([...changes, ...untracked].some(path => /(?:^|\/)(?:\.env(?:\.|$)|auth\.json$)/i.test(path))) {
+    throw new Error('Sensitive paths are outside the acceptance scope');
+  }
+  const extra = untracked.map(path => {
+    const file = join(root, path);
+    if (!lstatSync(file).isFile()) throw new Error('Untracked entry is not a regular file');
+    return path + '\0' + sha256(readFileSync(file));
+  }).join('\0');
   const diff = git(root, 'diff', '--no-ext-diff', '--no-textconv', '--binary', '--full-index', 'HEAD');
-  const untracked = git(root, 'ls-files', '--others', '--exclude-standard', '-z');
-  const candidateTree = !untracked && !git(root, 'diff', '--name-only') ? git(root, 'write-tree') : null;
-  return { head, candidateTree, worktreeSha256: sha256(head + '\0' + diff + '\0' + untracked), untracked: untracked.split('\0').filter(Boolean).length };
+  const candidateTree = !untracked.length && !git(root, 'diff', '--name-only') ? git(root, 'write-tree') : null;
+  return { head, candidateTree, worktreeSha256: sha256(head + '\0' + diff + '\0' + extra), untracked: untracked.length };
 }
 
 const report = {
@@ -128,7 +138,7 @@ function verifyReplay() {
 
 }
 
-try {
+function runGateTests() {
   if (!fixtureGate) verifyReplay();
   if (distribution) {
     const build = spawnSync(process.execPath, ['scripts/build.mjs'], {
@@ -180,8 +190,16 @@ try {
   if (result.status !== 0) report.failure = distribution
     ? (tap.match(/^not ok \d+ - (G5 [a-z-]+):/m)?.[1] || 'distribution tests failed')
     : tap.match(/^\s*not ok \d+ - .+$/m)?.[0]?.trim() || 'test process failed';
+}
+
+try {
+  if (regression) {
+    const { runRegression } = await import('./m2-regression.mjs');
+    runRegression({ root, out, scratch, report, revision, record });
+  } else runGateTests();
 } catch (error) {
-  report.failure = String(error.message).split('\n')[0];
+  report.failure = regression ? 'G6 failed at ' + (report.steps?.at(-1)?.id || 'initialization')
+    : String(error.message).split('\n')[0];
 } finally {
   const remaining = readdirSync(scratch).filter(name => name.startsWith('tg-' + fixtureGate + ' ')).length;
   try {
@@ -192,7 +210,8 @@ try {
   const copies = [report.replay?.local, report.replay?.fork].filter(Boolean);
   report.cleanup = { copies: copies.length, removed: copies.filter(c => c.cleaned).length, scratchRemoved: !existsSync(scratch) };
   if (fixtureGate) report.cleanup.remainingFixtures = remaining;
-  record('cleanup', [fixtureGate ? [distribution ? 'package-fixtures' : 'worktree-fixtures', remaining === 0 && report.fixtureTests > 0
+  record('cleanup', [regression ? ['child-gates', report.steps?.length > 0 && report.steps.every(step => step.status === 'passed')]
+    : fixtureGate ? [distribution ? 'package-fixtures' : 'worktree-fixtures', remaining === 0 && report.fixtureTests > 0
     && report.fixturesRemoved >= report.fixtureTests]
     : ['copies', copies.length > 0 && copies.every(c => c.cleaned)], ['scratch', report.cleanup.scratchRemoved]]);
   const failed = report.cases.filter(c => c.status !== 'passed');

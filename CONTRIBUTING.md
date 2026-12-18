@@ -28,6 +28,12 @@ node --import ./test/helpers/isolate-tiangong-home.mjs scripts/ci-audit.mjs "$(g
 
 区间审计请把最后一个参数替换为合并基线的完整提交哈希。先暂存待验文件并单独检查未跟踪文件。单测使用隔离预载和临时数据目录。G5 从新构建打包并在临时目录检查 CLI、Hook、Sidecar 和 RPC，报告在 `coverage/m2-reports/m2-distribution.json`。禁止把真实订阅、登录态或日常宿主插件当成测试夹具。
 
+## 本地集成验收
+
+在包含本地 M1 重放历史和 `f38e022` 基线的工作区运行 `node test/helpers/m2-acceptance-runner.mjs --gate regression`。先检查未跟踪文件并暂存候选改动，以便把报告绑定到可提交的 Git 树。Windows 仍需先设置上述 Git PATH。
+
+G6 顺序复跑 G0–G5，再独立构建、全测、打包、审计并提取严格发布说明，最后执行 R1–R5 和源码检查。R5 会再次运行全量测试。请预留两轮测试时间。报告 `coverage/m2-reports/m2-regression.json` 的 `evidence` 指向本轮子报告目录。核对退出码、各项状态与候选树，尤其要检查两轮计数、产物摘要和清理结果。真实 Codex、远端流水线及宿主加载另行验收。
+
 ## 提交与发布核对
 
 1. CI 在 Windows、Ubuntu、macOS 用 Node 24 构建并跑两批全量测试、源码和变更区间静态审计、G5。Ubuntu 另用 Node 22.13.0 检查核心。各平台单独保留摘要。真实宿主加载须用隔离用户或虚拟机另行取证。
