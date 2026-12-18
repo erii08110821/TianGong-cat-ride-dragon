@@ -46,13 +46,13 @@ const VALID_PROXY_MODES = new Set<string>(['inherit_system', 'none']);
 const VALID_SANDBOXES = new Set<string>(['workspace-write', 'read-only']);
 const VALID_WORKSPACE_MODES = new Set<string>(['in-place', 'worktree', 'patch-only']);
 
-const RUN_STATUS_META: Record<string, { label: string; tagClass: string }> = {
+export const RUN_STATUS_META: Record<string, { label: string; tagClass: string }> = {
   CONTRACT_FROZEN: { label: '契约冻结', tagClass: 'act-overwrite' },
   SNAPSHOTTED: { label: '已快照', tagClass: 'act-overwrite' },
   RUNNING: { label: '执行中', tagClass: 'act-inject' },
   AUDITED: { label: '已审计', tagClass: 'act-overwrite' },
   PATCH_READY: { label: '补丁待应用', tagClass: 'act-inject' },
-  APPLIED: { label: '补丁已落盘', tagClass: 'act-inject' },
+  APPLIED: { label: '已写回', tagClass: 'act-inject' },
   IN_REVIEW: { label: '待审查', tagClass: 'act-inject' },
   REVISION_REQUESTED: { label: '待返修', tagClass: 'act-force_ask' },
   SCOPE_VIOLATION: { label: '越界拦截', tagClass: 'act-deny' },
@@ -78,7 +78,8 @@ export interface CatRideDragonController {
   syncNumericFields: (rawCrd: Partial<CatRideDragonSettings> | undefined | null, forceAll?: boolean) => void;
   resetToDefaults: () => void;
   ensureRunsLoaded: () => void;
-  refreshRuns: () => Promise<void>;
+  refreshRuns: (force?: boolean) => Promise<void>;
+  cancelRuns: () => void;
   runDoctor: () => Promise<void>;
   dispose: () => void;
 }
@@ -125,14 +126,14 @@ function parseGlobsText(rawText: string): string[] {
   return out;
 }
 
-function formatDurationMs(ms: number): string {
+export function formatDurationMs(ms: number): string {
   const n = Number(ms);
   if (!Number.isFinite(n) || n <= 0) return '0s';
   if (n < 1000) return `${Math.round(n)}ms`;
   const sec = n / 1000;
   if (sec < 60) return `${sec.toFixed(sec < 10 ? 1 : 0)}s`;
-  const mins = Math.floor(sec / 60);
-  const remSec = Math.round(sec % 60);
+  const mins = Math.floor(Math.round(sec) / 60);
+  const remSec = Math.round(sec) % 60;
   return `${mins}m ${remSec}s`;
 }
 
@@ -699,7 +700,7 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
     }
   }
 
-  async function refreshRuns() {
+  async function refreshRuns(force = false) {
     if (disposed) return;
     const reqSeq = ++runsSeq;
     const filterEl = byId<HTMLSelectElement>('crd-runs-status-filter');
@@ -719,7 +720,7 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
     }, LOADING_DELAY_MS);
 
     try {
-      const params: Record<string, unknown> = { limit: 20 };
+      const params: Record<string, unknown> = { limit: 20, refresh: force };
       if (statusFilter) params.status = statusFilter;
       const res = (await callHost('panel.catRideDragonRuns', params)) as CatRideDragonRunsResponse | null;
       if (disposed || reqSeq !== runsSeq) return;
@@ -746,7 +747,14 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
       } else {
         lastTotalAll = Math.max(lastTotalAll, runs.length);
       }
-      renderRunsNormal(runs, lastTotalAll, statusFilter);
+      if (!res || !Array.isArray(res.runs)) throw new Error('运行记录不可用');
+      if (res.complete === false && !runs.length) {
+        setRunsSummary('数据不完整');
+        renderRunsMessageRow('无法确认匹配记录，请刷新重试。');
+      } else {
+        renderRunsNormal(runs, lastTotalAll, statusFilter);
+        if (res.complete === false) setRunsSummary('数据不完整，已显示 ' + runs.length + ' 条');
+      }
     } catch (err: any) {
       if (disposed || reqSeq !== runsSeq) return;
       clearRunsTimer();
@@ -769,6 +777,17 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
     }
   }
 
+  function cancelRuns() {
+    const button = byId<HTMLButtonElement>('btn-crd-runs-refresh');
+    if (button?.disabled) {
+      runsSeq += 1;
+      clearRunsTimer();
+      runsLoadedOnce = false;
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+    }
+  }
+
   function ensureRunsLoaded() {
     if (disposed || runsLoadedOnce) return;
     void refreshRuns();
@@ -786,7 +805,7 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
       void runDoctor();
     });
     byId('btn-crd-runs-refresh')?.addEventListener('click', () => {
-      void refreshRuns();
+      void refreshRuns(true);
     });
     byId('crd-runs-status-filter')?.addEventListener('change', () => {
       void refreshRuns();
@@ -816,6 +835,7 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
     resetToDefaults,
     ensureRunsLoaded,
     refreshRuns,
+    cancelRuns,
     runDoctor,
     dispose
   };

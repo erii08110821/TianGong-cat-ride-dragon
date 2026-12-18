@@ -15,7 +15,7 @@ import {
 } from './constants.mjs';
 import { atomicWriteJsonSync, isSafeRunId, readJsonSafe } from './path-utils.mjs';
 
-const MAX_INDEX_ENTRIES = 200;
+export const MAX_INDEX_ENTRIES = 200;
 const TRUST_SCHEMA_VERSION = 1;
 const INDEX_SCHEMA_VERSION = 1;
 

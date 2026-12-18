@@ -719,6 +719,152 @@ async function mountPanelInMockSandbox({ initialSettings, callHostImpl, onOpenRe
   };
 }
 
+test('G4 card: mounted panel reads isolated Sidecar, keeps disabled history, supports keyboard and shows only 20 rows', async t => {
+  const { panelFixture, withPanelSidecar } = await import('./helpers/m2-panel.mjs');
+  const f = panelFixture(t);
+  f.index(Array.from({ length: 21 }, (_, i) => f.row(i, { state: i === 0 ? 'RUNNING' : 'IN_REVIEW' })));
+  await withPanelSidecar(f, async rpc => {
+    const session = await mountPanelInMockSandbox({
+      initialSettings: f.settings,
+      callHostImpl: (method, params) => {
+        if (['panel.getState', 'panel.catRideDragonRuns'].includes(method)) return rpc(method, params);
+        if (method === 'panel.getCapabilities') return { hooks: [], roles: [] };
+        return {};
+      },
+    });
+    const { panel, shadowRoot: sr, rpcCalls } = session;
+    const byId = id => sr.getElementById(id);
+    const card = byId('crd-status-card');
+    const body = byId('crd-status-body');
+    try {
+      assert.ok(byId('subpanel-guard-capabilities').contains(card));
+      assert.deepEqual(sr.querySelector('.primary-tablist').querySelectorAll('button').map(b => b.id),
+        ['tab-insights', 'tab-evolution', 'tab-dev-servers', 'tab-guard', 'tab-services', 'tab-settings']);
+      assert.equal(card.querySelectorAll('button').length, 1);
+      assert.equal(card.querySelector('button').id, 'btn-crd-status-refresh');
+      assert.equal(card.querySelectorAll('input, select, a').length, 0);
+      assert.equal(rpcCalls.filter(c => c.method === 'panel.catRideDragonRuns').length, 0);
+      panel.selectTab('guard');
+      byId('subtab-guard-audit').dispatch('keydown', { key: 'ArrowRight', preventDefault() {} });
+      assert.equal(sr.activeElement, byId('subtab-guard-capabilities'));
+      await waitFor(() => body.children.length === 20);
+      assert.equal(byId('crd-status-running').textContent, '1 条');
+      assert.equal(byId('crd-status-pending').textContent, '20 条');
+      assert.equal(byId('crd-status-total').textContent, '21 条');
+      assert.match(byId('crd-status-switches').textContent, /全局 开.*模块 关.*守卫 开.*未生效/);
+      assert.match(byId('crd-status-notice').textContent, /仍有未审结/);
+      assert.deepEqual(body.children[0].children.map(c => c.textContent), ['示例0', '执行中', '2/4', '3', '1.3s']);
+      assert.doesNotMatch(card.textContent, /fixture-run|rollback|[A-Z]:\\/);
+      const region = byId('crd-status-region');
+      assert.equal(region.getAttribute('tabindex'), '0');
+      region.scrollTop = 90;
+      region.focus();
+      f.index([f.row(42, { archived: true })]);
+      saveSettings({ modules: { catRideDragon: { enabled: true } } }, f);
+      byId('btn-cap-refresh').click();
+      await waitFor(() => body.textContent.includes('示例42'));
+      assert.match(body.textContent, /已归档/);
+      assert.equal(byId('crd-status-badge').textContent, '已生效');
+      assert.equal(sr.activeElement, region);
+      assert.equal(region.scrollTop, 90);
+      assert.ok(rpcCalls.filter(c => c.method === 'panel.catRideDragonRuns').every(c => c.params.summaryOnly));
+      f.index([]);
+      byId('btn-crd-status-refresh').click();
+      await waitFor(() => byId('crd-status-notice').textContent.includes('暂无'));
+      assert.equal(region.hidden, true);
+      assert.equal(sr.activeElement, byId('btn-crd-status-refresh'));
+      assert.equal(byId('crd-status-total').textContent, '0 条');
+      panel.selectTab('settings');
+      byId('snav-agent').click();
+      await waitFor(() => rpcCalls.some(c => c.method === 'panel.catRideDragonRuns' && !c.params.summaryOnly));
+      const search = byId('settings-search-input');
+      for (const term of ['联动工程蓝图', 'worktree']) {
+        search.value = term;
+        search.dispatch('input');
+        assert.equal(byId('fs-cat-ride-dragon').hasAttribute('hidden'), false);
+      }
+    } finally { panel.unmount(); }
+  });
+});
+
+test('G4 lifecycle: delayed loading, incomplete counts, retry, refresh races, tab changes and disposal', async t => {
+  const { panelFixture } = await import('./helpers/m2-panel.mjs');
+  const f = panelFixture(t);
+  const pending = [];
+  const response = name => ({
+    ok: true,
+    summary: { scope: 'all-local-workspaces', complete: false, running: null, pending: 2, total: 2,
+      switches: { globalEnabled: true, moduleEnabled: true, stopGuardEnabled: false } },
+    runs: [{ workspaceName: name, round: 1, maxRounds: 3, status: 'FAILED', changedFilesCount: 2, durationMs: 80 }],
+  });
+  const { panel, shadowRoot: sr, dom } = await mountPanelInMockSandbox({
+    initialSettings: f.settings,
+    callHostImpl: (method, params) => {
+      if (method === 'panel.getState') return { settings: f.settings, events: [] };
+      if (method === 'panel.getCapabilities') return { hooks: [], roles: [] };
+      if (method === 'panel.catRideDragonRuns' && params.summaryOnly) {
+        return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+      }
+      return {};
+    },
+  });
+  const byId = id => sr.getElementById(id);
+  const body = byId('crd-status-body');
+  const notice = byId('crd-status-notice');
+  const refresh = byId('btn-crd-status-refresh');
+  const caps = byId('subtab-guard-capabilities');
+  const timers = [];
+  const later = dom.windowObj.setTimeout;
+  dom.windowObj.setTimeout = (fn, ms) => { timers.push(ms); return later(fn, ms); };
+  const settle = () => new Promise(resolve => setTimeout(resolve, 10));
+  let unmounted = false;
+  try {
+    panel.selectTab('guard');
+    caps.click();
+    assert.equal(notice.textContent, '');
+    assert.ok(timers.some(ms => ms >= 150 && ms <= 200));
+    await waitFor(() => notice.textContent.includes('正在读取'));
+    pending.shift().reject(new Error('private failure text'));
+    await waitFor(() => notice.textContent.includes('重试'));
+    assert.doesNotMatch(notice.textContent, /private/);
+    refresh.focus();
+    refresh.click();
+    refresh.click();
+    const stale = pending.shift();
+    pending.shift().resolve(response('当前'));
+    await waitFor(() => body.textContent.includes('当前'));
+    stale.resolve(response('旧结果'));
+    await settle();
+    assert.equal(sr.activeElement, refresh);
+    assert.match(body.textContent, /当前/);
+    assert.doesNotMatch(body.textContent, /旧结果/);
+    assert.equal(byId('crd-status-running').textContent, '未知');
+    assert.equal(byId('crd-status-pending').textContent, '至少 2 条');
+    assert.match(notice.textContent, /数据不完整/);
+    refresh.click();
+    byId('subtab-guard-audit').click();
+    pending.shift().resolve(response('失效子视图'));
+    await settle();
+    assert.match(body.textContent, /当前/);
+    caps.click();
+    panel.selectTab('settings');
+    pending.shift().resolve(response('失效视图'));
+    await settle();
+    assert.match(body.textContent, /当前/);
+    panel.selectTab('guard');
+    const afterDispose = pending.shift();
+    assert.ok(afterDispose);
+    panel.unmount();
+    unmounted = true;
+    afterDispose.resolve(response('卸载后'));
+    await settle();
+    assert.doesNotMatch(body.textContent, /失效|卸载后/);
+  } finally {
+    dom.windowObj.setTimeout = later;
+    if (!unmounted) panel.unmount();
+  }
+});
+
 test('命令提醒单独核对七天回放，排除其他工作区、过期和非 AG 命令，取消不写入', async t => {
   const { DatabaseSync } = await import('node:sqlite');
   const { createCdpBridge } = await import('../src/sidecar/cdp-bridge.mjs');

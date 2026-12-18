@@ -1,4 +1,4 @@
-// node test/helpers/m2-acceptance-runner.mjs --gate baseline|worktree|integration|blueprint [--fork <local bare repo>]
+// node test/helpers/m2-acceptance-runner.mjs --gate baseline|worktree|integration|blueprint|panel [--fork <local bare repo>]
 // No network or real Codex sessions. A missing fork is never counted as external evidence.
 import './isolate-tiangong-home.mjs';
 import { spawnSync } from 'node:child_process';
@@ -14,10 +14,14 @@ const { values } = parseArgs({ options: { gate: { type: 'string' }, fork: { type
 const worktree = values.gate === 'worktree';
 const integration = values.gate === 'integration';
 const blueprint = values.gate === 'blueprint';
-const fixtureGate = worktree ? 'G1' : integration ? 'G2' : blueprint ? 'G3' : '';
-if (!fixtureGate && values.gate !== 'baseline') throw new Error('Expected --gate baseline, worktree, integration or blueprint');
+const panel = values.gate === 'panel';
+const fixtureGate = worktree ? 'G1' : integration ? 'G2' : blueprint ? 'G3' : panel ? 'G4' : '';
+if (!fixtureGate && values.gate !== 'baseline') throw new Error('Expected --gate baseline, worktree, integration, blueprint or panel');
 if (fixtureGate && values.fork) throw new Error('--fork applies to baseline only');
-const files = blueprint ? [
+const files = panel ? [
+  'test/cat-ride-dragon-panel.test.mjs', 'test/settings-panel.test.mjs', 'test/cat-ride-dragon-ui.test.mjs',
+  'test/diagnostic-export.test.mjs', 'test/cat-ride-dragon-guards.test.mjs', 'test/cat-ride-dragon-foundation.test.mjs',
+] : blueprint ? [
   'test/cat-ride-dragon-blueprint.test.mjs', 'test/blueprint.test.mjs', 'test/blueprint-evidence.test.mjs',
   'test/engineering-dispatch-v2.test.mjs', 'test/engineering-recovery.test.mjs', 'test/engineering-review.test.mjs',
   'test/cat-ride-dragon-guards.test.mjs', 'test/cat-ride-dragon-ui.test.mjs',
@@ -28,7 +32,15 @@ const files = blueprint ? [
   'cat-ride-dragon-m2a', 'blueprint', 'blueprint-evidence', 'updater',
 ].map(name => 'test/' + name + '.test.mjs');
 
-const checks = blueprint ? [
+const checks = panel ? [
+  ['counts', 'G4 paging:', 'G4 archive:'],
+  ['read-only', 'G4 saturation:', 'G4 cache:', 'G4 partial:'],
+  ['status-card', 'G4 card:', 'G4 lifecycle:', 'settings-panel: 静态模板 AST'],
+  ['settings', 'cat-ride-dragon UI: DOM AST', 'M2-C worktree policy', 'M2-A private policy'],
+  ['sidecar', 'cat-ride-dragon RPC: doctor', 'cat-ride-dragon RPC: runs', 'POST /rpc 鉴权与 W4'],
+  ['diagnostics', 'G4 privacy:', 'cat-ride-dragon 诊断脱敏', 'panel.exportDiagnostics 扩展脱敏'],
+  ['guard-ownership', '[conversation-isolation]', '[stop-outside-qg-shortcircuit]', '[commit-gate]'],
+] : blueprint ? [
   ['plan', 'G3 plan:', 'G3 amendment:', '旧图保持原指纹', 'cat-ride-dragon UI: DOM AST'],
   ['lease', 'G3 reservation:', 'G3 authorization:', '同批资源与读写冲突全量原子拒绝'],
   ['authorization', 'G3 revocation:', 'G3 generation:', '[coordinator-lock-gate]: a switch', '[coordinator-lock-gate]: compound'],

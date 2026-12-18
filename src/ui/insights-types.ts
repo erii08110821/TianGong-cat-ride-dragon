@@ -1301,11 +1301,26 @@ export interface CatRideDragonRunItem {
 export interface CatRideDragonRunsResponse {
   ok: boolean;
   runs: CatRideDragonRunItem[];
+  complete?: boolean;
   total: number;
   totalAll?: number;
   limit: number;
   truncated?: boolean;
   error?: string;
+}
+
+export interface CatRideDragonStatusResponse {
+  ok: boolean;
+  summary: {
+    scope: 'all-local-workspaces' | 'filtered';
+    switches: { globalEnabled: boolean; moduleEnabled: boolean; stopGuardEnabled: boolean } | null;
+    complete: boolean;
+    total: number | null;
+    pending: number | null;
+    running: number | null;
+  };
+  runs: Pick<CatRideDragonRunItem, 'workspaceName' | 'status' | 'round' | 'maxRounds' |
+    'changedFilesCount' | 'durationMs' | 'archived'>[];
 }
 
 export interface ForkMeta {

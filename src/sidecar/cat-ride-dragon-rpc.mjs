@@ -6,13 +6,15 @@
  */
 
 import { execFile } from 'node:child_process';
-import { access, readdir, readFile } from 'node:fs/promises';
+import { access } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { redactCredentialText, redactSensitiveText } from '../core/privacy-redact.mjs';
-import { DEFAULT_SETTINGS, getPluginDataDir } from '../core/settings.mjs';
+import { DEFAULT_SETTINGS, getPluginDataDir, getSettingsPath } from '../core/settings.mjs';
+import { countsForRuns, createDragonRunReader, readBoundedJson } from './cat-ride-dragon-runs.mjs';
+import { isExpiredPending } from '../../packages/cat-ride-dragon/src/store.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -29,7 +31,6 @@ const DEFAULT_RUNS_LIMIT = 20;
 const MIN_RUNS_LIMIT = 1;
 const MAX_RUNS_LIMIT = 50;
 const MAX_RUNS_RESPONSE_BYTES = 512 * 1024;
-const SAFE_RUN_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 const EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,16}[A-Za-z]{2,24}(?![A-Za-z0-9-])/g;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?\b/g;
@@ -58,57 +59,58 @@ export function redactDragonText(rawText, { currentUserName = resolveCurrentUser
   return step3.includes('@') ? step3.replace(EMAIL_RE, '<REDACTED_EMAIL>') : step3;
 }
 
-function redactLocalPathDisplay(rawPath, opts = {}) {
-  const clean = redactDragonText(String(rawPath || '').trim(), opts);
-  if (!clean) return '';
-  if (clean.startsWith('<USER_HOME>') || clean.startsWith('<LOCAL_PATH>')) {
-    return clean;
-  }
-  const hasSep = clean.includes('/') || clean.includes('\\');
-  if (!hasSep) return clean;
-  const normalized = clean.replace(/\\/g, '/');
-  const leaf = basename(normalized) || '';
-  if (/^[A-Za-z]:\//.test(normalized) || normalized.startsWith('/')) {
-    return leaf ? `<LOCAL_PATH>/${leaf}` : '<LOCAL_PATH>';
-  }
-  return clean;
-}
-
-/**
- * 供诊断包导出的脱敏摘要（隐藏用户主目录与自定义本地路径前缀、清除任何意外凭据）
- */
+// Only fixed labels may cross the diagnostic boundary. A model name, executable
+// basename or error message is user-controlled, even after credential redaction.
 export function summarizeCatRideDragonForDiagnostics(settings) {
   const defaults = DEFAULT_SETTINGS.modules.catRideDragon;
-  const crd = settings?.modules?.catRideDragon && typeof settings.modules.catRideDragon === 'object'
-    ? settings.modules.catRideDragon
-    : {};
-  const userName = resolveCurrentUserName();
-  const globs = Array.isArray(crd.extraDenyReadGlobs) ? crd.extraDenyReadGlobs : [];
-
+  const crd = settings?.modules?.catRideDragon || {};
+  const path = typeof crd.codexPath === 'string' ? crd.codexPath.trim().replace(/\\/g, '/') : '';
+  const leaf = basename(path).toLowerCase();
+  const safeName = /^codex(?:\.cmd|\.exe|\.ps1)?$/.test(leaf) ? leaf : '<CUSTOM>';
+  const option = (key, allowed) => allowed.includes(crd[key]) ? crd[key] : defaults[key];
+  const numeric = key => Number.isSafeInteger(crd[key]) ? crd[key] : defaults[key];
   return {
-    schemaVersion: Number(crd.schemaVersion ?? defaults.schemaVersion),
-    enabled: Boolean(crd.enabled),
-    autoInjectEnabled: Boolean(crd.autoInjectEnabled),
+    schemaVersion: numeric('schemaVersion'),
+    enabled: crd.enabled === true,
+    autoInjectEnabled: crd.autoInjectEnabled === true,
     stopGuardEnabled: crd.stopGuardEnabled !== false,
-    adapter: redactDragonText(crd.adapter || defaults.adapter, { currentUserName: userName }),
-    codexPath: redactLocalPathDisplay(crd.codexPath || defaults.codexPath, { currentUserName: userName }),
-    defaultModel: redactDragonText(crd.defaultModel ?? defaults.defaultModel, { currentUserName: userName }),
-    defaultReasoningEffort: String(crd.defaultReasoningEffort ?? defaults.defaultReasoningEffort),
-    proxyMode: String(crd.proxyMode || defaults.proxyMode),
-    defaultSandbox: String(crd.defaultSandbox || defaults.defaultSandbox),
-    defaultWorkspaceMode: String(crd.defaultWorkspaceMode || defaults.defaultWorkspaceMode),
+    adapter: defaults.adapter,
+    codexPath: !path ? defaults.codexPath : path.includes('/') ? '<LOCAL_PATH>/' + safeName : safeName,
+    defaultModel: crd.defaultModel ? '<CONFIGURED>' : '',
+    defaultReasoningEffort: option('defaultReasoningEffort', ['', 'low', 'medium', 'high', 'xhigh']),
+    proxyMode: option('proxyMode', ['inherit_system', 'none']),
+    defaultSandbox: option('defaultSandbox', ['workspace-write', 'read-only']),
+    defaultWorkspaceMode: option('defaultWorkspaceMode', ['in-place', 'worktree', 'patch-only']),
     disableCodexMcp: crd.disableCodexMcp !== false,
-    autoDeleteThreadOnClose: Boolean(crd.autoDeleteThreadOnClose),
-    extraDenyReadGlobsCount: globs.length,
-    timeoutSec: Number(crd.timeoutSec ?? defaults.timeoutSec),
-    maxRounds: Number(crd.maxRounds ?? defaults.maxRounds),
-    maxDiffFiles: Number(crd.maxDiffFiles ?? defaults.maxDiffFiles),
-    maxDiffLines: Number(crd.maxDiffLines ?? defaults.maxDiffLines),
+    autoDeleteThreadOnClose: crd.autoDeleteThreadOnClose === true,
+    extraDenyReadGlobsCount: Array.isArray(crd.extraDenyReadGlobs) ? crd.extraDenyReadGlobs.length : 0,
+    timeoutSec: numeric('timeoutSec'),
+    maxRounds: numeric('maxRounds'),
+    maxDiffFiles: numeric('maxDiffFiles'),
+    maxDiffLines: numeric('maxDiffLines'),
     runHygieneAudit: crd.runHygieneAudit !== false,
-    syncBlueprint: Boolean(crd.syncBlueprint)
+    syncBlueprint: crd.syncBlueprint === true
   };
 }
 
+// The cross-workspace card reports global switches. Never resolve policy from
+// an untrusted path in a historical run or read the full synchronous catalog.
+async function readSwitches(dataDir) {
+  let settings;
+  try {
+    settings = await readBoundedJson(getSettingsPath(dataDir), 2 * 1024 * 1024);
+  } catch (err) {
+    if (err.code !== 'ENOENT') return null;
+  }
+  const crd = settings?.modules?.catRideDragon;
+  const defaults = DEFAULT_SETTINGS.modules.catRideDragon;
+  const bool = (v, fallback) => typeof v === 'boolean' ? v : fallback;
+  return {
+    globalEnabled: bool(settings?.enabled, DEFAULT_SETTINGS.enabled),
+    moduleEnabled: bool(crd?.enabled, defaults.enabled),
+    stopGuardEnabled: bool(crd?.stopGuardEnabled, defaults.stopGuardEnabled),
+  };
+}
 function defaultPluginRoot() {
   return resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 }
@@ -214,107 +216,40 @@ function normalizeDoctorResponse(raw, settings, userName) {
   };
 }
 
-function normalizeWorkspaceName(rawName, wsHash, userName) {
-  const clean = redactDragonText(String(rawName || '').trim(), { currentUserName: userName });
-  if (clean) return clean.slice(0, 80);
-  if (wsHash) return String(wsHash).slice(0, 12);
-  return '未命名工作区';
+function runNumber(value, min = 0) {
+  return Number.isSafeInteger(value) && value >= min ? value : min;
 }
 
-function toSafeRunItem(entry, runsRoot, userName) {
-  if (!entry || typeof entry !== 'object') return null;
-  const rawRunId = String(entry.runId || '').trim();
-  if (!SAFE_RUN_ID_RE.test(rawRunId)) return null;
-  const wsHash = String(entry.wsHash || entry.workspaceKey || '').trim();
-  const status = String(entry.state || entry.status || 'UNKNOWN').trim() || 'UNKNOWN';
-  const round = Number.isFinite(Number(entry.currentRound ?? entry.round))
-    ? Math.max(1, Math.floor(Number(entry.currentRound ?? entry.round)))
-    : 1;
-  const maxRounds = Number.isFinite(Number(entry.maxRounds))
-    ? Math.max(1, Math.floor(Number(entry.maxRounds)))
-    : 3;
-  const changedFilesCount = Number.isFinite(Number(entry.changedFileCount ?? entry.changedFilesCount))
-    ? Math.max(0, Math.floor(Number(entry.changedFileCount ?? entry.changedFilesCount)))
-    : 0;
-  const durationMs = Number.isFinite(Number(entry.durationMs))
-    ? Math.max(0, Math.round(Number(entry.durationMs)))
-    : 0;
-  const rawArtifactsDir = typeof entry.artifactsDir === 'string' && entry.artifactsDir.trim()
-    ? entry.artifactsDir.trim()
-    : (wsHash ? join(runsRoot, wsHash, rawRunId) : '');
-
+function publicRow(entry, userName, now) {
+  const rawName = typeof entry.workspaceName === 'string' ? entry.workspaceName : '';
+  const leaf = basename(rawName.replace(/\\/g, '/')).trim().slice(0, 256);
+  const name = redactDragonText(leaf, { currentUserName: userName }).replace(/[\x00-\x1f\x7f]/g, '');
   return {
-    runId: rawRunId,
-    wsHash: redactDragonText(wsHash, { currentUserName: userName }),
-    workspaceName: normalizeWorkspaceName(entry.workspaceName, wsHash, userName),
-    round,
-    maxRounds,
-    status,
-    workspaceMode: String(entry.workspaceMode || 'in-place'),
-    sandbox: String(entry.sandbox || 'workspace-write'),
-    changedFilesCount,
-    durationMs,
-    updatedAt: String(entry.updatedAt || entry.createdAt || ''),
-    rollbackCommand: `catdragon rollback --run ${rawRunId}`,
-    artifactsDir: redactDragonText(rawArtifactsDir, { currentUserName: userName }),
-    summary: redactDragonText(String(entry.summary || entry.lastSummary || '').slice(0, 240), {
-      currentUserName: userName
-    }),
-    reason: redactDragonText(String(entry.reason || '').slice(0, 120), { currentUserName: userName }),
-    archived: Boolean(entry.archived)
+    workspaceName: name.slice(0, 80) || '未命名工作区',
+    status: entry.state,
+    round: runNumber(entry.currentRound, 1),
+    maxRounds: runNumber(entry.maxRounds ?? 3, 1),
+    changedFilesCount: runNumber(entry.changedFileCount),
+    durationMs: runNumber(entry.durationMs),
+    archived: entry.archived || isExpiredPending(entry, now),
   };
 }
 
-async function readRunsFromDiskAsync(runsRoot) {
-  const indexPath = join(runsRoot, 'index.json');
-  try {
-    const rawIndex = await readFile(indexPath, 'utf8');
-    const parsed = JSON.parse(rawIndex.replace(/^\uFEFF/, ''));
-    if (parsed && Array.isArray(parsed.runs)) {
-      return parsed.runs;
-    }
-  } catch (err) {
-    if (err?.code !== 'ENOENT') {
-      // 索引损坏或不可读时降级为只读扫描各运行目录的 state.json
-    }
-  }
-
-  let wsEntries;
-  try {
-    wsEntries = await readdir(runsRoot, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-
-  const collected = [];
-  for (const wsEnt of wsEntries) {
-    if (!wsEnt.isDirectory()) continue;
-    const wsHash = wsEnt.name;
-    const wsDir = join(runsRoot, wsHash);
-    let runEntries;
-    try {
-      runEntries = await readdir(wsDir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const runEnt of runEntries) {
-      if (!runEnt.isDirectory() || !SAFE_RUN_ID_RE.test(runEnt.name)) continue;
-      // 严禁读取 events.jsonl / *-events.jsonl：仅只读 state.json 紧凑状态元数据
-      const statePath = join(wsDir, runEnt.name, 'state.json');
-      try {
-        const stateRaw = await readFile(statePath, 'utf8');
-        const st = JSON.parse(stateRaw.replace(/^\uFEFF/, ''));
-        if (st && typeof st === 'object') {
-          collected.push({ ...st, wsHash: st.wsHash || wsHash });
-        }
-      } catch {
-        // 忽略缺失或损坏的单个 state.json
-      }
-    }
-  }
-
-  collected.sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
-  return collected;
+function toSafeRunItem(entry, runsRoot, userName, now) {
+  const { wsHash, runId } = entry;
+  const redact = (s, limit) => typeof s === 'string' ? redactDragonText(s.slice(0, limit), { currentUserName: userName }) : '';
+  return {
+    ...publicRow(entry, userName, now),
+    runId,
+    wsHash: redact(wsHash, 128),
+    workspaceMode: redact(entry.workspaceMode, 32) || 'in-place',
+    sandbox: redact(entry.sandbox, 32) || 'workspace-write',
+    updatedAt: redact(entry.updatedAt, 48),
+    rollbackCommand: 'catdragon rollback --run ' + runId,
+    artifactsDir: redact(entry.artifactsDir || join(runsRoot, wsHash, runId), 32768),
+    summary: redact(entry.summary, 240),
+    reason: redact(entry.reason, 120),
+  };
 }
 
 function capRunsPayloadSize(runs, meta) {
@@ -330,11 +265,14 @@ function capRunsPayloadSize(runs, meta) {
     byteLen = Buffer.byteLength(JSON.stringify(payload), 'utf8');
   }
 
-  while (byteLen > MAX_RUNS_RESPONSE_BYTES && list.length > 0) {
-    truncated = true;
-    list.pop();
-    payload = { ok: true, runs: list, ...meta, truncated };
-    byteLen = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+  if (byteLen > MAX_RUNS_RESPONSE_BYTES) {
+    let used = Buffer.byteLength(JSON.stringify({ ...payload, runs: [] }));
+    payload.runs = [];
+    for (const row of list) {
+      used += Buffer.byteLength(JSON.stringify(row)) + 1;
+      if (used > MAX_RUNS_RESPONSE_BYTES) break;
+      payload.runs.push(row);
+    }
   }
 
   return payload;
@@ -448,39 +386,36 @@ export function createCatRideDragonRpc(ctx = {}) {
     }
   }
 
+  const runsRoot = join(getPluginDataDir(dataDir), 'dragon-runs');
+  const readRuns = createDragonRunReader(runsRoot, ctx.scanLimits);
+
   async function handleRuns(params = {}) {
-    if (params !== undefined && (typeof params !== 'object' || params === null || Array.isArray(params))) {
-      throw invalidParams('参数必须为对象。');
+    if (!params || typeof params !== 'object' || Array.isArray(params) ||
+        ['summaryOnly', 'refresh'].some(k => params[k] !== undefined && typeof params[k] !== 'boolean')) {
+      throw invalidParams('参数必须为对象，summaryOnly 与 refresh 须为布尔值。');
     }
-
-    const rawLimit = params?.limit;
-    const limit = rawLimit === undefined || rawLimit === null || rawLimit === ''
-      ? DEFAULT_RUNS_LIMIT
-      : Math.max(MIN_RUNS_LIMIT, Math.min(MAX_RUNS_LIMIT, Math.floor(Number(rawLimit) || DEFAULT_RUNS_LIMIT)));
-
-    const workspaceKey = typeof params?.workspaceKey === 'string' ? params.workspaceKey.trim() : '';
-    const statusFilter = typeof params?.status === 'string' ? params.status.trim() : '';
-
-    const resolvedDataDir = getPluginDataDir(dataDir);
-    const runsRoot = join(resolvedDataDir, 'dragon-runs');
-    const userName = resolveCurrentUserName();
-
-    const rawEntries = await readRunsFromDiskAsync(runsRoot);
-    const normalized = rawEntries
-      .map((entry) => toSafeRunItem(entry, runsRoot, userName))
-      .filter(Boolean);
-
-    const filtered = normalized.filter((item) => {
-      if (workspaceKey && item.wsHash !== workspaceKey) return false;
-      if (statusFilter && statusFilter !== 'all' && item.status !== statusFilter) return false;
-      return true;
-    });
-
-    const sliced = filtered.slice(0, limit);
-    return capRunsPayloadSize(sliced, {
-      total: filtered.length,
-      totalAll: normalized.length,
-      limit
+    const summaryOnly = params.summaryOnly === true;
+    const limit = Math.max(MIN_RUNS_LIMIT, Math.min(summaryOnly ? DEFAULT_RUNS_LIMIT : MAX_RUNS_LIMIT,
+      Math.floor(Number(params.limit) || DEFAULT_RUNS_LIMIT)));
+    const workspace = typeof params.workspaceKey === 'string' ? params.workspaceKey.trim() : '';
+    const status = typeof params.status === 'string' && params.status !== 'all' ? params.status.trim() : '';
+    const [snapshot, switches] = await Promise.all([
+      readRuns(params.refresh === true), summaryOnly ? readSwitches(dataDir) : null,
+    ]);
+    const { entries, complete } = snapshot;
+    const filtered = entries.filter(row => (!workspace || row.wsHash === workspace) && (!status || row.state === status));
+    const now = Date.now();
+    const user = resolveCurrentUserName();
+    const page = filtered.slice(0, limit);
+    if (summaryOnly) {
+      const { total, running, pending } = countsForRuns({ entries: filtered, complete }, now);
+      return capRunsPayloadSize(page.map(row => publicRow(row, user, now)), {
+        summary: { switches, scope: workspace || status ? 'filtered' : 'all-local-workspaces', total, running, pending, complete },
+        limit,
+      });
+    }
+    return capRunsPayloadSize(page.map(row => toSafeRunItem(row, runsRoot, user, now)), {
+      total: filtered.length, totalAll: entries.length, limit, complete,
     });
   }
 
@@ -499,6 +434,7 @@ export function createCatRideDragonRpc(ctx = {}) {
 
   return {
     handles: (method) => METHOD_SET.has(method),
+    diagnostics: async () => countsForRuns(await readRuns(true)),
     dispatch
   };
 }

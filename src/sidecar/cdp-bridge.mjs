@@ -6,13 +6,13 @@
  * - 双向 RPC 路由至本地 supervisor 与配置引擎，并主动向所有已挂载窗口推送实时状态与日志事件
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { httpHubOrigin, httpHubProbe, httpPageOrigin, matchesLocalService, verifyDesktopListener } from './hub-origin.mjs';
-import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { readQuotaCycleDetail, readQuotaHistory, readQuotaSamples } from '../core/antigravity-db.mjs';
 import { readCacheStats, scanCacheTelemetryOnce } from '../core/cache-monitor.mjs';
 import { queryInsightsOverview, scanContextLedgerOnce } from '../core/context-ledger.mjs';
@@ -3628,13 +3628,26 @@ export function createCdpBridge(options = {}) {
 
       case 'panel.exportDiagnostics': {
         const now = Date.now();
+        const runs = await catRideDragonRpc.diagnostics();
         const settings = loadSettings({ dataDir });
+        const dragonSettings = summarizeCatRideDragonForDiagnostics(settings);
         const installedVersion = readInstalledVersion(pluginRoot, version);
         const cdpStatus = getStatus();
         const evoSummary = buildEvolutionSummaryPayload(now);
         const silentMode = getSilentModeState({ dataDir, now });
         const recentEvents = readEvents({ dataDir, limit: 50 }).map((evt) => {
           if (!evt || typeof evt !== 'object') return evt;
+          // Guard targets include run IDs, workspace labels and commands. Do
+          // not let the audit log reintroduce fields omitted by the aggregate.
+          if (/dragon/i.test(evt.rule) || /catdragon|猫猫骑龙/i.test(evt.target + ' ' + evt.reason) ||
+              evt.runId || evt.threadId) {
+            return {
+              ts: Number.isFinite(evt.ts) ? evt.ts : null,
+              rule: ['dragon_coordinator_lock', 'dragon_pending_guard'].includes(evt.rule) ? evt.rule : 'redacted',
+              action: ['deny', 'continue', 'skip', 'warn'].includes(evt.action) ? evt.action : 'info',
+            };
+          }
+          if (Buffer.byteLength(JSON.stringify(evt)) > 64 * 1024) return { truncated: true };
           const convId = typeof evt.conversationId === 'string' ? redactCredentialText(evt.conversationId).trim() : '';
           if (convId) {
             return { ...evt, conversationId: convId.length > 4 ? `${convId.slice(0, 4)}***` : '***' };
@@ -3647,7 +3660,7 @@ export function createCdpBridge(options = {}) {
             status: srv.status,
             configuredPort: srv.configuredPort ?? null,
             actualPort: srv.actualPort ?? null,
-            workspaceRoot: srv.workspaceRoot || '',
+            workspaceRoot: srv.workspaceRoot ? '<LOCAL_PATH>' : '',
             error: srv.error || ''
           }))
           : [];
@@ -3664,7 +3677,7 @@ export function createCdpBridge(options = {}) {
             pid: process.pid,
             startedAt: sidecarStartedAt,
             uptimeMs: Math.max(0, now - sidecarStartedAt),
-            dataDir: getPluginDataDir(dataDir),
+            dataDir: '<LOCAL_PATH>',
             runningServersCount: computeRunningCount(),
             runningServers
           },
@@ -3673,7 +3686,7 @@ export function createCdpBridge(options = {}) {
             attachedWindows: Number(cdpStatus.attachedWindows || 0),
             everConnected: Boolean(cdpStatus.everConnected),
             lastError: String(cdpStatus.lastError || ''),
-            portFile: String(cdpStatus.portFile || '')
+            portFile: cdpStatus.portFile ? '<LOCAL_PATH>' : ''
           },
           evolution: {
             dbExists: Boolean(evoSummary.dbExists),
@@ -3687,7 +3700,7 @@ export function createCdpBridge(options = {}) {
           },
           silentMode,
           modules: {
-            catRideDragon: summarizeCatRideDragonForDiagnostics(settings)
+            catRideDragon: { ...dragonSettings, runs }
           },
           settingsSummary: {
             schemaVersion: settings.schemaVersion,
@@ -3695,7 +3708,7 @@ export function createCdpBridge(options = {}) {
             autoUpdate: settings.autoUpdate,
             modules: {
               ...(settings.modules || {}),
-              catRideDragon: summarizeCatRideDragonForDiagnostics(settings)
+              catRideDragon: dragonSettings
             }
           },
           recentEvents
@@ -3716,15 +3729,26 @@ export function createCdpBridge(options = {}) {
         const diagDir = join(getPluginDataDir(dataDir), 'diagnostics');
         const fileName = `diagnostics-${now}.json`;
         const filePath = join(diagDir, fileName);
-        atomicWriteFileSync(filePath, JSON.stringify(diagnostics, null, 2) + '\n');
-
-        return {
-          ok: true,
-          fileName,
-          filePath,
-          generatedAt: now,
-          diagnostics
-        };
+        const result = { ok: true, fileName, filePath, generatedAt: now, diagnostics };
+        // Reserve transport framing space. Keep the small, allowlisted dragon
+        // summary even when unrelated diagnostic sections exhaust the budget.
+        const fits = () => Buffer.byteLength(serializeForJs(result)) + 2048 <= MAX_RPC_RESPONSE_BYTES;
+        if (!fits()) {
+          result.diagnostics = {
+            schemaVersion: 1, generatedAt: now, truncated: true, modules: diagnostics.modules,
+            settingsSummary: { enabled: settings.enabled, modules: { catRideDragon: dragonSettings } },
+          };
+        }
+        await mkdir(diagDir, { recursive: true });
+        const tmp = filePath + '.' + randomUUID() + '.tmp';
+        try {
+          await writeFile(tmp, JSON.stringify(result.diagnostics, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+          await rename(tmp, filePath);
+        } catch (error) {
+          await unlink(tmp).catch(() => {});
+          throw error;
+        }
+        return result;
       }
 
       case 'panel.ackReminder': {

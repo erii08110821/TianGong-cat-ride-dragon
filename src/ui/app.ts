@@ -45,6 +45,7 @@ import {
   createCatRideDragonController,
   type CatRideDragonController
 } from './cat-ride-dragon-settings';
+import { createDragonStatusCard } from './cat-ride-dragon-status';
 import {
   createReleaseNotesModalController,
   type OpenReleaseNotesOptions,
@@ -3232,7 +3233,7 @@ async function refreshAll({ forceQuota = false, refreshInsights = false } = {}) 
           await refreshCapabilities({ silent: true });
         }
       } else if (!stateError && currentActiveTab === 'settings' && currentSettingsSection === 'agent' && isAppConnected) {
-        await catRideDragonCtrl?.refreshRuns();
+        await catRideDragonCtrl?.refreshRuns(true);
       } else if (currentActiveTab === 'insights' && isAppConnected) {
         if (currentInsightsSubtab === 'search') {
           ensureSessionSearchMounted();
@@ -3331,8 +3332,10 @@ function selectGuardSubtab(target: 'audit' | 'capabilities', opts: { skipRefresh
       item.panel.setAttribute('hidden', 'until-found');
     }
   }
-  if (target === 'capabilities' && isAppConnected && !opts.skipRefresh && (capabilitiesDirty || !lastCapabilities)) {
-    void refreshCapabilities({ silent: true });
+  if (target !== 'capabilities') dragonStatus.invalidate();
+  else if (currentActiveTab === 'guard' && isAppConnected && !opts.skipRefresh) {
+    if (capabilitiesDirty || !lastCapabilities) void refreshCapabilities({ silent: true });
+    else void dragonStatus.refresh();
   }
 }
 
@@ -3342,6 +3345,7 @@ function selectSettingsSection(target: 'ui' | 'services' | 'agent' | 'about') {
     clearSettingsSearch({ focusInput: false });
   }
   currentSettingsSection = target;
+  if (target !== 'agent') catRideDragonCtrl?.cancelRuns();
   for (const item of settingsSections) {
     const active = item.id === target;
     item.btn.classList.toggle('is-active', active);
@@ -3394,6 +3398,11 @@ function selectTab(rawTargetId: string, tabOpts: { skipEventsRefresh?: boolean }
   const targetId = mapped.tabId;
   const prevTab = currentActiveTab;
   currentActiveTab = targetId;
+  if (prevTab === 'guard' && targetId !== 'guard') dragonStatus.invalidate();
+  if (prevTab === 'settings' && targetId !== 'settings') catRideDragonCtrl?.cancelRuns();
+  if (targetId === 'settings' && currentSettingsSection === 'agent' && !mapped.settingsSection && isAppConnected) {
+    catRideDragonCtrl?.ensureRunsLoaded();
+  }
 
   for (const t of tabButtons) {
     const active = t.id === targetId;
@@ -3450,8 +3459,9 @@ function selectTab(rawTargetId: string, tabOpts: { skipEventsRefresh?: boolean }
       if (!tabOpts.skipEventsRefresh) {
         void refreshEventsQuietly();
       }
-      if (currentGuardSubtab === 'capabilities' && (capabilitiesDirty || !lastCapabilities)) {
-        void refreshCapabilities({ silent: true });
+      if (currentGuardSubtab === 'capabilities') {
+        if (capabilitiesDirty || !lastCapabilities) void refreshCapabilities({ silent: true });
+        else void dragonStatus.refresh();
       }
     } else if (targetId === 'evolution') {
       ensureEvolutionMounted();
@@ -3740,6 +3750,7 @@ function syncDisabledAreasFromForm() {
 }
 
 // 绑定表单与工具栏事件
+const dragonStatus = createDragonStatusCard({ shadowRoot, callHost: options.callHost });
 catRideDragonCtrl = createCatRideDragonController({
   shadowRoot,
   callHost: options.callHost,
@@ -5170,6 +5181,7 @@ function renderCapabilitiesErrorFallback(msg: string) {
 
 async function refreshCapabilities(opts: { silent?: boolean } = {}) {
   if (disposed || !isAppConnected) return;
+  if (currentActiveTab === 'guard' && currentGuardSubtab === 'capabilities') void dragonStatus.refresh(!opts.silent);
   const reqSeq = ++capabilitiesSeq;
   if (!opts.silent) setStatus('正在刷新生效能力清单…');
   try {
@@ -6366,6 +6378,7 @@ function unmount() {
     }
     quotaHistoryView = null;
   }
+  dragonStatus.dispose();
   if (catRideDragonCtrl) {
     try {
       catRideDragonCtrl.dispose();

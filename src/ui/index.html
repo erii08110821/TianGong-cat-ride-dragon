@@ -357,6 +357,48 @@
                   <pre id="cap-prompt-preview" class="code-preview-box">正在加载当前注入文本…</pre>
                 </section>
 
+                <section class="card card-wide crd-section" id="crd-status-card" aria-labelledby="crd-status-heading">
+                  <div class="card-head-bar">
+                    <div class="card-head-title">
+                      <h2 class="card-heading" id="crd-status-heading">猫猫骑龙</h2>
+                      <span id="crd-status-badge" class="action-tag" hidden></span>
+                    </div>
+                    <button type="button" class="btn btn-sm" id="btn-crd-status-refresh">刷新记录</button>
+                  </div>
+                  <div id="crd-status-switches" class="events-summary"></div>
+                  <div class="crd-status-counts" id="crd-status-counts" hidden>
+                    <div class="cap-metric-tile">
+                      <span class="cap-metric-label">运行中</span>
+                      <span class="cap-metric-value" id="crd-status-running"></span>
+                    </div>
+                    <div class="cap-metric-tile">
+                      <span class="cap-metric-label">未审结</span>
+                      <span class="cap-metric-value" id="crd-status-pending"></span>
+                    </div>
+                    <div class="cap-metric-tile">
+                      <span class="cap-metric-label">全部记录</span>
+                      <span class="cap-metric-value" id="crd-status-total"></span>
+                    </div>
+                  </div>
+                  <p class="hint crd-state-text">本机全部工作区，按更新时间展示最近 20 条。未审结只统计近 7 天未归档的待处理记录。</p>
+                  <div id="crd-status-notice" class="hint" role="status" aria-live="polite" aria-atomic="true"></div>
+                  <div class="table-wrapper crd-status-region" id="crd-status-region" tabindex="0" role="region" aria-labelledby="crd-status-caption" hidden>
+                    <table id="crd-status-table">
+                      <caption id="crd-status-caption" class="visually-hidden">猫猫骑龙最近运行记录</caption>
+                      <thead>
+                        <tr>
+                          <th scope="col">工作区</th>
+                          <th scope="col">状态</th>
+                          <th scope="col">轮次</th>
+                          <th scope="col">变更文件</th>
+                          <th scope="col">耗时</th>
+                        </tr>
+                      </thead>
+                      <tbody id="crd-status-body"></tbody>
+                    </table>
+                  </div>
+                </section>
+
                 <section class="card card-wide" aria-labelledby="cap-dr-stats-heading">
                   <div class="card-head-bar">
                     <div class="card-head-title">
@@ -1359,7 +1401,7 @@
                                   <option value="worktree">worktree（Git 隔离，审后写回）</option>
                                   <option value="patch-only">patch-only（只读产出补丁）</option>
                                 </select>
-                                <span id="crd-workspace-mode-hint" class="hint">worktree 需要受信任的 Git 仓库、已提交的任务输入和可写沙箱。审查后显式写回并验证。未初始化 Windows 沙箱时可切换为 <code>patch-only</code>。</span>
+                                <span id="crd-workspace-mode-hint" class="hint">worktree 需要受信任的 Git 仓库和可写沙箱。任务输入和写入范围内不能有未提交的改动。审查后显式写回并验证。未初始化 Windows 沙箱时可切换为 <code>patch-only</code>。</span>
                               </div>
                             </div>
 

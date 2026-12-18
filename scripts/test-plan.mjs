@@ -57,6 +57,8 @@ async function importers(root, files) {
 
 // 产物、浏览器脚本和静态资源主要经子进程、文件读取或内联加载，需要额外映射。
 const indirect = [
+  [/^src\/ui\/(?:app\.ts|cat-ride-dragon-.*\.ts|index\.html|styles\.css)$/, /^cat-ride-dragon-ui\./],
+  [/^test\/helpers\/m2-panel\.mjs$/, /^(settings-panel|cat-ride-dragon-panel)\./],
   [/^src\/ui\/|^src\/sidecar\/.*\.js$/, /^(ui-|context-|session-|settings-panel|fleet-ui|insights-overview|sidecar-bridge|mcp-and-bundle|w3a-build-sidecar)/],
   [/^src\/hooks\/|^src\/modules\/quota-guard\//, /^(hooks|fresh-env-e2e)\./],
   [/^src\/mcp\//, /^mcp-and-bundle\./],

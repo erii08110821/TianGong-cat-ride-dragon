@@ -1933,6 +1933,7 @@ input[type="checkbox"][switch] {
 #services-tasks-table,
 #cap-plugin-tax-table,
 #policy-effective-table,
+#crd-status-table,
 #crd-runs-table {
   inline-size: 100%;
   border-collapse: separate;
@@ -2008,6 +2009,7 @@ input[type="checkbox"][switch] {
 #services-tasks-table thead,
 #cap-plugin-tax-table thead,
 #policy-effective-table thead,
+#crd-status-table thead,
 #crd-runs-table thead {
   position: sticky;
   inset-block-start: 0;
@@ -2026,7 +2028,9 @@ input[type="checkbox"][switch] {
 #cap-plugin-tax-table td,
 #policy-effective-table th,
 #policy-effective-table td,
+#crd-status-table th,
 #crd-runs-table th,
+#crd-status-table td,
 #crd-runs-table td {
   padding: 0.55rem 0.7rem;
   text-align: start;
@@ -2040,6 +2044,7 @@ input[type="checkbox"][switch] {
 #services-tasks-table thead th,
 #cap-plugin-tax-table thead th,
 #policy-effective-table thead th,
+#crd-status-table thead th,
 #crd-runs-table thead th {
   background: var(--bg-tertiary);
   color: var(--text-secondary);
@@ -2053,6 +2058,7 @@ input[type="checkbox"][switch] {
 #services-tasks-table tbody th,
 #cap-plugin-tax-table tbody th,
 #policy-effective-table tbody th,
+#crd-status-table tbody th,
 #crd-runs-table tbody th {
   position: sticky;
   inset-inline-start: 0;
@@ -2148,11 +2154,17 @@ input[type="checkbox"][switch] {
   #policy-effective-table tr,
   #policy-effective-table th,
   #policy-effective-table td,
+  #crd-status-table,
   #crd-runs-table,
+  #crd-status-table thead,
   #crd-runs-table thead,
+  #crd-status-table tbody,
   #crd-runs-table tbody,
+  #crd-status-table tr,
   #crd-runs-table tr,
+  #crd-status-table th,
   #crd-runs-table th,
+  #crd-status-table td,
   #crd-runs-table td {
     display: block;
   }
@@ -2163,6 +2175,7 @@ input[type="checkbox"][switch] {
   #services-tasks-table thead,
   #cap-plugin-tax-table thead,
   #policy-effective-table thead,
+  #crd-status-table thead,
   #crd-runs-table thead {
     display: none;
   }
@@ -2173,6 +2186,7 @@ input[type="checkbox"][switch] {
   #services-tasks-table tr,
   #cap-plugin-tax-table tr,
   #policy-effective-table tr,
+  #crd-status-table tr,
   #crd-runs-table tr {
     margin: 0.65rem;
     border: 1px solid var(--border-primary);
@@ -2187,6 +2201,7 @@ input[type="checkbox"][switch] {
   #services-tasks-table tr.empty-row,
   #cap-plugin-tax-table tr.empty-row,
   #policy-effective-table tr.empty-row,
+  #crd-status-table tr.empty-row,
   #crd-runs-table tr.empty-row {
     border-style: dashed;
   }
@@ -2197,6 +2212,7 @@ input[type="checkbox"][switch] {
   #services-tasks-table tbody th,
   #cap-plugin-tax-table tbody th,
   #policy-effective-table tbody th,
+  #crd-status-table tbody th,
   #crd-runs-table tbody th {
     position: sticky;
     inset-block-start: 0;
@@ -2211,6 +2227,7 @@ input[type="checkbox"][switch] {
   #services-tasks-table td,
   #cap-plugin-tax-table td,
   #policy-effective-table td,
+  #crd-status-table td,
   #crd-runs-table td {
     border-block-end: 1px solid var(--border-secondary);
   }
@@ -2221,6 +2238,7 @@ input[type="checkbox"][switch] {
   #services-tasks-table td:last-child,
   #cap-plugin-tax-table td:last-child,
   #policy-effective-table td:last-child,
+  #crd-status-table td:last-child,
   #crd-runs-table td:last-child {
     border-block-end: 0;
   }
@@ -2231,6 +2249,7 @@ input[type="checkbox"][switch] {
   #services-tasks-table tr:not(.empty-row) td:nth-child(2)::before,
   #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(2)::before,
   #policy-effective-table tr:not(.empty-row) td:nth-child(2)::before,
+  #crd-status-table tr:not(.empty-row) td:nth-child(2)::before,
   #crd-runs-table tr:not(.empty-row) td:nth-child(2)::before { content: var(--label-2) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(3)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(3)::before,
@@ -2238,6 +2257,7 @@ input[type="checkbox"][switch] {
   #services-tasks-table tr:not(.empty-row) td:nth-child(3)::before,
   #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(3)::before,
   #policy-effective-table tr:not(.empty-row) td:nth-child(3)::before,
+  #crd-status-table tr:not(.empty-row) td:nth-child(3)::before,
   #crd-runs-table tr:not(.empty-row) td:nth-child(3)::before { content: var(--label-3) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(4)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(4)::before,
@@ -2245,12 +2265,14 @@ input[type="checkbox"][switch] {
   #services-tasks-table tr:not(.empty-row) td:nth-child(4)::before,
   #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(4)::before,
   #policy-effective-table tr:not(.empty-row) td:nth-child(4)::before,
+  #crd-status-table tr:not(.empty-row) td:nth-child(4)::before,
   #crd-runs-table tr:not(.empty-row) td:nth-child(4)::before { content: var(--label-4) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(5)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(5)::before,
   #quota-history-table tr:not(.empty-row) td:nth-child(5)::before,
   #services-tasks-table tr:not(.empty-row) td:nth-child(5)::before,
   #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(5)::before,
+  #crd-status-table tr:not(.empty-row) td:nth-child(5)::before,
   #crd-runs-table tr:not(.empty-row) td:nth-child(5)::before { content: var(--label-5) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(6)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(6)::before,
@@ -2259,7 +2281,6 @@ input[type="checkbox"][switch] {
   #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(6)::before,
   #crd-runs-table tr:not(.empty-row) td:nth-child(6)::before { content: var(--label-6) "："; font-weight: 600; color: var(--text-secondary); }
 }
-
 /* 遵循 dialog 规范：禁止模态框与背景层滚动穿透 */
 dialog:modal {
   overscroll-behavior: contain;
@@ -6501,6 +6522,41 @@ dialog::backdrop {
 .evo-rc-meta {
   margin: 0;
   font-size: 0.82rem;
+}
+
+/* 守护与能力中的跨工作区运行摘要 */
+.crd-status-counts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 5.5rem), 1fr));
+  gap: 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.crd-status-counts[hidden],
+.crd-status-region[hidden],
+#crd-status-notice:empty,
+#crd-status-badge[hidden] {
+  display: none;
+}
+
+.crd-status-region {
+  max-block-size: min(24rem, 48vh);
+}
+
+#crd-status-table {
+  --label-2: "状态";
+  --label-3: "轮次";
+  --label-4: "变更文件";
+  --label-5: "耗时";
+}
+
+#crd-status-table tbody th {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#crd-status-table .num-cell {
+  font-variant-numeric: tabular-nums;
 }
 
 /* 猫猫骑龙配置卡、Doctor 四态面板与最近运行只读表 */
