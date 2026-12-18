@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { exportSteps, git, replay } from './helpers/m2-replay.mjs';
+import { compareReplay, exportSteps, git, replay } from './helpers/m2-replay.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { findDragonWriteLock } from '../src/modules/cat-ride-dragon/bridge.mjs';
 import { acquireLock, readLock, releaseLock } from '../packages/cat-ride-dragon/src/lock.mjs';
@@ -161,4 +161,21 @@ test('M2-A unavailable worktree: unborn HEAD, occupied target and supplied execu
   assert.equal(result.ok, false);
   assert.ok(result.errors.some(e => e.field === 'executionRoot' && e.message));
   assert.equal(git(source, 'status', '--porcelain'), '');
+});
+
+test('M2-A history: pin order, count, target and complete trees including executable bits', t => {
+  const { source } = fixture(t);
+  writeFileSync(join(source, 'task.sh'), 'exit 0\n');
+  git(source, 'add', 'task.sh');
+  const plain = git(source, 'write-tree');
+  git(source, 'update-index', '--chmod=+x', 'task.sh');
+  const executable = git(source, 'write-tree');
+  assert.notEqual(plain, executable);
+  const steps = [{ commit: 'one', tree: plain }, { commit: 'two', tree: executable }];
+  const pinned = steps.map(s => [s.commit, s.tree]);
+  const target = steps.map(s => ({ ...s, commit: 'fork-' + s.commit }));
+  assert.equal(compareReplay(steps, target, pinned)[1].target, 'fork-two');
+  assert.throws(() => compareReplay(steps, target.slice(1), pinned), /missing/);
+  assert.throws(() => compareReplay(steps, target.toReversed(), pinned), /mode/);
+  assert.throws(() => compareReplay(steps.toReversed(), target.toReversed(), pinned), /order/);
 });

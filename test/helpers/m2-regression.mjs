@@ -7,7 +7,7 @@ import { buildSync } from 'esbuild';
 import { fullTestSummary, npmCommand, runVerification } from '../../scripts/lib/verification.mjs';
 import { releaseVersion, verifyDistribution } from '../../scripts/verify-distribution.mjs';
 import { DEPLOY_FILES } from '../../src/core/release-package.mjs';
-import { git, M2_BASE, sha256 } from './m2-replay.mjs';
+import { git, verifiedHistory, sha256 } from './m2-replay.mjs';
 
 const gates = ['baseline', 'worktree', 'integration', 'blueprint', 'panel', 'distribution'];
 const legacy = ['cli-guards', 'packaging', 'ui-rpc', 'audit', 'full-suite'];
@@ -60,6 +60,7 @@ export function verifyChild(raw, { id, sha, startedAt, completedAt, revision }) 
 }
 
 export function verifySource(root) {
+  const baseCommit = verifiedHistory(root).m1;
   const read = p => readFileSync(join(root, p));
   const names = [...git(root, 'ls-files', '-z').split('\0'),
     ...git(root, 'ls-files', '--others', '--exclude-standard', '-z').split('\0')].filter(Boolean);
@@ -79,7 +80,7 @@ export function verifySource(root) {
   const manifest = JSON.parse(read('package.json'));
   check(manifest.license === 'GPL-3.0-only' && read('LICENSE').includes('GNU GENERAL PUBLIC LICENSE') &&
     read('README.md').includes(read('packages/cat-ride-dragon/LICENSE').toString().trim()), 'licenses');
-  const base = JSON.parse(git(root, 'show', M2_BASE + ':package.json'));
+  const base = JSON.parse(git(root, 'show', baseCommit + ':package.json'));
   check(JSON.stringify(base.dependencies) === JSON.stringify(manifest.dependencies), 'runtime dependencies');
   const entries = names.filter(p => /^(src\/(core|modules|sidecar)\/|packages\/cat-ride-dragon\/).*\.(?:mjs|js)$/.test(p));
   const { metafile } = buildSync({ absWorkingDir: root, entryPoints: entries, bundle: true, write: false,
@@ -93,15 +94,15 @@ export function verifySource(root) {
   }
 
   const paths = ['rules/AGENTS.md', 'src/mcp', 'mcp_config.json'];
-  check(!git(root, 'diff', '--name-only', M2_BASE, '--', ...paths) &&
+  check(!git(root, 'diff', '--name-only', baseCommit, '--', ...paths) &&
     !git(root, 'ls-files', '--others', '--exclude-standard', '--', ...paths), 'rules or MCP changed');
   const skills = list => list.filter(p => /^skills\/[^/]+\/SKILL\.md$/.test(p)).sort();
-  const baseline = skills(git(root, 'ls-tree', '--name-only', '-r', M2_BASE, 'skills').split('\n'));
+  const baseline = skills(git(root, 'ls-tree', '--name-only', '-r', baseCommit, 'skills').split('\n'));
   check(JSON.stringify(skills(names)) === JSON.stringify(baseline), 'skill inventory');
   for (const path of baseline) {
     const header = s => s.match(/^---\n[\s\S]*?\n---\n/)?.[0];
     const current = header(read(path).toString());
-    check(current && current === header(git(root, 'show', M2_BASE + ':' + path)), 'skill header');
+    check(current && current === header(git(root, 'show', baseCommit + ':' + path)), 'skill header');
   }
   return { utf8Files: text.length, rulesBytes, installerBom: true, installShLf: true, skills: baseline.length,
     runtimeModules: entries.length, externalRuntimeImports: 0, reverseCoreImports: 0, newMcpTools: 0 };
@@ -111,7 +112,8 @@ export function runRegression({ root, out, scratch, report, revision, record }) 
   const evidence = mkdtempSync(join(out, 'g6-'));
   const before = git(root, 'worktree', 'list', '--porcelain');
   const files = readdirSync(join(root, 'test')).filter(name => name.endsWith('.test.mjs')).length;
-  report.base = M2_BASE;
+  report.history = verifiedHistory(root);
+  const baseCommit = report.base = report.history.m1;
   report.steps = [];
   report.evidence = relative(root, evidence);
   function step(id, action) {
@@ -181,6 +183,8 @@ export function runRegression({ root, out, scratch, report, revision, record }) 
       info.assertions = child.cases.flatMap(c => c.assertions).length;
       if (id === 'G0') {
         check(sha256(readFileSync(join(root, child.replay.manifest))) === child.replay.sha256, 'replay digest');
+        check(JSON.stringify(JSON.parse(readFileSync(join(root, child.replay.manifest))).history) ===
+          JSON.stringify(report.history), 'replay mapping');
         report.negativeCases = child.cases.filter(c => /^\d\d-/.test(c.id));
       }
       if (id === 'G5') {
@@ -232,9 +236,9 @@ export function runRegression({ root, out, scratch, report, revision, record }) 
     });
   }
   step('interval', (info, execute) => {
-    const result = execute(process.execPath, ['scripts/ci-audit.mjs', M2_BASE, '--include-untracked']);
+    const result = execute(process.execPath, ['scripts/ci-audit.mjs', baseCommit, '--include-untracked']);
     const audit = info.audit = JSON.parse(result.stdout);
-    check(result.ok && audit.base === M2_BASE && audit.changed === audit.interval &&
+    check(result.ok && audit.base === baseCommit && audit.changed === audit.interval &&
       audit.untracked === report.revision.untracked && audit.interval > 0 && audit.intervalUi > 0 &&
       audit.scanned === audit.files && audit.ui === audit.uiScanned &&
       audit.block === 0 && audit.warn === 0 && audit.uiFindings === 0, 'interval audit');
