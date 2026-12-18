@@ -1,4 +1,4 @@
-// node test/helpers/m2-acceptance-runner.mjs --gate baseline|worktree|integration [--fork <local bare repo>]
+// node test/helpers/m2-acceptance-runner.mjs --gate baseline|worktree|integration|blueprint [--fork <local bare repo>]
 // No network or real Codex sessions. A missing fork is never counted as external evidence.
 import './isolate-tiangong-home.mjs';
 import { spawnSync } from 'node:child_process';
@@ -13,17 +13,30 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const { values } = parseArgs({ options: { gate: { type: 'string' }, fork: { type: 'string' } } });
 const worktree = values.gate === 'worktree';
 const integration = values.gate === 'integration';
-const fixtureGate = worktree ? 'G1' : integration ? 'G2' : '';
-if (!fixtureGate && values.gate !== 'baseline') throw new Error('Expected --gate baseline, worktree or integration');
+const blueprint = values.gate === 'blueprint';
+const fixtureGate = worktree ? 'G1' : integration ? 'G2' : blueprint ? 'G3' : '';
+if (!fixtureGate && values.gate !== 'baseline') throw new Error('Expected --gate baseline, worktree, integration or blueprint');
 if (fixtureGate && values.fork) throw new Error('--fork applies to baseline only');
-const files = integration ? [
+const files = blueprint ? [
+  'test/cat-ride-dragon-blueprint.test.mjs', 'test/blueprint.test.mjs', 'test/blueprint-evidence.test.mjs',
+  'test/engineering-dispatch-v2.test.mjs', 'test/engineering-recovery.test.mjs', 'test/engineering-review.test.mjs',
+  'test/cat-ride-dragon-guards.test.mjs', 'test/cat-ride-dragon-ui.test.mjs',
+] : integration ? [
   'test/cat-ride-dragon-integration.test.mjs', 'test/cat-ride-dragon-foundation.test.mjs', 'test/cat-ride-dragon-ui.test.mjs',
 ] : worktree ? ['test/cat-ride-dragon-worktree.test.mjs'] : [
   'cat-ride-dragon-foundation', 'cat-ride-dragon-core', 'cat-ride-dragon-guards', 'cat-ride-dragon-ui',
   'cat-ride-dragon-m2a', 'blueprint', 'blueprint-evidence', 'updater',
 ].map(name => 'test/' + name + '.test.mjs');
 
-const checks = integration ? [
+const checks = blueprint ? [
+  ['plan', 'G3 plan:', 'G3 amendment:', '旧图保持原指纹', 'cat-ride-dragon UI: DOM AST'],
+  ['lease', 'G3 reservation:', 'G3 authorization:', '同批资源与读写冲突全量原子拒绝'],
+  ['authorization', 'G3 revocation:', 'G3 generation:', '[coordinator-lock-gate]: a switch', '[coordinator-lock-gate]: compound'],
+  ['handoff', 'G3 delivery:', 'G3 interruption:'],
+  ['evidence', 'G3 evidence:', 'G3 identity:', '受控审改转修权'],
+  ['recovery', 'G3 rollback:', 'G3 preflight:'],
+  ['native-isolation', 'Swarm 新版 worker', '主规划已创建同 ID 子代理', '只读及沙箱子代理'],
+] : integration ? [
   ['net-changes', 'G2 net:', 'G2 fresh:'],
   ['review', 'G2 review:', 'G2 restrictions:'],
   ['authorization', 'G2 authorization:', 'G2 conflicts:'],

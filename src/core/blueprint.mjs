@@ -10,6 +10,7 @@
 
 import { existsSync, mkdirSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { recordDragonApproval } from './dragon-proof.mjs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -339,6 +340,8 @@ function sanitizeSlice(raw, waveIdx, sliceIdx, version = 1) {
     id,
     title,
     owner,
+    ...(Object.hasOwn(raw, 'executor') ? { executor: raw.executor === 'catdragon'
+      && (raw.kind === undefined || raw.kind === 'implementation') ? 'catdragon' : 'invalid' } : {}),
     ...(raw.transfer && /^[a-f0-9]{64}$/.test(raw.transfer.retired) && /^[a-f0-9]{64}$/.test(raw.transfer.before) ? {
       transfer: { from: requirePlanTarget(String(raw.transfer.from)), retired: raw.transfer.retired,
         before: raw.transfer.before, reason: String(raw.transfer.reason || '').slice(0, 160) }
@@ -522,6 +525,9 @@ function sanitizeRuntime(raw) {
       const statusRaw = String(att.status || 'reserved').trim().toLowerCase();
       attempts.push({
         attemptId,
+        ...(att.executor === 'catdragon' ? { executor: 'catdragon',
+          approvalHash: String(att.approvalHash || ''), runId: String(att.runId || ''),
+          deliveryRef: String(att.deliveryRef || ''), undoPending: att.undoPending === true } : {}),
         sliceId: String(att.sliceId || '').trim(),
         phaseId: String(att.phaseId || '').trim(),
         rootConversationId: String(att.rootConversationId || '').trim(),
@@ -727,6 +733,7 @@ export function computeBlueprintHash(bp) {
           id: s.id,
           ...(v2 && s.kind && s.kind !== 'implementation' ? { kind: s.kind } : {}),
           owner: s.owner,
+          ...(s.executor ? { executor: s.executor } : {}),
           ...(s.transfer ? { transfer: s.transfer } : {}),
           tier: s.tier,
           ...(s.autoTier ? { autoTier: true, tierReason: s.tierReason } : {}),
@@ -839,6 +846,11 @@ export function validateBlueprint(rawBp) {
 
       const owners = new Set();
       for (const slice of slices) {
+        if (slice.executor && (bp.version !== 3 || bp.kind !== 'engineering' || !bp.orchestration ||
+            slice.executor !== 'catdragon' || slice.kind !== 'implementation' || slice.transfer ||
+            !slice.verifyCmd || !slice.owner)) {
+          errors.push('只有 v3 工程实施切片可指定 executor 为 catdragon，且须有计划负责人和验证命令：' + slice.id);
+        }
         if (bp.orchestration && !v2) {
           const name = slice.owner.toLowerCase();
           if (!name || owners.has(name) || /^(?:reviewer-\d+|final-\d+|visual-\d+|monitor|narrator)$/.test(name)) {
@@ -1510,7 +1522,7 @@ export function renderExecutionBoardMarkdown(bp) {
       for (const w of st.build.waves) {
         for (const s of w.slices) {
           lines.push(
-            `| ${w.id} | ${s.id}: ${s.title} | ${s.owner || '-'}${s.transfer ? '（接替 ' + s.transfer.from + '）' : ''} | ${s.tier}${s.autoTier ? '（自动：' + s.tierReason + '）' : ''} | ${s.writeScopes.map((x) => `\`${x}\``).join(', ') || '-'} | ${[...s.dependsOn, ...(s.requires || []), ...(s.kind === 'freeze' ? [] : p.requires || [])].join(', ') || '-'} | ${s.verifyCmd ? `\`${s.verifyCmd}\`` : '-'} | ${s.status} |`
+            `| ${w.id} | ${s.id}: ${s.title} | ${s.owner || '-'}${s.executor ? '（catdragon 外部实施）' : ''}${s.transfer ? '（接替 ' + s.transfer.from + '）' : ''} | ${s.tier}${s.autoTier ? '（自动：' + s.tierReason + '）' : ''} | ${s.writeScopes.map((x) => `\`${x}\``).join(', ') || '-'} | ${[...s.dependsOn, ...(s.requires || []), ...(s.kind === 'freeze' ? [] : p.requires || [])].join(', ') || '-'} | ${s.verifyCmd ? `\`${s.verifyCmd}\`` : '-'} | ${s.status} |`
           );
         }
       }
@@ -1726,6 +1738,10 @@ function initializeOwnedBlueprint(base, prevBp, write, { resolvedWorkspace, targ
   }
 
   base.confirmationReasons = validation.confirmationReasons;
+  if (base.phases.some(p => p.stages.build.waves.some(w => w.slices.some(s => s.executor)))) {
+    requireApproval = true;
+    base.confirmationReasons.push('请确认外部实施切片、写入范围和源仓验证命令。');
+  }
   if (validation.needsConfirmation || requireApproval) {
     base.status = 'needs_confirmation';
     base.approvalHash = '';
@@ -1878,6 +1894,9 @@ function initializeOwnedBlueprint(base, prevBp, write, { resolvedWorkspace, targ
   };
 }
 
+const hasDragonLease = bp => bp.runtime?.attempts.some(a => a.executor &&
+  ['reserved', 'confirmed', 'unconfirmed_timeout'].includes(a.status));
+
 // 正式依赖只在批准后原子修订。既有任务和验收锚点不可删除，拆出的写点必须来自原切片。
 export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, dataDir, appDataDir,
   revision, dryRun = false, now = Date.now() }) {
@@ -1891,13 +1910,14 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
     if (bp?.kind !== 'engineering' || bp.activeConversationId !== conversationId || bp.paused ||
         !['ready','executing'].includes(bp.status) || bp.approvalHash !== computeBlueprintHash(bp) ||
         (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot)))) return { meta: ownerError() };
+    if (hasDragonLease(bp)) return fail('请先交回或撤销在途外部切片，再修订批准指纹。');
     if (!only(revision, ['base', 'reason', 'changes']) || revision.base !== bp.approvalHash ||
         typeof revision.reason !== 'string' || !revision.reason.trim() || revision.reason.length > 240 ||
         !Array.isArray(revision.changes) || !revision.changes.length) return fail('须提供当前批准指纹 base、修订原因 reason 和 changes');
     const before = bp.approvalHash;
     const changes = [], touched = new Set();
     for (const change of revision.changes) {
-      if (!only(change, ['sliceId', 'requires', 'dependsOn', 'split']) || touched.has(change.sliceId)) return fail('修订字段错误或重复修订同一切片');
+      if (!only(change, ['sliceId', 'requires', 'dependsOn', 'split', 'executor']) || touched.has(change.sliceId)) return fail('修订字段错误或重复修订同一切片');
       const found = findBlueprintSlice(bp, change.sliceId);
       if (!found || found.slice.status !== 'pending' || found.slice.transfer || found.phase.checkpoint ||
           bp.runtime.attempts.some(a => a.sliceId === change.sliceId) || bp.runtime.sliceEvidence[change.sliceId] ||
@@ -1905,6 +1925,11 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
       const { phase, slice } = found;
       touched.add(slice.id);
       const original = structuredClone(slice);
+      if (Object.hasOwn(change, 'executor')) {
+        if (change.executor === null) delete slice.executor;
+        else if (change.executor === 'catdragon') slice.executor = change.executor;
+        else return fail('外部执行者仅支持 catdragon，撤销请填 null');
+      }
       const split = change.split;
       for (const key of ['requires', 'dependsOn']) if (Object.hasOwn(change, key)) {
         if (!strings(change[key])) return fail('依赖必须为字符串数组');
@@ -1957,6 +1982,7 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
     (bp.runtime.revisions ??= []).push({ signature, before, after, reason: meta.reason, at: now,
       generation: bp.runtime.generation, targets: [...touched] });
     bp.updatedAt = now;
+    if (!recordDragonApproval(bp, ctx)) return fail('外部授权记录无法保存，保留原计划。');
     return { blueprint: bp, meta };
   });
   if (result.updated) syncExecutionBoardFile(result.blueprint);
@@ -1983,7 +2009,7 @@ export function reassignBlueprintSlice({ workspaceRoot, blueprintPath, conversat
         })();
     if (!found) return null;
     const { phase, slice } = found;
-    if (slice.transfer || slice.status === 'pending') return null;
+    if (hasDragonLease(bp) || slice.executor || slice.transfer || slice.status === 'pending') return null;
     if (isV2Blueprint(bp)) {
       // v2：仅阻断与本片写范围、输入、资源或负责人冲突的其他在途切片，不因无关并行线阻塞
       const otherActive = collectBlueprintGraph(bp).allSlices
@@ -2023,9 +2049,12 @@ export function reassignBlueprintSlice({ workspaceRoot, blueprintPath, conversat
     }
     delete phase.checkpoint;
     bp.updatedAt = now;
+    if (!recordDragonApproval(bp, { dataDir })) return null;
     return { blueprint: bp };
   });
-  if (result.updated) refreshBlueprintExperience(result.blueprint, {dataDir, now});
+  if (result.updated) {
+    refreshBlueprintExperience(result.blueprint, {dataDir, now});
+  }
   return result.updated ? { ok: true, boardPath: syncExecutionBoardFile(result.blueprint) }
     : { ok: false, code: 'HANDOVER_UNPROVEN', message: '请核对当前切片、原作者退役、工作树基线与冲突在途成员，未授予替补写权。' };
 }
@@ -2068,6 +2097,7 @@ export function grantSliceRepair({
       return { blueprint: null, meta: { ok: false, code: 'SLICE_NOT_FOUND', message: `未找到切片 "${safeSignalIdentifier(sliceId)}"` } };
     }
     const { phase, slice } = found;
+    if (slice.executor) return { meta: { ok: false, code: 'DRAGON_PROOF_REQUIRED', message: '请先核对外部交回，再整单撤销并重新预留。' } };
     if (!['in_review', 'accepted', 'completed'].includes(slice.status)) {
       return { blueprint: null, meta: { ok: false, code: 'SLICE_NOT_HANDED_BACK', message: `切片 ${slice.id} 当前状态为 ${slice.status}，须先交回写权后才可授予修复权。` } };
     }
@@ -2204,6 +2234,9 @@ export function confirmBlueprintAttempt({
     if (!att) {
       return { blueprint: null, meta: { ok: false, code: 'ATTEMPT_NOT_FOUND', message: '未找到对应的派工尝试记录。' } };
     }
+    if (att.executor || findBlueprintSlice(bp, att.sliceId)?.slice.executor) {
+      return { meta: { ok: false, code: 'DRAGON_PROOF_REQUIRED', message: '外部切片须经猫猫骑龙交回或撤销。' } };
+    }
     if (guard && !guard(bp, att)) {
       return { blueprint: null, meta: { ok: false, code: 'STALE_ATTEMPT', message: '当前代际、审批或派工身份已变化，取消自动对账。' } };
     }
@@ -2284,6 +2317,8 @@ export function manageBlueprintResource({
     if (bp.orchestration && bp.activeConversationId !== conversationId) return { blueprint: null, meta: ownerError() };
     if (!bp.runtime) bp.runtime = sanitizeRuntime({});
     const schedule = evaluateBlueprintSchedule(bp, { checkWriteScopesConflict });
+    if (bp.runtime.attempts.some(a => a.executor && ['reserved','confirmed','unconfirmed_timeout'].includes(a.status)
+      && a.resources.includes(key))) return { meta: { ok: false, code: 'RESOURCE_BUSY', message: '外部切片仍持有该资源。' } };
     if (action === 'acquire') {
       const existing = schedule.activeResources[key];
       if (existing && existing.holderId !== holderId) {
@@ -2518,6 +2553,9 @@ export function approveBlueprint({
     }
     if (conversationId) cur.activeConversationId = conversationId;
     cur.updatedAt = now;
+    if (!recordDragonApproval(cur, { dataDir })) {
+      return { meta: { ok: false, code: 'DRAGON_APPROVAL_UNAVAILABLE', message: '请核对工作区外的授权记录目录。' } };
+    }
     return { blueprint: cur, meta: { ok: true } };
   });
 
@@ -2720,6 +2758,11 @@ export function advanceBlueprintStage({
 
       if (v2) {
         if (!cur.runtime) cur.runtime = sanitizeRuntime({});
+        if (foundSlice.executor && (!['in_review', 'accepted'].includes(nextStatus) ||
+            foundSlice.status !== 'in_review' || !cur.runtime.attempts.some(a =>
+              a.executor === 'catdragon' && a.sliceId === foundSlice.id && a.status === 'handed_back' && a.deliveryRef))) {
+          return { meta: { ok: false, code: 'DRAGON_PROOF_REQUIRED', message: '外部实施须先经猫猫骑龙批准交回。' } };
+        }
         if (cur.orchestration && nextStatus === 'accepted' && foundSlice.status !== 'in_review') {
           return { blueprint:null, meta:{ok:false,code:'SLICE_REVIEW_REQUIRED',message:'请先交回切片并建立当前版本审查快照'} };
         }

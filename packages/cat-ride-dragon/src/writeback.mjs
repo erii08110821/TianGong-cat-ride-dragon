@@ -145,7 +145,7 @@ function finishRestore(ctx, tx, partialFiles) {
 
 // Only an interrupted write is eligible for per-file compensation. Explicit
 // rollback of a completed write must preflight the entire batch first.
-function restore(ctx, tx, compensate, authorize) {
+function restore(ctx, tx, compensate, authorize, beforeRestore) {
   const partialFiles = [];
   const restored = [];
   const removed = [];
@@ -166,6 +166,7 @@ function restore(ctx, tx, compensate, authorize) {
     }
   }
   authorize?.();
+  beforeRestore?.();
   tx.phase = 'restoring';
   persist(ctx, tx);
   for (const i of plan) {
@@ -184,10 +185,10 @@ function restore(ctx, tx, compensate, authorize) {
   return { restored, removed, partialFiles };
 }
 
-export function rollbackWriteback(ctx, authorize) {
+export function rollbackWriteback(ctx, authorize, beforeRestore) {
   const tx = readTransaction(ctx);
   authorize();
-  return restore(ctx, tx, false, authorize);
+  return restore(ctx, tx, false, authorize, beforeRestore);
 }
 
 export function applyWriteback(ctx, scan, candidate, authorize, save) {

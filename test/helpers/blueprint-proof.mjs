@@ -111,5 +111,5 @@ export function createBlueprintProof({ workspaceRoot, conversationId, dataDir, a
     advance({ phaseId, stage: 'verify' });
     return advance({ phaseId, stage: 'land' });
   }
-  return { advance, accept, land, opts };
+  return { advance, accept, land, opts, receipt, member, review, verify };
 }

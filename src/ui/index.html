@@ -1306,6 +1306,14 @@
                               <input id="crd-run-hygiene" name="catRideDragon.runHygieneAudit" type="checkbox" switch aria-describedby="crd-run-hygiene-hint">
                             </div>
 
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="crd-sync-blueprint">联动工程蓝图</label>
+                                <span id="crd-sync-blueprint-hint" class="hint">默认关闭。仅允许当前根会话为已批准的 v3 外部实施切片预留 worktree。写回后仍需独立验收。</span>
+                              </div>
+                              <input id="crd-sync-blueprint" name="catRideDragon.syncBlueprint" type="checkbox" switch aria-describedby="crd-sync-blueprint-hint">
+                            </div>
+
                             <div class="numeric-grid insights-options-grid">
                               <div class="field-col">
                                 <label for="crd-codex-path">Codex CLI 可执行路径</label>

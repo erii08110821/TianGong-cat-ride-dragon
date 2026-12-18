@@ -180,6 +180,7 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
       return { error: `成员 ${name} 不是当前全图就绪切片的 owner，请核对依赖、资源锁及写范围。` };
     }
     const slice = readyItem.slice;
+    if (slice.executor) return { error: '外部实施切片须通过 reserve-dragon 预留，不能派给宿主成员。' };
     if (slice.status !== 'pending' || claims.some(c => c.slice.id === slice.id)) {
       return { error: `切片 ${slice.id} 已在途、结束或重复。请先核对实际成员与工作树，未确认撤销前禁止重派。` };
     }
@@ -498,7 +499,7 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
     // 顺序幂等重发检查：仅对仍处于活跃租约（reserved/confirmed）且切片仍在 in_progress 的同 requestId 放行，防止终态租约重放绕过
     if (isV2 && requestId) {
       const existingByReq = (bp.runtime?.attempts || []).filter(
-        a => a.requestId === requestId &&
+        a => !a.executor && a.requestId === requestId &&
           (a.generation || 1) === expectedGeneration &&
           a.rootConversationId === conversationId &&
           ['reserved', 'confirmed'].includes(a.status)
@@ -536,7 +537,7 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
           // 幂等重复请求识别：仅对活跃态同 requestId + 同代际放行
           if (requestId) {
             const existingByReq = (current.runtime?.attempts || []).filter(
-              a => a.requestId === requestId &&
+              a => !a.executor && a.requestId === requestId &&
                 (a.generation || 1) === curGen &&
                 a.rootConversationId === conversationId &&
                 ['reserved', 'confirmed'].includes(a.status)

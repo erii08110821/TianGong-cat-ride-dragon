@@ -681,6 +681,7 @@ export function evaluateBlueprintSchedule(bp, { checkWriteScopesConflict }) {
       phaseTitle: phase.title,
       waveId,
       owner: slice.owner,
+      ...(slice.executor ? { executor: slice.executor } : {}),
       tier: slice.tier,
       writeScopes: slice.writeScopes || [],
       inputs: slice.inputs || [],

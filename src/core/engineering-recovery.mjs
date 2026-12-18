@@ -4,6 +4,9 @@ import { isAbsolute, join, relative } from 'node:path';
 import { getAntigravityRoot, isSwarmSystemRoleName, readConversationFamilySummaries } from './antigravity-db.mjs';
 import { computeBlueprintHash, confirmBlueprintAttempt, findBlueprintSlice, getWorkspaceBlueprintPath } from './blueprint.mjs';
 import { collectBlueprintReceipts } from './blueprint-evidence.mjs';
+import { boundRun, checkReservation, hasBinding } from './dragon-proof.mjs';
+import { workspaceHash } from './workspace-key.mjs';
+import { readRunState } from '../../packages/cat-ride-dragon/src/store.mjs';
 import { collectActiveLeases, requiresMigration } from './blueprint-graph.mjs';
 import { addedMemberReceipt } from './engineering-metrics.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
@@ -132,13 +135,13 @@ function inspectMembers(bp, schedule, ctx, write, out, add) {
   const root = bp.activeConversationId, { appDataDir, now } = ctx;
   const { leases } = collectActiveLeases(bp, { allSlices: schedule.inProgress });
   const attempts = new Map(bp.runtime.attempts.map(a => [a.attemptId, a]));
-  const current = leases.filter(writable).map(l => attempts.get(l.attemptId)).filter(a => a &&
+  const current = leases.filter(writable).map(l => attempts.get(l.attemptId)).filter(a => a && !a.executor &&
     a.rootConversationId === root && a.generation === bp.runtime.generation && a.requestId && a.requestId !== a.attemptId &&
     a.requestedAt >= bp.createdAt && a.requestedAt <= now && a.memberName && !isSwarmSystemRoleName(a.memberName));
   if (!current.length && !schedule.ready.length) return;
   const host = inspectTail(tail(appDataDir, root), bp.createdAt, now);
   if (host.retry && host.retryOwner) {
-    const ready = schedule.ready.filter(s => s.owner === host.retryOwner);
+    const ready = schedule.ready.filter(s => !s.executor && s.owner === host.retryOwner);
     if (ready.length === 1) add(ready[0].id, 'retry_loop', '同一派工连续失败，暂停原样重试；先核对宿主名单、权限和派工参数。');
   }
   if (!current.length || ctx.overBudget?.()) return;
@@ -209,6 +212,46 @@ function inspectMembers(bp, schedule, ctx, write, out, add) {
   if (candidate && !ctx.overBudget?.()) out.changed = reconcile(bp, candidate.att, candidate.id, ctx);
 }
 
+// External runs have their own process lock and journal. Observing a missing
+// worker or a stopped process never authorizes a second dispatch or a release.
+function inspectDragon(bp, ctx, add) {
+  const { dataDir } = ctx;
+  if (!dataDir) return;
+  for (const att of bp.runtime.attempts) {
+    if (att.executor !== 'catdragon' || (!active(att) && att.status !== 'handed_back')) continue;
+    const issue = (kind, action) => add(att.sliceId, kind, action, att.attemptId);
+    const conflict = () => issue('dragon_reconcile', '保留外部现场，人工核对根、代际、资源和写回日志，禁止重复派工或用 confirm 解锁。');
+    try {
+      const { slice } = findBlueprintSlice(bp, att.sliceId);
+      checkReservation(bp, slice, att, dataDir);
+      if (active(att) && (att.generation !== bp.runtime.generation || att.rootConversationId !== bp.activeConversationId ||
+          att.needsReconciliation || slice.resources.some(k => {
+            const holder = bp.runtime.activeResources[k];
+            return holder?.attemptId !== att.attemptId || holder.holderId !== slice.id || holder.status !== 'active';
+          }))) {
+        conflict();
+        continue;
+      }
+      if (att.status === 'reserved' && !att.runId && !hasBinding(dataDir, att.attemptId)) {
+        issue('dragon_reserved', '外部切片已预留，沿用原 attempt 派工，或用 abort-dragon 撤销未绑定预留。');
+        continue;
+      }
+      const { runId } = boundRun(dataDir, att);
+      const run = readRunState(dataDir, workspaceHash(bp.workspaceRoot), runId);
+      if (run?.blueprint?.attemptId !== att.attemptId || run.runId !== runId) conflict();
+      else if (att.undoPending && run.state !== 'ROLLED_BACK') conflict();
+      else if (run.state === 'APPLIED' && run.applied && run.sourceVerified) {
+        issue('dragon_handoff', '核对源目录和验证结果，通过后沿用原 run 与同一裁决补交 approve。');
+      } else if (att.status === 'handed_back') {
+        if (run.state !== 'APPROVED' || run.blueprintDelivery !== att.deliveryRef ||
+            !['in_review', 'accepted', 'completed'].includes(slice.status)) conflict();
+      } else if (run.state === 'ROLLED_BACK' && !run.applied) {
+        issue('dragon_stopped', '运行已停止，沿用原 run 重试 rollback 对账后释放。');
+      } else if (run.applied || !['RUNNING', 'IN_REVIEW', 'SCOPE_REVERTED'].includes(run.state)) conflict();
+    } catch { conflict(); }
+  }
+}
+
 function project(bp, schedule, ctx, write) {
   const out = empty();
   if (!schedule || schedule.globalBlockReason || schedule.policy?.quotaCap === 0 || ctx.overBudget?.() ||
@@ -216,6 +259,7 @@ function project(bp, schedule, ctx, write) {
   const key = bp.activeConversationId + '::engineeringRecovery::' + hash([bp.id, bp.createdAt, bp.workspaceRoot, bp.runtime.generation, bp.approvalHash]).slice(0, 24);
   const prev = ctx.dataDir ? getStateKey(key, ctx) : null;
   const add = (sliceId, kind, action, attemptId = '') => out.items.push({ sliceId, attemptId, kind, action });
+  inspectDragon(bp, ctx, add);
   inspectMembers(bp, schedule, ctx, write, out, add);
   // 只跟踪明确登记的外部障碍。正常依赖排队、持有资源、后台运行和沉默多久都不等于异常。
   const blocked = {};

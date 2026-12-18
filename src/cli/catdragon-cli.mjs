@@ -47,6 +47,7 @@ const VALID_COMMANDS = new Set([
 const VALUE_FLAGS = new Set([
   'data-dir',
   'conversation-id',
+  'attempt',
   'conversation',
   'workspace',
   'contract',
@@ -215,7 +216,7 @@ function formatUsage() {
     'Commands:',
     '  doctor   [--workspace <dir>] [--data-dir <dir>] [--json]',
     '  trust    --workspace <dir> [--revoke] [--reason <text>] [--data-dir <dir>] [--json]',
-    '  dispatch --contract <file|-> [--conversation-id <id>] [--workspace <dir>] [--data-dir <dir>] [--json]',
+    '  dispatch --contract <file|-> [--attempt <id>] [--conversation-id <id>] [--workspace <dir>] [--data-dir <dir>] [--json]',
     '  resume   --run <id> --verdict <file|-> [--fresh] [--data-dir <dir>] [--json]',
     '  apply    --run <id> [--round <n>] [--verdict <file|->] [--verify] [--data-dir <dir>] [--json]',
     '  status   [--workspace <dir>] [--run <id>] [--conversation-id <id>] [--data-dir <dir>] [--json]',
@@ -417,6 +418,10 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
     ? flags['conversation-id'].trim()
     : (typeof flags.conversation === 'string' ? flags.conversation.trim() : '');
   const envConvId = String(env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+  if (envConvId && flags['data-dir'] && resolve(dataDir) !== resolve(getPluginDataDir(ioOpts.dataDir)) &&
+      ['dispatch', 'resume', 'apply', 'approve', 'rollback'].includes(command)) {
+    return failInvalid(command, 'Host-bound operations must use the host data directory.', { asJson, writeOut });
+  }
   const workspace = typeof flags.workspace === 'string' && flags.workspace.trim()
     ? resolve(cwd, flags.workspace.trim())
     : '';
@@ -428,7 +433,7 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
 
   const buildDeps = (convIdHint = flagConvId || envConvId) => createDragonBridgeDeps({
     dataDir,
-    appDataDir: ioOpts.appDataDir,
+    appDataDir: ioOpts.appDataDir || env.ANTIGRAVITY_APP_DATA_DIR,
     quotaSamplesPath: ioOpts.quotaSamplesPath,
     conversationId: convIdHint,
     // An explicit flag or contract must never hide the host's blueprint binding.
@@ -494,6 +499,7 @@ export async function runCatDragonCli(argv = process.argv.slice(2), ioOpts = {})
       const res = await dispatchRun(
         {
           dataDir,
+          attemptId: flags.attempt,
           contract,
           conversationId: explicitConvId,
         },

@@ -14,7 +14,7 @@ export const commit = (source, message) => git(source, '-c', 'user.name=M2', '-c
 export const text = path => readFileSync(path, 'utf8');
 export const success = () => ({ exitCode: 0, parsedEvents: { threadId: '11111111-2222-4333-8444-555555555555', turnCompleted: true } });
 
-export function fixture(t, { init = true, head = true, gate = 'G1' } = {}) {
+export function fixture(t, { init = true, head = true, gate = 'G1', workspaceKey } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'tg-' + gate + ' 中文 '));
   const workspace = join(root, 'Source 源仓');
   const dataDir = join(root, '私有数据');
@@ -28,6 +28,7 @@ export function fixture(t, { init = true, head = true, gate = 'G1' } = {}) {
   const policy = { enabled: true, codexPath: join(root, 'fake.mjs') };
   const adapter = { exec: async opts => { calls.push(opts.workspace); return success(); } };
   const deps = createDefaultDeps({
+    ...(workspaceKey ? { workspaceKey } : {}),
     codexHome, gitBin: 'git', adapter, getProcessStartTime: () => null,
     resolveEffectivePolicy: async ({ workspace: path }) => {
       assert.equal(relative(workspace, path), '');

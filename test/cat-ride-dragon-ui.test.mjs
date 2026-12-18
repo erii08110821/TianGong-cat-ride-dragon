@@ -1016,6 +1016,10 @@ test('cat-ride-dragon UI: DOM AST、设置双向读写、Doctor/Runs 四态、Fo
     globsTa.dispatch('change');
 
     const workspaceInput = sr.getElementById('crd-workspace-mode');
+    const syncInput = sr.getElementById('crd-sync-blueprint');
+    assert.equal(syncInput.checked, false);
+    syncInput.checked = true;
+    syncInput.dispatch('change');
     assert.equal(workspaceInput.value, 'in-place');
     workspaceInput.value = 'worktree';
     workspaceInput.dispatch('change');
@@ -1027,12 +1031,14 @@ test('cat-ride-dragon UI: DOM AST、设置双向读写、Doctor/Runs 四态、Fo
     const savedCrd = loadSettings({ dataDir }).modules.catRideDragon;
     assert.equal(savedCrd.enabled, true);
     assert.equal(savedCrd.defaultWorkspaceMode, 'worktree');
+    assert.equal(savedCrd.syncBlueprint, true);
     assert.deepEqual(savedCrd.extraDenyReadGlobs, ['secrets/**', '*.local']);
 
     sr.getElementById('btn-crd-reset').click();
     await waitFor(() => loadSettings({ dataDir }).modules.catRideDragon.enabled === false);
     assert.equal(loadSettings({ dataDir }).modules.catRideDragon.timeoutSec, 900);
     assert.equal(loadSettings({ dataDir }).modules.catRideDragon.defaultWorkspaceMode, 'in-place');
+    assert.equal(loadSettings({ dataDir }).modules.catRideDragon.syncBlueprint, false);
 
     // 「系统与关于」Fork 基线与只跳 Releases（不改写 repository）
     sr.getElementById('snav-about').click();

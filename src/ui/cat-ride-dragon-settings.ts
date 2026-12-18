@@ -247,6 +247,8 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
 
     const hygieneEl = byId<HTMLInputElement>('crd-run-hygiene');
     if (hygieneEl) hygieneEl.checked = crd.runHygieneAudit !== false;
+    const syncEl = byId<HTMLInputElement>('crd-sync-blueprint');
+    if (syncEl) syncEl.checked = crd.syncBlueprint === true;
 
     const codexPathEl = byId<HTMLInputElement>('crd-codex-path');
     if (codexPathEl) {
@@ -352,7 +354,7 @@ export function createCatRideDragonController(options: CatRideDragonControllerOp
       maxDiffFiles: numVal('crd-max-diff-files', cur.maxDiffFiles ?? DEFAULT_CAT_RIDE_DRAGON_SETTINGS.maxDiffFiles, 1, 200),
       maxDiffLines: numVal('crd-max-diff-lines', cur.maxDiffLines ?? DEFAULT_CAT_RIDE_DRAGON_SETTINGS.maxDiffLines, 50, 20000),
       runHygieneAudit: checked('crd-run-hygiene', cur.runHygieneAudit !== false),
-      syncBlueprint: Boolean(cur.syncBlueprint)
+      syncBlueprint: checked('crd-sync-blueprint', Boolean(cur.syncBlueprint))
     };
   }
 

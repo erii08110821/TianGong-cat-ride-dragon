@@ -98,4 +98,19 @@ description: >-
 
 - **Q5 Codex 线程留存**：运行期间保留 `thread_id` 支持 `resume`；设置项 `autoDeleteThreadOnClose`（默认 `false`，仓库策略硬拒绝）开启时，`approve` 与 `rollback` 结案会自动执行 best-effort `codex delete --force <uuid>`（失败仅记告警不阻断结案）。
 - **双出口未审结门禁**：当前会话存在 `IN_REVIEW / APPLIED / PATCH_READY / SCOPE_VIOLATION / SCOPE_REVERTED / FAILED` 回合时，`Stop`（独立于 `quotaGuard.enabled`）与 `PreToolUse(git commit)` 均会拦截；若用户确需单次跳过未审结拦截，可在消息中附带 `#skip-dragon-guard`（仅跳过门禁提示并记审计事件，绝不跳过沙箱、脱敏或越界审计）。
-- **Swarm 写锁协同**　活跃工程蓝图的 `coordinatorWriteLocked` 生效时，禁止直接运行 `catdragon dispatch`、`resume` 和 `apply`。`syncBlueprint`、会话 ID 和切片 ID 均不能授予写权。请使用蓝图原生切片派工。查询和收尾命令（`status`、`audit`、`rollback`、`cancel`、`doctor`）仍按各自条件执行。
+- **工程写锁**　主规划写锁生效时，只能使用蓝图原生派工或下述外部实施切片。`syncBlueprint`、会话 ID、切片 ID 和跳过标签均不能单独授予写权。查询和收尾命令仍按各自条件执行。
+
+## 6. 交回工程蓝图
+
+1. 仅在已信任的 Git 工程中启用全局「联动工程蓝图」。v3 工程计划中须为实施切片明确指定 `"executor": "catdragon"`，保留计划负责人，声明输入、写范围、资源和验证命令，先走蓝图审批。冻结、复核、终审和签认继续由原角色承担。
+2. 当前根会话用 `node dist/blueprint-cli.mjs reserve-dragon --workspace "<dir>" --conversation "<cid>" --slice "<id>" --json` 预留。重复请求沿用同一 `attemptId`。契约设置 `sliceId`、`workspaceMode=worktree`、`sandbox=workspace-write`，使用批准的完整写范围、全部输入和必跑的 `verifyCmd`。模型须符合本机策略。
+3. 主规划在工程根目录分别直接执行以下命令，保留宿主的完整命令与 JSON 回执。使用插件实际路径。先按第 4 节审查候选并生成裁决，应用后核对主目录验证，再批准交回。不要通过脚本包装、串接命令或补写输出。
+
+   ```text
+   node dist/catdragon-cli.mjs dispatch --attempt "<attemptId>" --contract "<contract.json>" --conversation-id "<cid>" --json
+   node dist/catdragon-cli.mjs apply --run "<runId>" --verify --verdict "<verdict.json>" --json
+   node dist/catdragon-cli.mjs approve --run "<runId>" --verdict "<verdict.json>" --json
+   ```
+
+4. `approve` 仅交回到 `in_review`。核对 `deliveryRef`，按蓝图要求独立审查当前快照、由主规划重新执行验证，再签收和落地。不能用 `confirm --identity`、作者自测或 `reviewerRef` 替代。
+5. 未绑定的预留可用 `blueprint-cli.mjs abort-dragon --workspace "<dir>" --conversation "<cid>" --attempt "<attemptId>" --json` 撤销。已绑定时按原 run 查询，未写回且确认停止后用整单 `rollback` 收尾。交回中断时先核对文件和验证日志，再用同一裁决重试 `approve`。已写回的撤销须重新授权并核对还原结果。换根、失权、部分恢复或凭据不全时保留现场，禁止重派或手动释放资源。

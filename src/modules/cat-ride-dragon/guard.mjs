@@ -34,6 +34,7 @@ import {
 } from '../quota-guard/live-verification-guard.mjs';
 import { extractWrappedShellInnerCommand } from '../quota-guard/repo-hygiene-guard.mjs';
 import { findDragonWriteLock, redactDragonText } from './bridge.mjs';
+import { dragonHookAllowed } from './blueprint.mjs';
 
 const BLOCKED_COORDINATOR_SUBCOMMANDS = new Set(['dispatch', 'resume', 'apply']);
 const NODE_BINARIES = new Set(['node', 'node.exe', 'bun', 'deno', 'tsx']);
@@ -45,7 +46,7 @@ const NODE_VALUE_FLAGS = new Set([
 ]);
 const CATDRAGON_VALUE_FLAGS = new Set([
   '--data-dir', '--conversation-id', '--conversation', '--workspace',
-  '--contract', '--verdict', '--run', '--round', '--reason',
+  '--contract', '--verdict', '--run', '--round', '--reason', '--attempt',
 ]);
 const WRAPPED_SHELL_PROGRAMS = new Set(['pwsh', 'powershell', 'cmd', 'bash', 'sh', 'zsh']);
 
@@ -393,6 +394,8 @@ export function evaluateDragonCoordinatorLockGate({
     now,
   });
   if (!bp) return null;
+  if (crd.syncBlueprint && (!payload.rootConversationId || payload.rootConversationId === conversationId)
+      && dragonHookAllowed(bp, cmdText, { conversationId, dataDir, now })) return null;
 
   const reason = [
     `【天工主规划写锁联动】工程蓝图（${bp.id}）写锁生效，catdragon ${blockedSubcommand} 缺少外部派工授权。syncBlueprint 开关不能授予写权。`,

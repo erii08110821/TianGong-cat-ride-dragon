@@ -18,6 +18,7 @@ import { DEFAULT_SETTINGS, getPluginDataDir, loadSettings } from '../../core/set
 import { wrapUntrustedContent } from '../../core/untrusted-fence.mjs';
 import { normalizeWorkspaceRoot, resolveGitMainWorktreeRoot, workspaceHash } from '../../core/workspace-key.mjs';
 import { isConversationInWindDown } from '../quota-guard/helpers.mjs';
+import { dragonAction } from './blueprint.mjs';
 
 /**
  * Redacts credentials, Bidi controls, conversation URIs, and personal home paths.
@@ -220,6 +221,13 @@ export function createDragonBridgeDeps(opts = {}) {
     },
 
     workspaceKey: (workspace) => workspaceHash(workspace, { requireExists: false }),
+
+    blueprintAction: (op, request) => {
+      const root = request.contract?.conversationId;
+      if (!hostConversationId || root !== hostConversationId || (conversationId && conversationId !== root)
+          || request.dataDir !== dataDir) return { ok: false, code: 'DRAGON_ROOT_MISMATCH' };
+      return dragonAction(op, { ...request, conversationId: root, hostConversationId, appDataDir, now: getNowMs() });
+    },
 
     isCoordinatorWriteLocked: ({ workspaces, conversationIds, dataDir: callDataDir }) =>
       Boolean(findDragonWriteLock({

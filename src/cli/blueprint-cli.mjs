@@ -13,9 +13,11 @@
  */
 
 import { liveSchedule } from '../core/engineering-runtime.mjs';
+import { abortDragonReservation, reserveDragon } from '../modules/cat-ride-dragon/blueprint.mjs';
 import { readEngineeringMetrics } from '../core/engineering-metrics.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { getPluginDataDir } from '../core/settings.mjs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-redact.mjs';
@@ -288,7 +290,7 @@ function outputBlueprint(payload, exitCode, { compact = false, outcome = '', tex
 function printUsage() {
   process.stdout.write([
     '天工（TianGong）依赖驱动工程施工蓝图 CLI（v3 / v1、v2 只读迁移）',
-    '用法：node dist/blueprint-cli.mjs <init|validate|approve|migrate|revise|pause|resume|reassign|grant-repair|confirm|resource|invalidate|advance|check-scope|check-acceptance|status|render-board|close> [选项]',
+    '用法：node dist/blueprint-cli.mjs <init|validate|approve|migrate|revise|pause|resume|reassign|grant-repair|reserve-dragon|abort-dragon|confirm|resource|invalidate|advance|check-scope|check-acceptance|status|render-board|close> [选项]',
     '',
     '常用选项：',
     '  --workspace <路径>          项目根目录（默认当前目录）',
@@ -417,6 +419,19 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         compact,
         textLines: [res.ok ? `已向 ${flags.member || flags.owner} 授予切片 ${res.sliceId} 受控修复权（${res.attemptId}）` : `! ${res.message || res.code}`],
         doneFields: { attemptId: res.attemptId || '', sliceId: res.sliceId || '', code: res.code || '' }
+      });
+    }
+    if (command === 'reserve-dragon' || command === 'abort-dragon') {
+      if ((dataDir && resolve(dataDir) !== resolve(getPluginDataDir())) ||
+          (flags['app-data-dir'] && (!process.env.ANTIGRAVITY_APP_DATA_DIR ||
+            resolve(appDataDir) !== resolve(process.env.ANTIGRAVITY_APP_DATA_DIR)))) {
+        return emitBlueprintOutput({ command, ok: false, code: 'DRAGON_HOST_MISMATCH' }, CLI_EXIT_CODES.NEEDS_DECISION);
+      }
+      const request = { ...context, hostConversationId: process.env.ANTIGRAVITY_CONVERSATION_ID || '',
+        attemptId: flags.attempt, sliceId: flags.slice };
+      const res = command === 'reserve-dragon' ? reserveDragon(request) : abortDragonReservation(request);
+      return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.NEEDS_DECISION, {
+        compact, textLines: [res.ok ? res.attemptId : '! ' + res.code], doneFields: { attemptId: res.attemptId || '' },
       });
     }
     if (command === 'confirm') {

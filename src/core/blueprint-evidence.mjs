@@ -21,6 +21,7 @@ import {
   toolCallKey
 } from './tool-result.mjs';
 import { acceptanceReceiptFields, evaluateAcceptanceRequirements } from './blueprint-acceptance.mjs';
+import { dragonAuthors, dragonCommandReceipt } from './dragon-proof.mjs';
 import { hasAcceptedSlice, hasLandedPhase } from './blueprint-graph.mjs';
 import { unwrapJsonString } from './insights-contract.mjs';
 import { requirePlainPath } from './secret-scan.mjs';
@@ -252,6 +253,7 @@ export function collectBlueprintReceipts(entries, root) {
         command: cmd,
         ...(command && cls === 'started' ? { started: true } : {}),
         ...(command && !contentTruncated ? acceptanceReceiptFields(header.body) : {}),
+        ...(command && passed && !contentTruncated && /catdragon/i.test(cmd) ? dragonCommandReceipt(cmd, header.body) : {}),
         cwd,
         skipped: command && /(?:\b[1-9]\d*\s+(?:skipped|pending)\b|\bskipped\s*[:=]?\s*[1-9]|跳过\s*[1-9])/i.test(entry.content),
         report: name === 'post_message' ? String(args.text || '').trim() : ''
@@ -582,6 +584,7 @@ export function evaluateSliceEvidence({
   match,
   workspaceRoot,
   requireFinal = false,
+  external = new Map(),
   reviewPlan = null
 }) {
   const targetFiles = Array.isArray(snapshot?.scopedFiles) ? snapshot.scopedFiles : (snapshot?.files || []);
@@ -593,6 +596,14 @@ export function evaluateSliceEvidence({
   }
 
   const authors = new Set();
+  const author = slice.executor === 'catdragon' ? external.get(slice.id) : null;
+  if (slice.executor) {
+    if (!author?.id || members.some(m => m.id === author.id) || !author.files.length ||
+        !author.files.every(path => targetFiles.includes(path) && match(path, slice.writeScopes))) {
+      return missing('外部实施凭据缺失或与当前切片不一致');
+    }
+    authors.add(author.id);
+  }
   const repairers = new Set();
   const disallowedNames = new Set();
   for (const item of (Array.isArray(repairAuthorized) ? repairAuthorized : [])) {
@@ -603,8 +614,9 @@ export function evaluateSliceEvidence({
   }
 
   const sliceAttempts = (Array.isArray(attempts) ? attempts : []).filter(a => a && a.sliceId === slice.id);
-  const authorizedNames = new Set([slice.owner]);
+  const authorizedNames = new Set(slice.executor ? [] : [slice.owner]);
   for (const att of sliceAttempts) {
+    if (slice.executor || att.executor) continue;
     if (['implement', 'freeze', 'repair'].includes(att.mode)) {
       if (att.memberName) authorizedNames.add(att.memberName);
       if (att.plannedOwner) authorizedNames.add(att.plannedOwner);
@@ -656,9 +668,10 @@ export function evaluateSliceEvidence({
       matchedWriters.push(m);
     }
   }
-  if (!matchedWriters.length) return missing(`切片 ${slice.id} 缺少可核实的授权工程师写入回执`);
+  if (!author && !matchedWriters.length) return missing(`切片 ${slice.id} 缺少可核实的授权工程师写入回执`);
 
   for (const path of targetFiles) {
+    if (author?.files.includes(path)) continue;
     const key = normPathKey(path);
     if (!matchedWriters.some(m => m.receipts.some(r => r.passed && isWriteToolName(r.name) && normPathKey(r.path) === key))) {
       return missing(`切片 ${slice.id} 存在归属不明的变更文件：${path}`);
@@ -729,6 +742,7 @@ export function evaluateBlueprintEvidence({
   workspaceRoot,
   repairAuthorized = [],
   attempts = [],
+  external = new Map(),
   otherPhaseMemberNames = null,
   phaseScopes = null
 }) {
@@ -762,7 +776,18 @@ export function evaluateBlueprintEvidence({
   }
 
   const allowedRepairModels = new Set([roles.codeReviewer, roles.l1Core, roles.l2Worker, roles.fixer].filter(Boolean));
+  const externalFiles = new Set();
   for (const slice of slices) {
+    if (slice.executor) {
+      const author = slice.executor === 'catdragon' ? external.get(slice.id) : null;
+      if (!author?.id || members.some(m => m.id === author.id) || !author.files.length ||
+          !author.files.every(path => snapshot.files.includes(path) && match(path, slice.writeScopes))) {
+        return missing('外部实施凭据缺失或与当前阶段不一致');
+      }
+      authors.add(author.id);
+      for (const path of author.files) externalFiles.add(normPathKey(path));
+      continue;
+    }
     const owners = members.filter(m => owns(m, slice.owner));
     const expectedModels = new Set(
       slice.tier === 'L1'
@@ -804,10 +829,12 @@ export function evaluateBlueprintEvidence({
   const changed = new Set(snapshot.files);
   const changedKeys = new Set(snapshot.files.map(normPathKey));
   for (const m of members) {
-    if (!authors.has(m.id) && m.receipts.some(r => isWriteToolName(r.name) && r.passed && changedKeys.has(normPathKey(r.path)) &&
+    if (m.receipts.some(r => isWriteToolName(r.name) && r.passed && changedKeys.has(normPathKey(r.path)) &&
+        (!authors.has(m.id) || externalFiles.has(normPathKey(r.path))) &&
         (!snapshot.frozenAt || !r.at || r.at >= snapshot.frozenAt))) return missing('成员归属异常：非作者写入了交付范围');
   }
   for (const path of snapshot.files) {
+    if (externalFiles.has(normPathKey(path))) continue;
     const key = normPathKey(path);
     if (!members.some(m => authors.has(m.id) && m.receipts.some(r => r.passed && isWriteToolName(r.name) && normPathKey(r.path) === key))) {
       return missing('存在未合流或归属不明的变更');
@@ -994,7 +1021,8 @@ function slicePlanVersion(bp, phase, slice) {
   return digest([bp.id, bp.createdAt, bp.goal, bp.nonGoals, bp.orchestration, bp.acceptanceCriteria,
     bp.requirements.filter(r => r.sliceId === slice.id), phase.id, phase.requires, phase.stages.review.invariants,
     phase.stages.review.strategy, phase.stages.review.requireCleanFinalAudit, slice.id, slice.owner, slice.tier,
-    slice.kind, slice.writeScopes, slice.inputs, slice.requires, slice.dependsOn, slice.producesContracts, slice.resources, slice.verifyCmd]);
+    slice.kind, ...(slice.executor ? [slice.executor] : []), slice.writeScopes, slice.inputs,
+    slice.requires, slice.dependsOn, slice.producesContracts, slice.resources, slice.verifyCmd]);
 }
 
 function sliceSnapshot(bp, phase, slice, phaseStored, roles, match) {
@@ -1052,6 +1080,10 @@ export function verifyStoredDelivery(bp, { dataDir, now, phaseId, match, sliceId
     for (const slice of phase.stages.build.waves.flatMap(w => w.slices)) {
       if (sliceIds && !sliceIds.has(slice.id)) continue;
       if (!['accepted','completed','skipped'].includes(slice.status)) continue;
+      if (slice.executor) {
+        try { dragonAuthors(bp, phase, [slice], { dataDir, match }); }
+        catch { return missing('外部作者凭据待核实：' + slice.id); }
+      }
       const record = getStateKey(sliceEvidenceKey(bp, slice), {dataDir,now});
       const ev = bp.runtime.sliceEvidence[slice.id];
       if (!hasAcceptedSlice(bp,slice) || !record?.receiptRef || record.receiptRef !== ev.receiptRef || record.checkpoint?.digest !== ev.outputDigest ||
@@ -1156,7 +1188,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
     }
 
     const checkpoint = stored.checkpoint;
-    if (stage === 'accept' && stored.migration && checkpoint?.digest === snapshot.scopedDigest &&
+    if (!slice.executor && stage === 'accept' && stored.migration && checkpoint?.digest === snapshot.scopedDigest &&
         stored.migration.receiptRef === stored.receiptRef && stored.migration.scopedDigest === snapshot.scopedDigest) return stored.migration;
     if (!checkpoint || checkpoint.digest !== snapshot.scopedDigest) {
       return missing(`切片 ${slice.id} 局部变更已变化，请重新生成切片快照并复核`);
@@ -1169,6 +1201,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
     const reviewPlan = phaseStored?.baseline && !sliceEv?.invalidated && sliceEv?.outputDigest === checkpoint.digest
       ? incrementalPlan(bp, phase, slice, snapshot, checkpoint, stored.previousReview, { dataDir, now, match }) : null;
     const proof = evaluateSliceEvidence({
+      external: dragonAuthors(bp, phase, [slice], { dataDir, match }, members),
       slice,
       phase,
       members,
@@ -1309,6 +1342,7 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
       }
     }
     const proof = evaluateBlueprintEvidence({
+      external: dragonAuthors(bp, phase, phaseSlices, { dataDir, match }, members),
       phase, members, root: family.root, previousRoots: family.previousRoots, roles, snapshot, checkpoint, stage: stage === 'production' ? 'verify' : stage, match, workspaceRoot: bp.workspaceRoot,
       repairAuthorized, attempts: phaseAttempts, otherPhaseMemberNames, phaseScopes
     });

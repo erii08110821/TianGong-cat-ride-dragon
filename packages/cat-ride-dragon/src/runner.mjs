@@ -183,7 +183,26 @@ function mergeDeps(deps) {
 
 // Synchronous host preflight. Check before policy loading (which can migrate
 // repo files), after async calls, and after a potentially slow snapshot.
-function writeDenial(d, dataDir, contract, { state, wsHash, conversationId } = {}) {
+function blueprintCall(d, op, { dataDir, contract, state, attemptId, rollback, changes, model }) {
+  try {
+    const ref = attemptId || state?.blueprint?.attemptId;
+    if (ref && typeof d.blueprintAction === 'function') {
+      const result = d.blueprintAction(op, { dataDir, contract, state, attemptId: ref, rollback, changes, model });
+      if (result?.ok === true) return result;
+      return needsHuman(result?.code || 'blueprint_reconciliation_required');
+    }
+  } catch { /* A missing host decision never authorizes an external write. */ }
+  return needsHuman('blueprint_authorization_unavailable');
+}
+
+function writeDenial(d, dataDir, contract, { state, wsHash, conversationId, attemptId, rollback, changes, model } = {}) {
+  if (attemptId || state?.blueprint || contract.blueprint) {
+    if (state && (!state.blueprint || !contract.blueprint || state.workspace !== contract.workspace
+      || d.workspaceKey(contract.workspace) !== wsHash)) return needsHuman('blueprint_binding_mismatch');
+    const decision = blueprintCall(d, state ? 'check' : 'probe',
+      { dataDir, contract, state, attemptId, rollback, changes, model });
+    return decision.ok ? null : decision;
+  }
   if (d.isCoordinatorWriteLocked({
     dataDir,
     workspaces: [contract.workspace, state?.workspace],
@@ -251,7 +270,7 @@ function makeStaleRecoverHandler(dataDir, wsHash, nowIso) {
     if (!staleLock?.runId) return;
     const oldState = readRunState(dataDir, wsHash, staleLock.runId);
     if (!oldState || TERMINAL_STATES.includes(oldState.state)) return;
-    oldState.state = RUN_STATES.FAILED;
+    if (!oldState.blueprintHandoff || oldState.state !== RUN_STATES.APPLIED) oldState.state = RUN_STATES.FAILED;
     oldState.reason = 'stale_lock_recovered';
     oldState.staleRecovery = { ...info, recoveredAt: nowIso };
     oldState.updatedAt = nowIso;
@@ -315,7 +334,7 @@ async function withWorktree(dataDir, runId, found, d, operation, writing = false
     }
     const protectedAction = writing === true || (writing === 'rollback' && transactionPending({ state, runDir }));
     if (protectedAction) {
-      const denial = writeDenial(d, dataDir, contract, { state, wsHash });
+      const denial = writeDenial(d, dataDir, contract, { state, wsHash, rollback: writing === 'rollback' });
       if (denial) return denial;
     }
     const effective = normalizePolicy(await d.resolveEffectivePolicy({ workspace: contract.workspace, dataDir }));
@@ -324,6 +343,7 @@ async function withWorktree(dataDir, runId, found, d, operation, writing = false
       && digest(readRunContract(runDir)) === digest(contract), 'worktree_run_changed');
     const ctx = worktreeContext(dataDir, { state, wsHash, runDir }, contract, policy, d);
     ctx.lockPath = lock.lockPath;
+    ctx.rollback = writing === 'rollback';
     ctx.dailyReview = effective.dailyReview;
     ctx.authorize = () => {
       const active = readLock(lock.lockPath);
@@ -369,12 +389,21 @@ function cleanupCheckout(ctx, d) {
 
 async function discardCheckout(ctx, policy, d, opts) {
   const { state, dataDir, runDir, runId } = ctx;
+  if (state.blueprint && state.state === RUN_STATES.ROLLED_BACK && !state.applied && !state.blueprintAborted) {
+    const retry = blueprintCall(d, 'abort', ctx);
+    if (!retry.ok) return retry;
+    state.blueprintAborted = true;
+    persistStateAndIndex(dataDir, state);
+    return cleanupCheckout(ctx, d);
+  }
   if (TERMINAL_STATES.includes(state.state) && state.state !== RUN_STATES.APPROVED) return needsHuman('already_terminal');
   let undo = { restored: [], removed: [], partialFiles: [] };
   if (transactionPending(ctx)) {
     if (opts.round != null || opts.force) return needsHuman('worktree_whole_rollback_required');
-    if (state.blueprintDelivery) return needsHuman('blueprint_reconciliation_required');
-    undo = rollbackWriteback(ctx, ctx.authorize);
+    undo = rollbackWriteback(ctx, ctx.authorize, state.blueprint ? () => {
+      const revoke = blueprintCall(d, 'prepareUndo', ctx);
+      requireCheck(revoke.ok, revoke.reason);
+    } : null);
     if (undo.partialFiles.length) return interruptedWrite(ctx, d, undo);
     state.applied = false;
     state.sourceVerified = false;
@@ -415,6 +444,12 @@ async function discardCheckout(ctx, policy, d, opts) {
   state.updatedAt = new Date(d.now()).toISOString();
   persistStateAndIndex(dataDir, state);
   appendAuditEvent(runDir, { type: 'rolled_back', reason: state.reason });
+  if (state.blueprint) {
+    const aborted = blueprintCall(d, 'abort', ctx);
+    if (!aborted.ok) return aborted;
+    state.blueprintAborted = true;
+    persistStateAndIndex(dataDir, state);
+  }
   const result = cleanupCheckout(ctx, d);
   const warnings = [];
   const threadDeleted = result.ok && await maybeDeleteThreadOnClose(state, policy, getAdapter(d), d, runDir, warnings);
@@ -557,6 +592,14 @@ async function integrateCheckout(ctx, opts, d, approving) {
   const { state, runDir, dataDir, runId, policy } = ctx;
   if (opts.force || opts.verifyResults != null || (opts.round != null && opts.round !== state.currentRound)
       || (!approving && opts.verify !== true)) return needsHuman('worktree_verify_required');
+  if (state.blueprintHandoff && (!approving || digest(validateReviewVerdict(opts.verdict).verdict || null) !== state.blueprintHandoff)) {
+    return needsHuman('blueprint_reconciliation_required');
+  }
+  if (state.blueprintDelivery && state.state === RUN_STATES.APPROVED && approving) {
+    const replay = blueprintCall(d, 'replay', ctx);
+    if (!replay.ok) return replay;
+    return { ...cleanupCheckout(ctx, d), deliveryRef: replay.deliveryRef };
+  }
   const applied = state.state === RUN_STATES.APPLIED && state.applied;
   if (!applied && (approving || state.state !== RUN_STATES.IN_REVIEW || transactionPending(ctx))) {
     return needsHuman('worktree_writeback_required');
@@ -564,6 +607,8 @@ async function integrateCheckout(ctx, opts, d, approving) {
   const scan = inspectWorktree(ctx);
   const candidate = buildCandidate(ctx, scan);
   const verdict = checkCheckoutReview(ctx, candidate, opts.verdict);
+  ctx.changes = candidate.changes;
+  ctx.authorize();
   if (applied) {
     checkApplied(ctx, candidate);
   } else {
@@ -581,6 +626,15 @@ async function integrateCheckout(ctx, opts, d, approving) {
   if (!passedSourceVerification(ctx, candidate)) return needsHuman('verification_failed');
   ctx.authorize();
   writeVerdict(runDir, state.currentRound, verdict);
+  if (state.blueprint) {
+    state.blueprintHandoff = digest(verdict);
+    state.reason = 'blueprint_reconciliation_required';
+    persistStateAndIndex(dataDir, state);
+    const handoff = blueprintCall(d, 'deliver', ctx);
+    if (!handoff.ok || !handoff.deliveryRef) return needsHuman(handoff.reason || state.reason);
+    state.blueprintDelivery = handoff.deliveryRef;
+    state.reason = '';
+  }
   state.state = RUN_STATES.APPROVED;
   state.reviewerRef = verdict.reviewerRef;
   state.approvedAt = state.updatedAt = new Date(d.now()).toISOString();
@@ -591,7 +645,7 @@ async function integrateCheckout(ctx, opts, d, approving) {
   const warnings = [];
   const threadDeleted = result.ok && await maybeDeleteThreadOnClose(state, policy, getAdapter(d), d, runDir, warnings);
   if (threadDeleted) persistStateAndIndex(dataDir, state);
-  return { ...result, warnings, threadDeleted };
+  return { ...result, warnings, threadDeleted, ...(state.blueprintDelivery ? { deliveryRef: state.blueprintDelivery } : {}) };
 }
 
 async function auditCheckout(ctx, opts, d) {
@@ -1010,7 +1064,8 @@ async function executeRound({
     skipBackup: contract.workspaceMode === 'patch-only',
   });
 
-  const failure = baseRes.ok ? writeDenial(d, dataDir, contract, { state, wsHash }) : baseRes;
+  const modelSettings = resolveModelSettings({ contract, settings: policy, whitelist });
+  const failure = baseRes.ok ? writeDenial(d, dataDir, contract, { state, wsHash, model: modelSettings }) : baseRes;
   if (failure) {
     const nowIso = new Date(d.now()).toISOString();
     state.state = RUN_STATES.FAILED;
@@ -1052,11 +1107,7 @@ async function executeRound({
     atomicWriteJsonSync(outputSchemaPath, getContractReceiptSchema());
   }
 
-  const { model, reasoningEffort, serviceTier } = resolveModelSettings({
-    contract,
-    settings: policy,
-    whitelist,
-  });
+  const { model, reasoningEffort, serviceTier } = modelSettings;
 
   // Step 3: Transition to RUNNING and invoke adapter.
   const roundStartMs = d.now();
@@ -1586,7 +1637,13 @@ export async function dispatchRun(opts = {}, deps) {
     return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_args', message: 'dataDir and contract are required.' };
   }
 
-  const initialDenial = writeDenial(d, dataDir, rawContract, { conversationId });
+  const { attemptId } = opts;
+  if (rawContract.blueprint || rawContract.attemptId || (attemptId && (!conversationId
+      || rawContract.conversationId && rawContract.conversationId !== conversationId))) {
+    return needsHuman('blueprint_binding_mismatch');
+  }
+  const initialDenial = writeDenial(d, dataDir, attemptId ? { ...rawContract, conversationId } : rawContract,
+    { conversationId, attemptId });
   if (initialDenial) return initialDenial;
   const { globalEnabled, policy } = normalizePolicy(
     await d.resolveEffectivePolicy({ workspace: rawContract.workspace, dataDir }),
@@ -1650,7 +1707,7 @@ export async function dispatchRun(opts = {}, deps) {
   }
 
   const contract = clamped.contract;
-  const denied = writeDenial(d, dataDir, contract, { conversationId: rawContract.conversationId });
+  const denied = writeDenial(d, dataDir, contract, { conversationId: rawContract.conversationId, attemptId });
   if (denied) return denied;
   const whitelist = d.readCodexUserWhitelist({ codexHome: d.codexHome, env: d.env, homeDir: d.homeDir });
 
@@ -1725,8 +1782,17 @@ export async function dispatchRun(opts = {}, deps) {
     if (worktreeOwner(dataDir, wsHash)) return needsHuman('worktree_pending');
     if (existsSync(runDir)) return needsHuman('run_already_exists');
     const stored = redactContractForDisk(contract, d.redact);
+    if (attemptId && contract.workspaceMode !== 'worktree') return needsHuman('blueprint_requires_worktree');
     if (contract.workspaceMode === 'worktree') {
       if (digest(stored.verifyCommands) !== digest(contract.verifyCommands)) return needsHuman('unsafe_verify_command');
+      if (attemptId) {
+        const model = resolveModelSettings({ contract, settings: policy, whitelist });
+        const bound = blueprintCall(d, 'bind', { dataDir, contract: stored, attemptId, model });
+        if (!bound.ok || !bound.blueprint) return needsHuman(bound.reason || 'blueprint_binding_mismatch');
+        state.blueprint = stored.blueprint = bound.blueprint;
+        writeRunContract(runDir, stored);
+        persistStateAndIndex(dataDir, state);
+      }
       const ctx = worktreeContext(dataDir, { state, wsHash, runDir }, stored, policy, d);
       try {
         const created = createWorktree(ctx);
@@ -1737,7 +1803,10 @@ export async function dispatchRun(opts = {}, deps) {
         state.outsideDirty = created.outsideDirty;
         state.cleanupStatus = 'retained';
       } catch (error) {
-        if (worktreeOwner(dataDir, wsHash)?.runId !== contract.runId) return worktreeFailure(error);
+        if (worktreeOwner(dataDir, wsHash)?.runId !== contract.runId) {
+          if (!state.blueprint) return worktreeFailure(error);
+          state.cleanupStatus = 'cleaned';
+        }
         writeRunContract(runDir, stored);
         return checkoutFailed(error, state, dataDir, runDir, d);
       }
@@ -1756,7 +1825,7 @@ export async function dispatchRun(opts = {}, deps) {
       wsHash,
       runDir,
       state,
-      contract,
+      contract: state.blueprint ? stored : contract,
       policy,
       whitelist,
       round: 1,
