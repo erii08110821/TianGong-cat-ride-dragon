@@ -126,6 +126,7 @@ export function runRegression({ root, out, scratch, report, revision, record }) 
   const evidence = mkdtempSync(join(out, 'g6-'));
   const before = git(root, 'worktree', 'list', '--porcelain');
   const files = readdirSync(join(root, 'test')).filter(name => name.endsWith('.test.mjs')).length;
+  report.version = releaseVersion();
   report.history = verifiedHistory(root);
   const baseCommit = report.base = report.history.m1;
   report.steps = [];
@@ -254,7 +255,7 @@ export function runRegression({ root, out, scratch, report, revision, record }) 
     const audit = info.audit = JSON.parse(result.stdout);
     check(result.ok && audit.base === baseCommit && audit.changed === audit.interval &&
       audit.untracked === report.revision.untracked && audit.interval > 0 && audit.intervalUi > 0 &&
-      audit.scanned === audit.files && audit.ui === audit.uiScanned &&
+      audit.special.includes('package-lock.json') && audit.scanned === audit.files && audit.ui === audit.uiScanned &&
       audit.block === 0 && audit.warn === 0 && audit.uiFindings === 0, 'interval audit');
   });
   step('notes', (info, execute) => {

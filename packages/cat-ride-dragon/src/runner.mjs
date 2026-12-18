@@ -510,6 +510,14 @@ function interruptedWrite(ctx, d, undo) {
   return { ok: false, exitCode: EXIT_CODES.WARNING, runId, state: state.state, reason: state.reason, ...undo };
 }
 
+// CLI JSONL may render the platform shell around a simple verification
+// command. Match the whole invocation, never a substring of a script.
+export function receiptCommand(command) {
+  const raw = String(command || '').trim();
+  const wrapped = raw.match(/^(?:(?:"?C:\\(?:Program Files\\PowerShell\\7\\pwsh|Windows\\System32\\WindowsPowerShell\\v1\.0\\powershell)\.exe"?|(?:pwsh|powershell)(?:\.exe)?) (?:-NoProfile )?-Command|\/(?:usr\/)?bin\/(?:bash|sh|zsh) -l?c) (['"])([a-z0-9_.\/-]+(?: [a-z0-9_.\/-]+)*)\1$/i);
+  return wrapped ? wrapped[2] : raw;
+}
+
 function checkCheckoutReview(ctx, candidate, raw) {
   const { runId, contract, state, runDir, dailyReview } = ctx;
   const round = state.currentRound;
@@ -525,7 +533,7 @@ function checkCheckoutReview(ctx, candidate, raw) {
   requireCheck(receipt?.runId === runId && receipt.round === round && digest(receipt) === state.roundReceiptDigest
     && receipt.state === RUN_STATES.IN_REVIEW && receipt.status === 'completed' && receipt.processExitCode === 0
     && !receipt.scopeViolations.length && !receipt.commandReceiptDiscrepancy, 'worktree_incomplete_receipt');
-  const latest = new Map(receipt.commandReceipts.map(r => [r.command.trim(), r]));
+  const latest = new Map(receipt.commandReceipts.map(r => [receiptCommand(r.command), r]));
   requireCheck(contract.verifyCommands.length && contract.verifyCommands.every(cmd => {
     const result = latest.get(cmd.trim());
     return tokenizeSimpleCommand(cmd).ok && result?.ok && result.exitCode === 0 && result.status === 'completed';
@@ -1288,7 +1296,7 @@ async function executeRound({
   // Cross-check self-reported commands against JSONL real exit codes.
   const latestByCmd = new Map();
   for (const cr of commandReceipts) {
-    latestByCmd.set(cr.command.trim(), cr);
+    latestByCmd.set(receiptCommand(cr.command), cr);
   }
   const latestFailed = [...latestByCmd.values()].some((cr) => !cr.ok);
   const missingVerification = checkout && contract.verifyCommands.some(cmd => !latestByCmd.has(applyRedact(d.redact, cmd).trim()));
@@ -1300,7 +1308,7 @@ async function executeRound({
   for (const claimed of claimedCommands) {
     if (claimed && claimed.exitCode === 0 && typeof claimed.command === 'string') {
       const redactedCmd = applyRedact(d.redact, claimed.command).trim();
-      const matched = latestByCmd.get(redactedCmd);
+      const matched = latestByCmd.get(receiptCommand(redactedCmd));
       if (matched && !matched.ok) {
         commandReceiptDiscrepancy = true;
       }

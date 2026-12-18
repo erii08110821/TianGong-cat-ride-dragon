@@ -30,9 +30,15 @@ node --import ./test/helpers/isolate-tiangong-home.mjs scripts/ci-audit.mjs "$(g
 
 ## 本地集成验收
 
-在包含本地 M1 重放历史和 `f38e022` 基线的工作区运行 `node test/helpers/m2-acceptance-runner.mjs --gate regression`。先检查未跟踪文件并暂存候选改动，以便把报告绑定到可提交的 Git 树。Windows 仍需先设置上述 Git PATH。
+在完整历史的干净检出运行 `node test/helpers/m2-acceptance-runner.mjs --gate regression`。保留 ZIP 初始化仓时沿用 `7596e76` 到 `f38e022` 的路径。独立 Fork 检出须先核对远端 main、标签与上游 `05cba78`，用 `git fetch --no-tags <本地重放源仓> HEAD:refs/heads/zip-source` 导入完整源历史，按序逐个重放到新分支。仅在本地保留 zip-source。G6 逐步核对父提交、文件和模式，使用对应的第三个目标提交作为 M1 基线。Windows 仍需先设置上述 Git PATH。
 
 G6 顺序复跑 G0–G5，再独立构建、全测、打包、审计并提取严格发布说明，最后执行 R1–R5 和源码检查。R5 会再次运行全量测试。请预留两轮测试时间。报告 `coverage/m2-reports/m2-regression.json` 的 `evidence` 指向本轮子报告目录。核对退出码、各项状态与候选树，尤其要检查两轮计数、产物摘要和清理结果。真实 Codex、远端流水线及宿主加载另行验收。
+
+## 真实 CLI 验收
+
+取得合成样例、临时仓授权与模型额度许可后，在刚通过 G6 的同一干净检出使用独立终端运行 `node test/helpers/m2-codex-e2e.mjs --allow-real`。默认模型为 `gpt-5.4`，可用 `--model` 指定已获准的模型。Windows 使用非提权沙箱。保留 CLI 自身的登录环境，不加载单测预载，不设置模拟 CODEX_HOME。真实 CLI 只接收本轮临时仓，蓝图宿主使用隔离模拟，不能代替 G8。
+
+入口校验 G6 报告、提交、目录树和分发包后顺序运行 R6 五项与 T1–T3。核对 `coverage/m2-reports/m2-codex-e2e.json` 和同名 `.sha256`。首项失败或中断后停止，检查失败项和清理计数。保留的临时目录及线程清单只用于本机恢复，不上传。旧入口 `node test/helpers/p2-acceptance-runner.mjs --gate codex-e2e` 单独执行 R6，也消耗模型额度，不能拼接进 G7。
 
 ## 提交与发布核对
 

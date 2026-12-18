@@ -1,0 +1,207 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { CodexExecAdapter, rollbackRun, runDoctor, setWorkspaceTrust } from '../../packages/cat-ride-dragon/src/index.mjs';
+import { isValidUuid } from '../../packages/cat-ride-dragon/src/path-utils.mjs';
+import { getLockPath } from '../../packages/cat-ride-dragon/src/lock.mjs';
+import { getRunDir } from '../../packages/cat-ride-dragon/src/store.mjs';
+import { createDragonBridgeDeps } from '../../src/modules/cat-ride-dragon/bridge.mjs';
+import { cloneDefaults, saveSettings } from '../../src/core/settings.mjs';
+import { git, sha256 } from './m2-replay.mjs';
+
+// Do not infer ownership from a cached state, resume parameter, or a list of
+// user sessions. Observe only the JSONL stream of this invocation.
+export function threadLedger(remove) {
+  const threads = new Map();
+  const outcomes = [];
+  let unknown = false;
+  function started(id, ephemeral, resumed) {
+    if (!isValidUuid(id) || (resumed && !threads.has(id))) { unknown = true; return false; }
+    if (!threads.has(id)) threads.set(id, ephemeral ? 'ephemeral' : 'pending');
+    return true;
+  }
+  async function close(id, automatic = true) {
+    if (threads.get(id) !== 'pending') return { ok: false };
+    let result;
+    try { result = await remove(id); } catch { result = { ok: false, exitCode: null }; }
+    outcomes.push({ automatic, exitCode: result.exitCode });
+    if (result.ok && result.exitCode === 0) threads.set(id, automatic ? 'automatic' : 'explicit');
+    return result;
+  }
+  async function finish() {
+    for (const [id, status] of threads) if (status === 'pending') await close(id, false);
+    const count = status => [...threads.values()].filter(s => s === status).length;
+    return { started: threads.size, ephemeral: count('ephemeral'), automatic: count('automatic'),
+      explicit: count('explicit'), pending: count('pending'), unknown, outcomes };
+  }
+  return { started, close, finish, ids: () => [...threads.keys()] };
+}
+
+export function clean(c) {
+  return c?.removed === true && c.locks === 0 && c.worktrees === 0 && c.children === 0 &&
+    c.pending === 0 && c.unknown === false && c.started > 0 &&
+    c.started === c.ephemeral + c.automatic + c.explicit;
+}
+
+function observe(evidence, base, env, signal, spawnFn) {
+  const active = new Set();
+  const owned = threadLedger(id => adapter.deleteThread(id, { codexPath: 'codex', env }));
+  // The project never opens the real user config. The CLI inherits its native
+  // home for login. Test policy supplies the restricted Windows sandbox.
+  const policy = () => ({ windowsSandbox: process.platform === 'win32' ? 'unelevated' : '' });
+  const adapter = new CodexExecAdapter({
+    readCodexUserWhitelistFn: policy,
+    ...(spawnFn === spawn ? {} : { resolveCodexBinaryFn: () => ({ ok: true, command: 'fixture', prefixArgs: [] }) }),
+    spawnFn(bin, args, opts) {
+      const child = spawnFn(bin, args, { ...opts, cwd: opts.cwd || base });
+      active.add(child);
+      child.once('close', () => active.delete(child));
+      if (args.includes('exec') && args.includes('--json')) {
+        const input = createInterface({ input: child.stdout, crlfDelay: Infinity });
+        input.on('line', line => {
+          let evt;
+          try { evt = JSON.parse(line); } catch { return; }
+          if (evt.type !== 'thread.started') return;
+          if (owned.started(evt.thread_id, args.includes('--ephemeral'), args.includes('resume'))) {
+            try { writeFileSync(join(base, 'local-threads.json'), JSON.stringify(owned.ids()), { mode: 0o600 }); }
+            catch { evidence.failure = 'local-ledger'; }
+          }
+        });
+      }
+      return child;
+    },
+  });
+  const invoke = mode => async opts => {
+    signal.throwIfAborted();
+    if (mode === 'resume' && !owned.ids().includes(opts.threadId)) throw Error('Unowned thread');
+    const result = await adapter[mode]({ ...opts, signal });
+    const events = result.parsedEvents;
+    const failure = [ ['network', /connect|timed out|network|stream disconnected/i],
+      ['sandbox', /sandbox|permission denied/i], ['model', /model .*not (available|supported)/i],
+      ['quota', /quota|usage limit/i], ['login', /not logged in|unauthori[sz]ed/i] ]
+      .find(([, pattern]) => pattern.test(events.turnError || result.stderrTail || ''))?.[0];
+    evidence.turns.push({ mode, exitCode: result.exitCode, completed: events.turnCompleted && !events.turnFailed,
+      failure: result.ok ? undefined : (failure || 'execution'),
+      owned: Boolean(events.threadId && owned.ids().includes(events.threadId)),
+      timedOut: result.timedOut, cancelled: result.cancelled, errors: events.errors.length,
+      commands: events.commandExecutions.map(c => ({ sha256: sha256(c.command), exitCode: c.exitCode })) });
+    return result;
+  };
+  return { active, owned, overrides: { env, gitBin: 'git', readCodexUserWhitelist: policy,
+    adapter: { doctor: opts => adapter.doctor(opts), exec: invoke('exec'), resume: invoke('resume'),
+      deleteThread: id => owned.close(id) } } };
+}
+
+export async function runSample(id, scenario, { signal, model, spawnFn = spawn }) {
+  if (spawnFn === spawn && (globalThis.__tiangongTestHomeIsolated || process.env.CI)) throw Error('isolated test process');
+  const evidence = { assertions: [], operations: [], turns: [], checks: [], status: 'failed' };
+  const base = mkdtempSync(join(tmpdir(), 'tg-g7 中文 '));
+  const ws = join(base, '源 仓'), dataDir = join(base, 'data'), appDataDir = join(base, 'host');
+  const isolate = { PLUGIN_DATA: dataDir, TIANGONG_HOME: join(base, 'home'), TIANGONG_HOME_PER_DATA_DIR: '1',
+    ANTIGRAVITY_APP_DATA_DIR: appDataDir, ANTIGRAVITY_CDP_PORT_FILE: join(base, 'absent.port'),
+    CLAUDE_CONFIG_DIR: join(base, 'no-claude'), ANTIGRAVITY_CONVERSATION_ID: '', ANTIGRAVITY_PROJECT_ID: '' };
+  const prior = Object.fromEntries(Object.keys(isolate).map(k => [k, process.env[k]]));
+  Object.assign(process.env, isolate);
+  const env = {};
+  for (const key of ['SystemRoot', 'WINDIR', 'ComSpec', 'PATH', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'HOME',
+    'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'ProgramFiles', 'ProgramData', 'CODEX_HOME', 'LANG', 'TERM']) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  const { active, owned, overrides } = observe(evidence, base, env, signal, spawnFn);
+  const run = { dataDir, runId: 'sample-' + id.toLowerCase() };
+  const contract = { workspace: ws, conversationId: 'conv-' + run.runId, runId: run.runId, timeoutSec: 240 };
+  const settings = cloneDefaults();
+  settings.modules.quotaGuard.enabled = false;
+  settings.modules.quotaGuard.quota.enabled = false;
+  Object.assign(settings.modules.catRideDragon, { enabled: true, stopGuardEnabled: true, timeoutSec: 240,
+    syncBlueprint: id === 'T3', defaultModel: model, autoDeleteThreadOnClose: id !== 'R6-3' });
+  const deps = createDragonBridgeDeps({ dataDir, appDataDir, conversationId: contract.conversationId,
+    hostConversationId: contract.conversationId, quotaSamplesPath: join(dataDir, 'quota.json'), overrides });
+  let before, tree, lock, owner, stage = 'isolation';
+  function check(name, ok) {
+    stage = name;
+    evidence.assertions.push({ id: name, status: ok ? 'passed' : 'failed' });
+    if (!ok) throw Error(name);
+    signal.throwIfAborted();
+  }
+  const write = (file, body) => {
+    mkdirSync(dirname(join(ws, file)), { recursive: true });
+    writeFileSync(join(ws, file), body);
+  };
+  const registrations = () => git(ws, 'worktree', 'list', '--porcelain');
+  const f = {
+    dataDir, appDataDir, ws, settings, run, contract, deps, overrides, evidence, check, write,
+    read: file => readFileSync(join(ws, file), 'utf8'), treeRead: file => readFileSync(join(tree, file), 'utf8'),
+    init(files) {
+      for (const [file, body] of Object.entries(files)) write(file, body);
+      git(ws, 'add', '--', ...Object.keys(files));
+      git(ws, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'sample');
+      before = registrations();
+      const trust = setWorkspaceTrust({ dataDir, workspace: ws }, deps);
+      check('trusted-only-fixture', trust.ok && trust.trusted);
+      tree = f.tree = join(dataDir, 'dragon-worktrees', trust.wsHash, run.runId);
+      lock = getLockPath(dataDir, trust.wsHash);
+      owner = join(dataDir, 'dragon-runs', trust.wsHash, 'worktree-owner.json');
+      f.runDir = getRunDir(dataDir, trust.wsHash, run.runId);
+    },
+    async step(operation, promise) {
+      stage = operation;
+      const result = await promise;
+      const record = { operation, exitCode: result.exitCode, state: result.state,
+        verify: result.verifyReceipts?.map(r => r.exitCode), files: result.changedFiles?.length };
+      if (/^[a-z_]{1,64}$/i.test(result.reason || '')) record.reason = result.reason;
+      evidence.operations.push(record);
+      signal.throwIfAborted();
+      return result;
+    },
+    verify(expected) {
+      const result = spawnSync(process.execPath, ['verify.mjs'], { cwd: ws, windowsHide: true, timeout: 15000,
+        env: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH } });
+      evidence.checks.push({ expected, exitCode: result.status });
+      check('independent-verification', !result.error && result.status === expected);
+    },
+  };
+  try {
+    for (const dir of [ws, dataDir, appDataDir]) mkdirSync(dir);
+    git(ws, 'init', '-q', '-b', 'main');
+    saveSettings(settings, { dataDir });
+    const doc = await runDoctor({ dataDir, workspace: ws }, deps);
+    evidence.version = doc.codex?.version?.match(/^codex-cli [0-9.a-z-]+$/i)?.[0];
+    check('cli-login', doc.ok && doc.git.ok && doc.loggedIn && evidence.version);
+    check('isolated-before-trust', doc.trusted === false && !existsSync(isolate.ANTIGRAVITY_CDP_PORT_FILE) &&
+      !existsSync(join(ws, '.tiangong')) && !existsSync(join(base, 'local-threads.json')));
+    await scenario(f);
+    check('owned-turns', evidence.turns.length > 0 && evidence.turns.every(t =>
+      t.owned && t.completed && !t.cancelled && !t.timedOut && t.exitCode === 0));
+  } catch {
+    evidence.failure = signal.aborted ? 'interrupted' : stage;
+  } finally {
+    const c = evidence.cleanup = { removed: false };
+    try {
+      if (evidence.failure && tree && existsSync(tree) && !active.size) {
+        const rollback = await rollbackRun(run, deps);
+        c.recovery = rollback.exitCode;
+      }
+    } catch { c.recovery = 'failed'; }
+    try {
+      Object.assign(c, await owned.finish());
+      c.children = active.size;
+      c.locks = [lock, owner, join(ws, '.git/index.lock')].filter(path => path && existsSync(path)).length;
+      c.worktrees = (before && registrations() !== before) || (tree && existsSync(tree)) ? 1 : 0;
+      if (!c.children && !c.pending && !c.unknown && !c.locks && !c.worktrees) {
+        rmSync(base, { recursive: true, force: true, maxRetries: 4 });
+        c.removed = !existsSync(base);
+      }
+    } catch { c.removed = false; }
+    for (const [key, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    if (!c.removed) console.error('Local cleanup required in ' + base);
+    if (!clean(c)) evidence.failure ||= 'cleanup-unconfirmed';
+    if (!evidence.failure) evidence.status = 'passed';
+  }
+  return evidence;
+}

@@ -220,6 +220,7 @@ try {
   const json = JSON.stringify(report, null, 2) + '\n';
   const path = join(out, 'm2-' + values.gate + '.json');
   writeFileSync(path, json);
+  writeFileSync(path + '.sha256', sha256(json) + '\n');
   console.log(JSON.stringify({ status: report.status, tests: report.tests?.tests, cases: report.cases.length,
     failed, failure: report.failure, path, sha256: sha256(json) }));
   if (report.status !== 'passed') process.exitCode = 1;

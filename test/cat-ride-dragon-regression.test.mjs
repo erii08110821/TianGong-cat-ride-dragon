@@ -4,6 +4,9 @@ import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { receiptCommand } from '../packages/cat-ride-dragon/src/runner.mjs';
+import { ids, verifyRound, runReal } from './helpers/m2-codex-e2e.mjs';
+import { threadLedger } from './helpers/codex-fixture.mjs';
 import { fullTestSummary, runVerification } from '../scripts/lib/verification.mjs';
 import { verifyReleaseLock } from '../scripts/lib/release-lock.mjs';
 import { buildReleaseNotes } from '../scripts/extract-release-notes.mjs';
@@ -112,5 +115,64 @@ test('G6 release: reject version drift, lockfile changes, extra MCP tools and up
   for (const input of [upstream, upstream + fork, '## v9.9.9\n\n' + fork]) {
     write(input);
     assert.throws(notes, /Fork/);
+  }
+});
+
+test('G7 commands: only a standalone verification command matches a shell receipt', () => {
+  const cmd = 'node verify.mjs';
+  for (const text of [cmd, '/bin/bash -lc \'' + cmd + "'", '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "' + cmd + '"']) {
+    assert.equal(receiptCommand(text), cmd);
+  }
+  for (const text of ['echo ' + cmd, '/bin/sh -c "echo node verify.mjs"', 'pwsh -Command "node verify.mjs; exit 0"',
+    'tool -Command "node verify.mjs"', 'pwsh -Command "node verify.mjs" extra']) {
+    assert.notEqual(receiptCommand(text), cmd);
+  }
+});
+
+test('G7 cleanup: reject unowned resume and pending deletion, never delete ephemeral or closed sessions', async () => {
+  const calls = [];
+  const ledger = threadLedger(async id => {
+    calls.push(id);
+    return { ok: id === auto, exitCode: id === auto ? 0 : 1 };
+  });
+  const [auto, ephemeral, pending, other] = Array.from({ length: 4 }, () => crypto.randomUUID());
+  assert.ok(ledger.started(auto, false));
+  assert.ok(ledger.started(auto, false, true));
+  ledger.started(ephemeral, true);
+  assert.equal(ledger.started(other, false, true), false);
+  ledger.started(pending, false);
+  await ledger.close(other);
+  await ledger.close(auto);
+  const result = await ledger.finish();
+  assert.deepEqual(calls, [auto, pending]);
+  assert.equal(result.pending, 1);
+  assert.equal(result.unknown, true);
+  assert.equal(result.ephemeral, 1);
+  assert.equal(result.automatic, 1);
+  await assert.rejects(runReal(), /separate/);
+});
+
+test('G7 evidence: require exactly eight ordered cases from one clean round and candidate', () => {
+  const revision = { head: '1'.repeat(40), tree: '2'.repeat(40), version: '0.2.0' };
+  const round = 'a'.repeat(32), version = 'codex-cli fixture';
+  const good = { revision, round, version, gate: 'codex-e2e', executor: 'official-cli', host: 'simulated',
+    startedAt: 0, completedAt: 10, cases: ids.map((id, i) => ({
+      id, round, revision, status: 'passed', startedAt: i, completedAt: i + 1,
+      samples: Array.from({ length: id === 'T2' ? 2 : 1 }, () => ({
+        version, status: 'passed', assertions: [{ status: 'passed' }], operations: [{ exitCode: 0 }], checks: [],
+        turns: Array.from({ length: [1, 3, 5].includes(i) ? 2 : 1 }, () => ({ owned: true, completed: true, exitCode: 0 })),
+        review: { patchSha256: 'a'.repeat(64) },
+        cleanup: { started: i === 3 ? 2 : 1, ephemeral: i === 2 ? 1 : 0, automatic: i === 2 ? 0 : 1,
+          explicit: i === 3 ? 1 : 0, pending: 0, unknown: false, children: 0, locks: 0, worktrees: 0, removed: true },
+      })),
+    })) };
+  assert.ok(verifyRound(good, revision));
+  for (const mutate of [cases => cases.pop(), cases => { cases[1] = cases[0]; },
+    cases => { cases[3].revision = { ...revision, head: 'other' }; }, cases => { cases[0].round = 'old'; },
+    cases => { cases[6].samples.pop(); }, cases => { cases[0].samples[0].cleanup.removed = false; },
+    cases => { cases[1].samples[0].cleanup.pending = 1; }, cases => { cases[1].samples[0].turns.pop(); }]) {
+    const report = structuredClone(good);
+    mutate(report.cases);
+    assert.throws(() => verifyRound(report, revision));
   }
 });
