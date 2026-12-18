@@ -1,5 +1,21 @@
 # 更新日志（Changelog）
 
+## v0.1.0（2026-12-17）
+
+**基于上游 `jlxzl/TianGong` `v1.0.1`（`05cba78`）创建的独立 Fork 版本（天工 · 猫猫骑龙 / `erii08110821/TianGong-cat-ride-dragon`）。**
+
+### GPL-3.0 第 5(a) 条修改声明
+- 本 Fork 继承并遵循上游 `GPL-3.0-only` 开源许可，完整保留上游 `Copyright (C) 2026 jlxzl` 版权声明；Fork 修改由 `erii08110821/TianGong-cat-ride-dragon` 于 2026-12-17 起维护并公开源码。
+- 新增独立核心目录 `packages/cat-ride-dragon/` 自身保留 `MIT` 许可且零反向依赖天工 `src/`；整体 Fork 仓库及打包分发产物仍按 `GPL-3.0-only` 分发。
+
+### 新增与增强
+- **Fork 身份与热更新防自杀全链路**：引入 `forkOrigin: "cat-ride-dragon"`、`forkSchemaVersion: 1` 与上游基线标记 `upstreamBaseVersion: "1.0.1"`；默认更新仓库切换至 `erii08110821/TianGong-cat-ride-dragon` 且默认关闭 `autoInstallOnIdle`，在配置加载/保存/导入、Release 检查（含 Web Redirect 降级）与安装校验全链路拦截 `jlxzl/TianGong` 源及无 Fork 标记的安装包。
+- **跨源状态隔离迁移**：`update-state.json` 引入 `forkOrigin` 校验，从上游原版 `1.0.1` 迁移至 Fork `0.1.0` 时自动重置旧的 `lastSeenReleaseNotesVersion` 与 `pendingReleaseNotes`（不触碰额度库、记忆库或其余用户数据）。
+- **猫猫骑龙配置骨架与 4 类策略算子**：注册 `modules.catRideDragon` 默认配置与边界消毒，并在 `.tiangong/policy.json` 扩展 `tightenMax`、`tightenBoolTrueOnly`、`tightenEnumOrder`、`unionArray` 单调收紧算子及高危键硬拒绝保护。
+
+### 升级与缓存
+- 本切片仅涉及源码配置、版本元信息、热更新防护与策略引擎，未改动 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter 或 `mcp_config.json`，不触发已有活跃会话的提示缓存重算。
+
 ## v1.0.1（2026-12-17）
 
 **进行中的旧版多人工程需要手动迁移。** 请先等在途成员交回工作，再在原主会话中让天工预演蓝图迁移（`migrate --dry-run`），核对分工和验收要求后执行迁移并确认（`approve`）。迁移前自动备份，缺少证据的成果保留为待核实。普通会话和已结束工程无需迁移。

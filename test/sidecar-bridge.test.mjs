@@ -21,6 +21,7 @@ import { DatabaseSync } from 'node:sqlite';
 import vm from 'node:vm';
 import * as esbuild from 'esbuild';
 import { appendEvent } from '../src/core/events.mjs';
+import { FORK_ORIGIN } from '../src/core/fork-meta.mjs';
 import {
   acquireExclusiveLock,
   getEvolutionDbPath,
@@ -2628,6 +2629,7 @@ test('release-notes-modal & bridge: 更新后主窗口自动弹出、多版本�
   writeFileSync(
     join(dataDir, 'update-state.json'),
     JSON.stringify({
+      forkOrigin: FORK_ORIGIN,
       status: 'completed',
       currentVersion: '1.0.0',
       latestVersion: '1.0.0',
@@ -2910,6 +2912,7 @@ test('sidecar main.mjs: update-state.json 指纹监听变动即推送 update-sta
     writeFileSync(
       join(dataDir, 'update-state.json'),
       JSON.stringify({
+        forkOrigin: FORK_ORIGIN,
         status: 'completed',
         currentVersion: '1.0.0',
         latestVersion: '1.0.0',
@@ -2956,6 +2959,7 @@ test('release-notes & multi-script v0.17 暗病回归: 输入态延迟弹窗不�
   ].join('\n'), 'utf8');
 
   writeFileSync(join(dataDir, 'update-state.json'), JSON.stringify({
+    forkOrigin: FORK_ORIGIN,
     status: 'completed',
     currentVersion: '1.0.0',
     latestVersion: '1.0.0',

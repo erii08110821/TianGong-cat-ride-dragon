@@ -1,0 +1,25 @@
+{
+  "name": "cat-ride-dragon-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Independent zero-dependency core engine for cat-ride-dragon orchestration.",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./constants": "./src/constants.mjs",
+    "./contract": "./src/contract.mjs",
+    "./codex-discovery": "./src/codex-discovery.mjs",
+    "./env": "./src/env.mjs",
+    "./lock": "./src/lock.mjs",
+    "./snapshot": "./src/snapshot.mjs",
+    "./patch": "./src/patch.mjs",
+    "./store": "./src/store.mjs",
+    "./runner": "./src/runner.mjs",
+    "./adapters/base": "./src/adapters/base.mjs",
+    "./adapters/codex-exec": "./src/adapters/codex-exec.mjs"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

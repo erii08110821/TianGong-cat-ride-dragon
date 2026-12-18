@@ -27,9 +27,10 @@ import {
   sha256Hex
 } from './release-package.mjs';
 import { stopSidecarInstances } from './sidecar-client.mjs';
+import { FORK_ORIGIN, FORK_REPOSITORY, isBlockedUpstreamRepo } from './fork-meta.mjs';
 
-const DEFAULT_REPO = 'jlxzl/TianGong';
-const DEFAULT_FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.0.1';
+const DEFAULT_REPO = FORK_REPOSITORY;
+const DEFAULT_FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.1.0';
 const REPO_SLUG_REGEX = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
 const SEMVER_PARSE_REGEX = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
@@ -41,7 +42,17 @@ const STALE_IN_PROGRESS_MS = 180 * 1000;
 const STARTUP_DELAY_MS = 45 * 1000;
 const POLL_TICK_MS = 5 * 60 * 1000;
 const CHANGELOG_HEADING_RE = /^##\s+v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?)(?:\s*[（(]([^）)]+)[）)])?(?:\s*[:：\-—].*)?\s*$/;
-const INCOMPATIBLE_BUNDLE_ERR_RE = /安装包标识或格式版本不匹配|安装包文件清单数量无效|安装包包含非法或非白名单路径|安装包缺少必要文件|废弃清单/;
+const INCOMPATIBLE_BUNDLE_ERR_RE = /安装包标识或格式版本不匹配|安装包 Fork 来源标识不匹配|被拦截的上游仓库|安装包文件清单数量无效|安装包包含非法或非白名单路径|安装包缺少必要文件|废弃清单/;
+
+function createForkSourceBlockedResult(currentVersion) {
+  return {
+    status: 'fork-source-blocked',
+    currentVersion,
+    latestVersion: '',
+    canInstall: false,
+    error: '当前为猫猫骑龙 Fork 版，已拦截上游原版更新源'
+  };
+}
 
 /**
  * 标准 SemVer 版本比较：a > b 返回 1，a < b 返回 -1，相等返回 0，任一格式非法返回 null
@@ -246,6 +257,7 @@ export function readChangelogEntryForVersion(pluginRoot, version) {
 export function readUpdateState({ dataDir, currentVersion = '', now = Date.now() } = {}) {
   const filePath = getUpdateStatePath(dataDir);
   const empty = {
+    forkOrigin: FORK_ORIGIN,
     status: 'idle',
     currentVersion,
     latestVersion: '',
@@ -273,10 +285,27 @@ export function readUpdateState({ dataDir, currentVersion = '', now = Date.now()
 
   try {
     const parsed = redactCredentialsDeep(JSON.parse(raw.replace(/^\uFEFF/, ''))).value;
+    const rawObj = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+    if (rawObj.forkOrigin !== FORK_ORIGIN) {
+      return {
+        ...empty,
+        ...rawObj,
+        forkOrigin: FORK_ORIGIN,
+        status: 'idle',
+        currentVersion: currentVersion || rawObj.currentVersion || '',
+        latestVersion: '',
+        canInstall: false,
+        lastSeenReleaseNotesVersion: '',
+        pendingReleaseNotes: null,
+        incompatibleVersion: '',
+        error: ''
+      };
+    }
     const state = {
       ...empty,
-      ...(parsed && typeof parsed === 'object' ? parsed : {}),
-      currentVersion: currentVersion || parsed?.currentVersion || ''
+      ...rawObj,
+      forkOrigin: FORK_ORIGIN,
+      currentVersion: currentVersion || rawObj.currentVersion || ''
     };
     state.lastSeenReleaseNotesVersion = String(state.lastSeenReleaseNotesVersion || '').trim().replace(/^v/i, '');
     state.pendingReleaseNotes = normalizePendingReleaseNotes(state.pendingReleaseNotes);
@@ -408,7 +437,8 @@ export function reconcileReleaseNotesState({
     return initial;
   }
 
-  const repo = repository || loadSettings({ dataDir }).autoUpdate?.repository || DEFAULT_REPO;
+  const rawRepo = repository || loadSettings({ dataDir }).autoUpdate?.repository || DEFAULT_REPO;
+  const repo = isBlockedUpstreamRepo(rawRepo) ? DEFAULT_REPO : rawRepo;
   const quickPatch = computeReconciledReleaseNotesPatch(initial, {
     installedVersion,
     pluginRoot,
@@ -428,12 +458,12 @@ export function reconcileReleaseNotesState({
         now
       });
       if (!patch) return fresh;
-      const next = { ...fresh, ...patch, at: now };
+      const next = { ...fresh, ...patch, forkOrigin: FORK_ORIGIN, at: now };
       atomicWriteFileSync(filePath, JSON.stringify(next, null, 2) + '\n');
       return next;
     });
   } catch {
-    return { ...initial, ...quickPatch };
+    return { ...initial, ...quickPatch, forkOrigin: FORK_ORIGIN };
   }
 }
 
@@ -459,6 +489,7 @@ export function acknowledgeReleaseNotes({ dataDir, version = '', currentVersion 
       }
       const next = {
         ...prev,
+        forkOrigin: FORK_ORIGIN,
         lastSeenReleaseNotesVersion: nextSeen,
         pendingReleaseNotes: nextPending,
         at: now
@@ -483,7 +514,8 @@ export function readRecentReleaseNotes({
   now = Date.now()
 } = {}) {
   const settings = loadSettings({ dataDir });
-  const repoSlug = repository || settings.autoUpdate?.repository || DEFAULT_REPO;
+  const rawRepoSlug = repository || settings.autoUpdate?.repository || DEFAULT_REPO;
+  const repoSlug = isBlockedUpstreamRepo(rawRepoSlug) ? DEFAULT_REPO : rawRepoSlug;
   const parsedRepo = parseRepositorySlug(repoSlug) || parseRepositorySlug(DEFAULT_REPO);
   const repositoryUrl = parsedRepo
     ? `https://github.com/${parsedRepo.owner}/${parsedRepo.repo}`
@@ -570,7 +602,12 @@ function writeUpdateState(dataDir, patch, now = Date.now()) {
     return withFileLockSync(`${filePath}.lock`, () => {
       const prev = readUpdateState({ dataDir, now });
       const resolved = typeof patch === 'function' ? patch(prev) : patch;
-      const next = { ...prev, ...(resolved && typeof resolved === 'object' ? resolved : {}), at: now };
+      const next = {
+        ...prev,
+        ...(resolved && typeof resolved === 'object' ? resolved : {}),
+        forkOrigin: FORK_ORIGIN,
+        at: now
+      };
       atomicWriteFileSync(filePath, JSON.stringify(next, null, 2) + '\n');
       return next;
     });
@@ -691,8 +728,18 @@ async function fetchGitHubAssetBytes(url, { fetcher = globalThis.fetch, maxBytes
   throw lastErr;
 }
 
-async function checkReleaseViaWebRedirect({ currentVersion, owner, repo, fetcher }) {
-  const latestUrl = `https://github.com/${owner}/${repo}/releases/latest`;
+export async function checkReleaseViaWebRedirect({ currentVersion, owner, repo, repository, fetcher = globalThis.fetch } = {}) {
+  const rawSlug = repository || (owner && repo ? `${owner}/${repo}` : '');
+  if (isBlockedUpstreamRepo(rawSlug)) {
+    return createForkSourceBlockedResult(currentVersion);
+  }
+  const parsed = repository ? parseRepositorySlug(repository) : { owner, repo };
+  const targetOwner = parsed?.owner || owner;
+  const targetRepo = parsed?.repo || repo;
+  if (!targetOwner || !targetRepo || isBlockedUpstreamRepo(`${targetOwner}/${targetRepo}`)) {
+    return createForkSourceBlockedResult(currentVersion);
+  }
+  const latestUrl = `https://github.com/${targetOwner}/${targetRepo}/releases/latest`;
   const res = await fetcher(latestUrl, {
     headers: { 'User-Agent': `tiangong/${currentVersion || DEFAULT_FALLBACK_VERSION}` },
     redirect: 'manual',
@@ -721,7 +768,7 @@ async function checkReleaseViaWebRedirect({ currentVersion, owner, repo, fetcher
   const latestVersion = tag.replace(/^v/i, '');
   const expectedAssetName = releaseBundleFilename(latestVersion);
   const expectedChecksumName = `${expectedAssetName}.sha256`;
-  const downloadBase = `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}/`;
+  const downloadBase = `https://github.com/${targetOwner}/${targetRepo}/releases/download/${encodeURIComponent(tag)}/`;
   const assetUrl = downloadBase + encodeURIComponent(expectedAssetName);
   const checksumUrl = downloadBase + encodeURIComponent(expectedChecksumName);
 
@@ -744,7 +791,7 @@ async function checkReleaseViaWebRedirect({ currentVersion, owner, repo, fetcher
     status: cmp > 0 ? 'available' : 'current',
     currentVersion,
     latestVersion,
-    releaseUrl: `https://github.com/${owner}/${repo}/releases/tag/${encodeURIComponent(tag)}`,
+    releaseUrl: `https://github.com/${targetOwner}/${targetRepo}/releases/tag/${encodeURIComponent(tag)}`,
     publishedAt: '',
     notes: '',
     canInstall,
@@ -760,9 +807,15 @@ export async function checkForRelease({
   repository = DEFAULT_REPO,
   fetcher = globalThis.fetch
 } = {}) {
+  if (isBlockedUpstreamRepo(repository)) {
+    return createForkSourceBlockedResult(currentVersion);
+  }
   const parsedRepo = parseRepositorySlug(repository);
   if (!parsedRepo) {
     return { status: 'invalid-config', currentVersion, error: '仓库标识格式无效' };
+  }
+  if (isBlockedUpstreamRepo(`${parsedRepo.owner}/${parsedRepo.repo}`)) {
+    return createForkSourceBlockedResult(currentVersion);
   }
 
   const apiUrl = `https://api.github.com/repos/${parsedRepo.owner}/${parsedRepo.repo}/releases/latest`;
@@ -1001,6 +1054,20 @@ export async function runUpdateInstall({
   const settings = loadSettings({ dataDir });
   const version = currentVersion || readInstalledVersion(pluginRoot, DEFAULT_FALLBACK_VERSION);
   const repo = repository || settings.autoUpdate?.repository || DEFAULT_REPO;
+  if (isBlockedUpstreamRepo(repo)) {
+    const blocked = createForkSourceBlockedResult(version);
+    const state = writeUpdateState(dataDir, {
+      status: blocked.status,
+      currentVersion: version,
+      latestVersion: '',
+      releaseUrl: '',
+      notes: '',
+      canInstall: false,
+      lastCheckedAt: now,
+      error: blocked.error
+    }, now);
+    return { updated: false, ...blocked, state };
+  }
   const prevState = readUpdateState({ dataDir, currentVersion: version, now });
   const pendingFromVersion = prevState.pendingReleaseNotes?.fromVersion || version;
 
@@ -1018,9 +1085,17 @@ export async function runUpdateInstall({
         notes: check.notes || '',
         canInstall: Boolean(check.canInstall),
         lastCheckedAt: now,
-        error: ''
+        error: check.error || ''
       }, now);
-      return { updated: false, status: check.status, state };
+      return {
+        updated: false,
+        status: check.status,
+        currentVersion: version,
+        latestVersion: check.latestVersion || '',
+        canInstall: Boolean(check.canInstall),
+        ...(check.error ? { error: check.error } : {}),
+        state
+      };
     }
     if (!check.canInstall || !check.asset) {
       throw new Error(`发现新版本 v${check.latestVersion}，但 Release 缺少可校验的安装包或 SHA256 文件`);

@@ -162,11 +162,12 @@ import {
   openExternalUrlInBrowser,
   openUrlInBrowser
 } from './control-server.mjs';
+import { FORK_REPOSITORY, isBlockedUpstreamRepo } from '../core/fork-meta.mjs';
 import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.0.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.1.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -319,7 +320,27 @@ const POLICY_KEY_LABELS = Object.freeze({
   'reminders.cacheIdleLeadMinutes': '热缓存闲置提前提醒（分钟）',
   'reminders.cooldownSec': '轻提醒防打扰冷却（秒）',
   'insights.search.enabled': '启用跨会话全文检索索引',
-  'insights.search.indexClaudeHistory': '跨会话检索包含 Claude 历史记录'
+  'insights.search.indexClaudeHistory': '跨会话检索包含 Claude 历史记录',
+  'catRideDragon.schemaVersion': '猫猫骑龙配置架构版本',
+  'catRideDragon.enabled': '启用猫猫骑龙（Codex CLI 协同攻坚）',
+  'catRideDragon.autoInjectEnabled': '猫猫骑龙双信号自动唤醒',
+  'catRideDragon.stopGuardEnabled': 'Stop 未审结龙娘回合防漏检门禁',
+  'catRideDragon.adapter': '猫猫骑龙执行器适配器',
+  'catRideDragon.codexPath': 'Codex CLI 可执行文件路径',
+  'catRideDragon.defaultModel': '默认 Codex 模型覆盖',
+  'catRideDragon.defaultReasoningEffort': '默认推理强度覆盖',
+  'catRideDragon.proxyMode': 'Codex 子进程代理环境模式',
+  'catRideDragon.defaultSandbox': '默认 Codex 沙箱模式',
+  'catRideDragon.defaultWorkspaceMode': '默认工作区隔离模式',
+  'catRideDragon.disableCodexMcp': '隔离屏蔽 Codex 外部 MCP 与用户配置',
+  'catRideDragon.autoDeleteThreadOnClose': '结案后自动清理 Codex 线程记录',
+  'catRideDragon.extraDenyReadGlobs': '额外禁止读入上下文路径规则',
+  'catRideDragon.timeoutSec': '单轮执行超时上限（秒）',
+  'catRideDragon.maxRounds': '最大打回审改轮次上限',
+  'catRideDragon.maxDiffFiles': '单轮最大改动文件数上限',
+  'catRideDragon.maxDiffLines': '单轮最大改动行数上限',
+  'catRideDragon.runHygieneAudit': '结案审计联动仓库卫生扫描',
+  'catRideDragon.syncBlueprint': '同步联动工程蓝图编排'
 });
 
 const POLICY_PRIORITY_KEYS = [
@@ -670,6 +691,9 @@ function getPolicyShortKeyValue(settingsObj, shortKey) {
   }
   if (shortKey.startsWith('reminders.')) {
     return readNestedByPath(settingsObj.modules?.insights?.reminders, shortKey.slice('reminders.'.length).split('.'));
+  }
+  if (shortKey.startsWith('catRideDragon.')) {
+    return readNestedByPath(settingsObj.modules?.catRideDragon, shortKey.slice('catRideDragon.'.length).split('.'));
   }
   if (shortKey.startsWith('quotaGuard.')) {
     return readNestedByPath(settingsObj.modules?.quotaGuard, shortKey.slice('quotaGuard.'.length).split('.'));
@@ -1292,7 +1316,8 @@ export function createCdpBridge(options = {}) {
     const totalSavedUsd = Number(
       events.reduce((sum, item) => sum + (Number(item.estimatedSavedUsd) || 0), 0).toFixed(2)
     );
-    const repoSlug = settings.autoUpdate?.repository || 'jlxzl/TianGong';
+    const rawRepoSlug = settings.autoUpdate?.repository;
+    const repoSlug = (rawRepoSlug && !isBlockedUpstreamRepo(rawRepoSlug)) ? rawRepoSlug : FORK_REPOSITORY;
     const updateState = reconcileReleaseNotesState({
       dataDir,
       pluginRoot,

@@ -40,6 +40,7 @@ import {
   sanitizeNumberFormat,
   setNumberFormatMode
 } from '../core/number-format.mjs';
+import { FORK_REPOSITORY_URL } from '../core/fork-meta.mjs';
 import {
   createReleaseNotesModalController,
   type OpenReleaseNotesOptions,
@@ -481,7 +482,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.0.1';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.1.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -685,7 +686,7 @@ let hostHideEmailFromBackend = false;
 let quotaHistoryView: QuotaHistoryViewController | null = null;
 let eventsRefreshSeq = 0;
 let currentUpdateState: any = null;
-let currentRepositoryUrl = 'https://github.com/jlxzl/TianGong';
+let currentRepositoryUrl = FORK_REPOSITORY_URL;
 let isUpdatingNow = false;
 let saveTimer: number | null = null;
 let pendingSaveChain: Promise<void> = Promise.resolve();

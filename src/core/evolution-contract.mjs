@@ -266,6 +266,51 @@ export const POLICY_HARD_DENIED_PREFIXES = Object.freeze([
   'autoUpdate.'
 ]);
 
+/**
+ * 猫猫骑龙（catRideDragon）仓库共享层（.tiangong/policy.json）4 类单调收紧算子与硬拒绝清单
+ */
+export const REPO_POLICY_TIGHTEN_MAX_KEYS = Object.freeze([
+  'catRideDragon.timeoutSec',
+  'catRideDragon.maxRounds',
+  'catRideDragon.maxDiffFiles',
+  'catRideDragon.maxDiffLines'
+]);
+
+export const REPO_POLICY_TIGHTEN_MAX_BOUNDS = Object.freeze({
+  'catRideDragon.timeoutSec': Object.freeze({ min: 60, max: 3600 }),
+  'catRideDragon.maxRounds': Object.freeze({ min: 1, max: 5 }),
+  'catRideDragon.maxDiffFiles': Object.freeze({ min: 1, max: 200 }),
+  'catRideDragon.maxDiffLines': Object.freeze({ min: 50, max: 20000 })
+});
+
+export const REPO_POLICY_BOOL_TRUE_ONLY_KEYS = Object.freeze([
+  'catRideDragon.stopGuardEnabled',
+  'catRideDragon.disableCodexMcp',
+  'catRideDragon.runHygieneAudit'
+]);
+
+export const REPO_POLICY_ENUM_ORDER_MAP = Object.freeze({
+  'catRideDragon.defaultSandbox': Object.freeze(['workspace-write', 'read-only']),
+  'catRideDragon.defaultWorkspaceMode': Object.freeze(['in-place', 'patch-only'])
+});
+
+export const REPO_POLICY_UNION_ARRAY_KEYS = Object.freeze([
+  'catRideDragon.extraDenyReadGlobs'
+]);
+
+export const CAT_DRAGON_HARD_DENIED_KEYS = Object.freeze([
+  'catRideDragon.schemaVersion',
+  'catRideDragon.enabled',
+  'catRideDragon.autoInjectEnabled',
+  'catRideDragon.adapter',
+  'catRideDragon.codexPath',
+  'catRideDragon.defaultModel',
+  'catRideDragon.defaultReasoningEffort',
+  'catRideDragon.proxyMode',
+  'catRideDragon.autoDeleteThreadOnClose',
+  'catRideDragon.syncBlueprint'
+]);
+
 // 信号、记忆索引、演进提案与策略文件的尺寸及数量上限
 export const MAX_SIGNAL_LINE_BYTES = 4096;
 export const MAX_PENDING_SIGNALS_READ_BYTES = 4 * 1024 * 1024;

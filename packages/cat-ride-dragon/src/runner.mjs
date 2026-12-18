@@ -1,0 +1,2452 @@
+/**
+ * Complete cat-ride-dragon state machine and command orchestrator.
+ * All host-specific capabilities are dependency-injected via `deps` with safe zero-dependency defaults.
+ * Zero external dependencies (Node.js built-ins only).
+ */
+
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+import { CodexExecAdapter, killProcessTree, resolveModelSettings } from './adapters/codex-exec.mjs';
+import { readCodexUserWhitelist, resolveGitBinary } from './codex-discovery.mjs';
+import {
+  BLOCKING_SEVERITIES,
+  COMPACT_RECEIPT_MAX_BYTES,
+  DEFAULT_DAILY_REVIEW,
+  DEFAULT_SETTINGS,
+  EXIT_CODES,
+  PENDING_GATE_STATES,
+  RUN_STATES,
+  SNAPSHOT_LIMITS,
+  TERMINAL_STATES,
+} from './constants.mjs';
+import {
+  clampContractToPolicy,
+  getContractReceiptSchema,
+  validateReviewVerdict,
+  validateTaskContract,
+} from './contract.mjs';
+import {
+  acquireLock,
+  cancelActiveRun,
+  checkAndRecoverStaleLock,
+  getLockPath,
+  isProcessAlive,
+  readLock,
+  releaseLock,
+  updateLockChildPid,
+} from './lock.mjs';
+import { applyUnifiedDiff, extractUnifiedDiff, validatePatchPaths } from './patch.mjs';
+import {
+  atomicWriteFileSync,
+  atomicWriteJsonSync,
+  defaultWorkspaceKey,
+  generateRunId,
+  normalizeRelPath,
+  readJsonSafe,
+  realpathWithParent,
+} from './path-utils.mjs';
+import {
+  captureBaseline,
+  diffBaselineAndAfter,
+  isGitWorkspace,
+  rollbackRound,
+  scanWorkspaceAfter,
+} from './snapshot.mjs';
+import {
+  appendAuditEvent,
+  buildIndexEntry,
+  findRunById,
+  getBaselineDir,
+  getRunDir,
+  isTrustedEntry,
+  listRunsFromIndex,
+  readRoundBaseline,
+  readRoundReceipt,
+  readRunContract,
+  readRunState,
+  readVerdict,
+  setTrustEntry,
+  sweepArchivedPendingRuns,
+  upsertRunIndex,
+  writeRoundBaseline,
+  writeRoundReceipt,
+  writeRunContract,
+  writeRunState,
+  writeVerdict,
+} from './store.mjs';
+
+const LOCKFILE_RE = /(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock|Gemfile\.lock)$/i;
+const SHELL_META_RE = /(?:&&|\|\||[;|`<>]|\$\()/;
+const UNTRUSTED_TAG_RE = /<\s*(\/?)\s*untrusted-source\b/gi;
+const ATTR_CTRL_RE = /[\x00-\x1f\x7f-\x9f]/g;
+
+const REDACT_RULES = [
+  { re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----|$)/g, repl: '[REDACTED_PRIVATE_KEY]' },
+  { re: /\b(?:sk-proj-|sk-)[A-Za-z0-9_-]{16,}\b/g, repl: '[REDACTED_API_KEY]' },
+  { re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, repl: '[REDACTED_GH_TOKEN]' },
+  { re: /\bgithub_pat_[A-Za-z0-9_]{24,}\b/g, repl: '[REDACTED_GH_PAT]' },
+  { re: /\bAIza[0-9A-Za-z_-]{30,}\b/g, repl: '[REDACTED_GOOGLE_KEY]' },
+  { re: /\bAKIA[0-9A-Z]{16}\b/g, repl: '[REDACTED_AWS_KEY]' },
+  { re: /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, repl: 'Bearer [REDACTED]' },
+  { re: /\bconversation:\/\/[0-9a-f-]{8,}/gi, repl: 'conversation://[REDACTED]' },
+];
+
+function defaultRedact(input) {
+  let text = String(input ?? '');
+  for (const rule of REDACT_RULES) {
+    text = text.replace(rule.re, rule.repl);
+  }
+  return text;
+}
+
+function defaultWrapUntrusted(text, opts = {}) {
+  const source = String(opts.source || 'external')
+    .replace(ATTR_CTRL_RE, '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  const maxChars = Number.isFinite(Number(opts.maxChars)) && Number(opts.maxChars) > 0
+    ? Math.floor(Number(opts.maxChars))
+    : 0;
+  let body = String(text ?? '');
+  if (maxChars > 0 && body.length > maxChars) {
+    body = `${body.slice(0, Math.max(0, maxChars - 3))}...`;
+  }
+  body = body.replace(UNTRUSTED_TAG_RE, '<$1untrusted-source-inner');
+  return `<untrusted-source source="${source}">\n${body}\n</untrusted-source>`;
+}
+
+function applyRedact(redactFn, value) {
+  const res = redactFn(String(value ?? ''));
+  if (typeof res === 'string') return res;
+  if (res && typeof res === 'object' && typeof res.text === 'string') return res.text;
+  return String(res ?? '');
+}
+
+/**
+ * Creates the default dependency container for `cat-ride-dragon-core`.
+ * Every capability can be overridden by the host (e.g., TianGong bridge).
+ */
+export function createDefaultDeps(overrides = {}) {
+  return {
+    resolveEffectivePolicy: async () => ({
+      globalEnabled: true,
+      catRideDragon: { ...DEFAULT_SETTINGS },
+      dailyReview: { ...DEFAULT_DAILY_REVIEW },
+    }),
+    redact: defaultRedact,
+    wrapUntrusted: defaultWrapUntrusted,
+    hygieneAudit: async () => ({
+      ok: true,
+      findings: [],
+      skipped: true,
+      reason: 'no_hygiene_auditor_injected',
+    }),
+    workspaceKey: (workspace) => defaultWorkspaceKey(workspace),
+    checkLowQuota: async () => ({
+      blocked: false,
+      mode: 'normal',
+      reason: '',
+    }),
+    now: () => Date.now(),
+    adapter: null,
+    platform: process.platform,
+    env: process.env,
+    codexHome: undefined,
+    homeDir: homedir(),
+    gitBin: undefined,
+    limits: SNAPSHOT_LIMITS,
+    runVerifyCommand: null,
+    isProcessAlive,
+    killProcessTree,
+    getProcessStartTime: undefined,
+    readCodexUserWhitelist,
+    ...overrides,
+  };
+}
+
+function mergeDeps(deps) {
+  if (!deps) return createDefaultDeps();
+  return createDefaultDeps(deps);
+}
+
+function getAdapter(d) {
+  if (d.adapter) return d.adapter;
+  return new CodexExecAdapter();
+}
+
+function normalizePolicy(raw) {
+  const globalEnabled = raw?.globalEnabled
+    ?? raw?.effective?.enabled
+    ?? raw?.settings?.enabled
+    ?? raw?.enabled
+    ?? true;
+
+  const crd = raw?.catRideDragon
+    || raw?.modules?.catRideDragon
+    || raw?.effective?.modules?.catRideDragon
+    || raw?.settings?.modules?.catRideDragon
+    || {};
+
+  const dr = raw?.dailyReview
+    || raw?.modules?.dailyReview
+    || raw?.effective?.modules?.dailyReview
+    || raw?.settings?.modules?.dailyReview
+    || {};
+
+  const policy = {
+    ...DEFAULT_SETTINGS,
+    ...crd,
+    extraDenyReadGlobs: Array.isArray(crd.extraDenyReadGlobs) ? [...crd.extraDenyReadGlobs] : [],
+  };
+  const dailyReview = {
+    minSubstantiveFiles: Number.isFinite(Number(dr.minSubstantiveFiles))
+      ? Math.max(1, Math.floor(Number(dr.minSubstantiveFiles)))
+      : DEFAULT_DAILY_REVIEW.minSubstantiveFiles,
+    minChangedLines: Number.isFinite(Number(dr.minChangedLines))
+      ? Math.max(1, Math.floor(Number(dr.minChangedLines)))
+      : DEFAULT_DAILY_REVIEW.minChangedLines,
+  };
+
+  return { globalEnabled: Boolean(globalEnabled), policy, dailyReview };
+}
+
+function persistStateAndIndex(dataDir, state, summaryText = '') {
+  writeRunState(dataDir, state.wsHash, state.runId, state);
+  upsertRunIndex(dataDir, buildIndexEntry(state, summaryText));
+}
+
+function makeStaleRecoverHandler(dataDir, wsHash, nowIso) {
+  return (staleLock, info) => {
+    if (!staleLock?.runId) return;
+    const oldState = readRunState(dataDir, wsHash, staleLock.runId);
+    if (!oldState || TERMINAL_STATES.includes(oldState.state)) return;
+    oldState.state = RUN_STATES.FAILED;
+    oldState.reason = 'stale_lock_recovered';
+    oldState.staleRecovery = { ...info, recoveredAt: nowIso };
+    oldState.updatedAt = nowIso;
+    persistStateAndIndex(dataDir, oldState, 'Recovered from stale workspace lock.');
+    appendAuditEvent(getRunDir(dataDir, wsHash, staleLock.runId), {
+      type: 'stale_lock_recovered',
+      ...info,
+    });
+  };
+}
+
+function buildRoundPrompt({ contract, verdict, round, redact }) {
+  const sections = [
+    `# Task Contract (Round ${round}/${contract.maxRounds})`,
+    `Mode: ${contract.workspaceMode} | Sandbox: ${contract.workspaceMode === 'patch-only' ? 'read-only' : contract.sandbox}`,
+    '',
+    '## Goal',
+    applyRedact(redact, contract.goal),
+    '',
+    '## Allowed Write Scopes (STRICT — do NOT modify files outside these paths)',
+    ...contract.writeScopes.map((s) => `- ${s}`),
+  ];
+
+  if (contract.readOnlyScopes.length > 0) {
+    sections.push('', '## Read-Only Scopes', ...contract.readOnlyScopes.map((s) => `- ${s}`));
+  }
+  if (contract.contextFiles.length > 0) {
+    sections.push('', '## Context Files', ...contract.contextFiles.map((s) => `- ${s}`));
+  }
+  if (contract.constraints.length > 0) {
+    sections.push('', '## Constraints', ...contract.constraints.map((c) => `- ${applyRedact(redact, c)}`));
+  }
+  if (contract.acceptanceCriteria.length > 0) {
+    sections.push('', '## Acceptance Criteria', ...contract.acceptanceCriteria.map((a) => `- ${applyRedact(redact, a)}`));
+  }
+  if (contract.verifyCommands.length > 0 && contract.workspaceMode !== 'patch-only') {
+    sections.push('', '## Verification Commands', ...contract.verifyCommands.map((v) => `- ${applyRedact(redact, v)}`));
+  }
+
+  if (verdict && Array.isArray(verdict.findings) && verdict.findings.length > 0) {
+    sections.push('', '## Required Fixes From Previous Review');
+    verdict.findings.forEach((f, idx) => {
+      sections.push(
+        `${idx + 1}. [${f.severity.toUpperCase()}] ${f.file}:${f.line}`,
+        `   - Trigger: ${applyRedact(redact, f.trigger)}`,
+        `   - Impact: ${applyRedact(redact, f.impact)}`,
+        `   - Required Fix: ${applyRedact(redact, f.requiredFix)}`,
+      );
+    });
+  }
+
+  sections.push(
+    '',
+    '## Hard Rules',
+    '- Do NOT run git commit, git push, or git reset.',
+    '- Do NOT touch .git/**, .tiangong/**, .agents/**, .codex/**, .gemini/**, or secret/credential files.',
+    '- Report real command exit codes accurately; do not silently mock or swallow errors.',
+  );
+
+  if (contract.workspaceMode === 'patch-only') {
+    sections.push(
+      '- You are running in read-only patch-only mode. Output ONLY a single valid unified diff (no extra prose) matching the workspace files inside writeScopes.',
+    );
+  } else {
+    sections.push(
+      '- Return a JSON object strictly matching the supplied --output-schema.',
+    );
+  }
+
+  return `${sections.join('\n')}\n`;
+}
+
+function redactContractForDisk(contract, redact) {
+  return {
+    ...contract,
+    goal: applyRedact(redact, contract.goal),
+    constraints: contract.constraints.map((c) => applyRedact(redact, c)),
+    acceptanceCriteria: contract.acceptanceCriteria.map((a) => applyRedact(redact, a)),
+    verifyCommands: contract.verifyCommands.map((v) => applyRedact(redact, v)),
+  };
+}
+
+function buildCompactReceipt(fullReceipt, { runId, round, redact, wrapUntrusted }) {
+  const source = `dragon:${runId}:r${round}`;
+  const rawSummary = applyRedact(redact, fullReceipt.summary || '');
+
+  const make = ({ summaryChars, maxFiles, maxCmds, maxViolations, maxUnresolved, truncated }) => {
+    const wrappedSummary = rawSummary
+      ? wrapUntrusted(rawSummary, { source, maxChars: summaryChars, preamble: '' })
+      : '';
+    return {
+      runId: fullReceipt.runId,
+      round: fullReceipt.round,
+      threadId: fullReceipt.threadId || '',
+      state: fullReceipt.state,
+      status: fullReceipt.status,
+      ...(fullReceipt.reason ? { reason: fullReceipt.reason } : {}),
+      summary: wrappedSummary,
+      diffStat: fullReceipt.diffStat,
+      changedFiles: (fullReceipt.changedFiles || []).slice(0, maxFiles),
+      scopeViolations: (fullReceipt.scopeViolations || []).slice(0, maxViolations).map((v) => ({
+        path: v.path,
+        reason: v.reason,
+      })),
+      commandReceipts: (fullReceipt.commandReceipts || []).slice(0, maxCmds).map((c) => ({
+        command: String(c.command || '').slice(0, 80),
+        exitCode: c.exitCode,
+        ok: c.ok,
+      })),
+      ...(fullReceipt.commandReceiptDiscrepancy ? { commandReceiptDiscrepancy: true } : {}),
+      unresolved: (fullReceipt.unresolved || []).slice(0, maxUnresolved).map((u) => applyRedact(redact, u).slice(0, 120)),
+      durationMs: fullReceipt.durationMs,
+      artifactsDir: fullReceipt.artifactsDir,
+      ...(fullReceipt.patchFile ? { patchFile: fullReceipt.patchFile } : {}),
+      ...(truncated ? { truncated: true } : {}),
+    };
+  };
+
+  const budgets = [
+    { summaryChars: 240, maxFiles: 12, maxCmds: 6, maxViolations: 6, maxUnresolved: 4, truncated: false },
+    { summaryChars: 140, maxFiles: 6, maxCmds: 4, maxViolations: 4, maxUnresolved: 2, truncated: true },
+    { summaryChars: 80, maxFiles: 3, maxCmds: 2, maxViolations: 2, maxUnresolved: 1, truncated: true },
+    { summaryChars: 40, maxFiles: 0, maxCmds: 0, maxViolations: 1, maxUnresolved: 0, truncated: true },
+    { summaryChars: 0, maxFiles: 0, maxCmds: 0, maxViolations: 0, maxUnresolved: 0, truncated: true },
+  ];
+
+  let chosen = make(budgets[budgets.length - 1]);
+  for (const b of budgets) {
+    const candidate = make(b);
+    if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= COMPACT_RECEIPT_MAX_BYTES) {
+      chosen = candidate;
+      break;
+    }
+  }
+  return chosen;
+}
+
+function hasSameRootCause(prevVerdict, nextVerdict) {
+  if (!prevVerdict || !Array.isArray(prevVerdict.findings) || !Array.isArray(nextVerdict?.findings)) {
+    return false;
+  }
+  const prevKeys = new Set(prevVerdict.findings.map((f) => `${f.severity}|${f.file}|${f.line}`));
+  return nextVerdict.findings.some((f) => prevKeys.has(`${f.severity}|${f.file}|${f.line}`));
+}
+
+function tokenizeSimpleCommand(cmd) {
+  const s = String(cmd || '').trim();
+  if (!s) return { ok: false, error: 'Empty verify command.' };
+  const tokens = [];
+  let current = '';
+  let quote = null;
+
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < s.length && (s[i + 1] === '"' || s[i + 1] === '\\')) {
+        current += s[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    const two = s.slice(i, i + 2);
+    if (SHELL_META_RE.test(two) || SHELL_META_RE.test(ch)) {
+      return { ok: false, error: `Shell operator is forbidden in automatic verify command (run manually or inject runVerifyCommand): ${cmd}` };
+    }
+    if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current);
+        current = '';
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (quote) return { ok: false, error: 'Unterminated quote in verify command.' };
+  if (current) tokens.push(current);
+  if (tokens.length === 0) return { ok: false, error: 'Empty verify command.' };
+  return { ok: true, argv: tokens };
+}
+
+function execVerifyCommandDefault(command, { workspace, env, timeoutMs = 120000 }) {
+  const parsed = tokenizeSimpleCommand(command);
+  if (!parsed.ok) {
+    return Promise.resolve({ command, ok: false, exitCode: null, error: parsed.error, outputExcerpt: '' });
+  }
+  const [rawBin, ...args] = parsed.argv;
+  const bin = rawBin === 'node' ? process.execPath : rawBin;
+  return new Promise((resolvePromise) => {
+    let output = '';
+    let settled = false;
+    let child;
+    try {
+      child = spawn(bin, args, {
+        cwd: workspace,
+        env,
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      resolvePromise({ command, ok: false, exitCode: null, error: err.message, outputExcerpt: '' });
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (!settled && child.pid) killProcessTree(child.pid);
+    }, timeoutMs);
+    const append = (d) => {
+      if (output.length < 4096) output += d.toString('utf8');
+    };
+    child.stdout?.on('data', append);
+    child.stderr?.on('data', append);
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise({ command, ok: false, exitCode: null, error: err.message, outputExcerpt: output.slice(0, 1000) });
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise({ command, ok: code === 0, exitCode: code, outputExcerpt: output.slice(0, 1000) });
+    });
+  });
+}
+
+async function maybeDeleteThreadOnClose(state, policy, adapter, d, runDir, warnings) {
+  if (policy.autoDeleteThreadOnClose !== true || !state.threadId) {
+    return false;
+  }
+  try {
+    const res = await adapter.deleteThread(state.threadId, {
+      codexPath: policy.codexPath,
+      proxyMode: policy.proxyMode,
+      env: d.env,
+      platform: d.platform,
+    });
+    if (res && res.ok) {
+      state.threadDeleted = true;
+      appendAuditEvent(runDir, { type: 'thread_deleted', threadId: state.threadId });
+      return true;
+    }
+    const warn = `Failed to delete Codex thread ${state.threadId}: ${res?.error || res?.stderr || `exit ${res?.exitCode}`}`;
+    warnings.push(applyRedact(d.redact, warn));
+    appendAuditEvent(runDir, { type: 'thread_delete_warning', threadId: state.threadId, detail: warn });
+    return false;
+  } catch (err) {
+    const warn = `Failed to delete Codex thread ${state.threadId}: ${err.message}`;
+    warnings.push(applyRedact(d.redact, warn));
+    appendAuditEvent(runDir, { type: 'thread_delete_warning', threadId: state.threadId, detail: warn });
+    return false;
+  }
+}
+
+function getRevertedSet(state) {
+  return new Set(
+    Array.isArray(state?.revertedRounds)
+      ? state.revertedRounds.filter((n) => Number.isInteger(n) && n >= 1)
+      : [],
+  );
+}
+
+function getActiveBaseRound(state) {
+  return Number.isInteger(state?.activeBaseRound) && state.activeBaseRound >= 1
+    ? state.activeBaseRound
+    : 1;
+}
+
+function computeNextActiveBaseRound(currentActiveBase, revertedSet) {
+  let base = Number.isInteger(currentActiveBase) && currentActiveBase >= 1 ? currentActiveBase : 1;
+  while (revertedSet.has(base)) {
+    base += 1;
+  }
+  return base;
+}
+
+function mergeRoundChanges(
+  dataDir,
+  wsHash,
+  runId,
+  runDir,
+  fromRound,
+  toRound,
+  overrideLatestChanges = null,
+  revertedRounds = [],
+) {
+  const revertedSet = new Set(Array.isArray(revertedRounds) ? revertedRounds : []);
+  const merged = new Map();
+  for (let r = fromRound; r <= toRound; r += 1) {
+    if (revertedSet.has(r)) continue;
+    const receipt = readRoundReceipt(runDir, r);
+    const changes = (r === toRound && Array.isArray(overrideLatestChanges))
+      ? overrideLatestChanges
+      : (Array.isArray(receipt?.changes) ? receipt.changes : []);
+    const bDir = getBaselineDir(dataDir, wsHash, runId, r);
+
+    for (const ch of changes) {
+      const backupPath = ch.backedUp && ch.backupRel ? join(bDir, ch.backupRel) : null;
+      const existing = merged.get(ch.path);
+      if (!existing) {
+        merged.set(ch.path, { ...ch, backupPath });
+        continue;
+      }
+      if (existing.changeType === 'added' && ch.changeType === 'deleted') {
+        merged.delete(ch.path);
+      } else if (existing.changeType === 'added' && ch.changeType === 'modified') {
+        existing.afterHash = ch.afterHash;
+        existing.afterSize = ch.afterSize;
+        existing.afterMtimeMs = ch.afterMtimeMs;
+        existing.oversized = ch.oversized;
+      } else if (existing.changeType === 'modified' && ch.changeType === 'deleted') {
+        existing.changeType = 'deleted';
+        existing.afterHash = null;
+        existing.afterSize = null;
+        existing.afterMtimeMs = null;
+      } else if (existing.changeType === 'deleted' && ch.changeType === 'added') {
+        existing.changeType = 'modified';
+        existing.afterHash = ch.afterHash;
+        existing.afterSize = ch.afterSize;
+        existing.afterMtimeMs = ch.afterMtimeMs;
+        existing.oversized = ch.oversized;
+      } else {
+        existing.afterHash = ch.afterHash;
+        existing.afterSize = ch.afterSize;
+        existing.afterMtimeMs = ch.afterMtimeMs;
+        existing.oversized = ch.oversized;
+      }
+    }
+  }
+  return [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
+}
+
+async function executeRound({
+  dataDir,
+  wsHash,
+  runDir,
+  state,
+  contract,
+  policy,
+  whitelist,
+  round,
+  mode,
+  verdict,
+  lockPath,
+  d,
+}) {
+  const gitBin = d.gitBin || resolveGitBinary({ env: d.env, platform: d.platform }).command;
+  const gitInfo = isGitWorkspace(contract.workspace, { gitBin });
+  const baselineDir = getBaselineDir(dataDir, wsHash, state.runId, round);
+
+  // Step 1: Capture baseline snapshot (skip file copy backups during read-only patch-only round).
+  const baseRes = captureBaseline({
+    workspace: contract.workspace,
+    baselineDir,
+    writeScopes: contract.writeScopes,
+    extraDenyReadGlobs: policy.extraDenyReadGlobs,
+    gitBin,
+    limits: d.limits,
+    platform: d.platform,
+    skipBackup: contract.workspaceMode === 'patch-only',
+  });
+
+  if (!baseRes.ok) {
+    const nowIso = new Date(d.now()).toISOString();
+    state.state = RUN_STATES.FAILED;
+    state.reason = baseRes.reason || 'snapshot_failed';
+    state.updatedAt = nowIso;
+    persistStateAndIndex(dataDir, state, baseRes.message || 'Snapshot failed.');
+    return {
+      ok: false,
+      exitCode: baseRes.exitCode || EXIT_CODES.ERROR,
+      runId: state.runId,
+      round,
+      state: state.state,
+      reason: state.reason,
+      message: baseRes.message,
+    };
+  }
+
+  writeRoundBaseline(runDir, round, baseRes.baseline);
+  state.currentRound = round;
+  state.state = RUN_STATES.SNAPSHOTTED;
+  state.updatedAt = new Date(d.now()).toISOString();
+  persistStateAndIndex(dataDir, state);
+
+  // Step 2: Prepare redacted prompt, schema, and artifact paths.
+  const prompt = buildRoundPrompt({ contract, verdict, round, redact: d.redact });
+  atomicWriteFileSync(join(runDir, `round-${round}-prompt.txt`), prompt, 'utf8');
+
+  const eventsPath = join(runDir, `round-${round}-events.jsonl`);
+  const stderrPath = join(runDir, `round-${round}-stderr.log`);
+  const outputLastMessagePath = contract.workspaceMode === 'patch-only'
+    ? join(runDir, `round-${round}-last-message.txt`)
+    : join(runDir, `round-${round}-last-message.json`);
+  const outputSchemaPath = contract.workspaceMode === 'patch-only'
+    ? ''
+    : join(runDir, 'receipt.schema.json');
+
+  if (outputSchemaPath) {
+    atomicWriteJsonSync(outputSchemaPath, getContractReceiptSchema());
+  }
+
+  const { model, reasoningEffort, serviceTier } = resolveModelSettings({
+    contract,
+    settings: policy,
+    whitelist,
+  });
+
+  // Step 3: Transition to RUNNING and invoke adapter.
+  const roundStartMs = d.now();
+  state.state = RUN_STATES.RUNNING;
+  state.reason = '';
+  state.updatedAt = new Date(roundStartMs).toISOString();
+  persistStateAndIndex(dataDir, state);
+
+  const adapter = getAdapter(d);
+  const adapterOpts = {
+    codexPath: policy.codexPath,
+    proxyMode: policy.proxyMode,
+    env: d.env,
+    codexHome: d.codexHome,
+    homeDir: d.homeDir,
+    platform: d.platform,
+    workspace: contract.workspace,
+    isGitRepo: gitInfo.isGit,
+    workspaceMode: contract.workspaceMode,
+    sandbox: contract.sandbox,
+    disableCodexMcp: policy.disableCodexMcp,
+    outputSchemaPath,
+    outputLastMessagePath,
+    eventsPath,
+    stderrPath,
+    threadId: state.threadId || '',
+    prompt,
+    timeoutSec: contract.timeoutSec,
+    model,
+    reasoningEffort,
+    serviceTier,
+    windowsSandbox: whitelist.windowsSandbox,
+    onSpawn: (childPid) => {
+      updateLockChildPid(lockPath, { runId: state.runId, childPid });
+    },
+  };
+
+  const runRes = mode === 'resume'
+    ? await adapter.resume(adapterOpts)
+    : await adapter.exec(adapterOpts);
+
+  const cancelFlagPath = join(runDir, 'cancel.flag');
+  let cancelFlagged = false;
+  if (existsSync(cancelFlagPath)) {
+    cancelFlagged = true;
+    try {
+      unlinkSync(cancelFlagPath);
+    } catch {
+      // Ignore.
+    }
+  }
+
+  const durationMs = typeof runRes.durationMs === 'number'
+    ? runRes.durationMs
+    : Math.max(0, d.now() - roundStartMs);
+  state.durationMs = (state.durationMs || 0) + durationMs;
+
+  const parsedEvents = runRes.parsedEvents || {
+    threadId: '',
+    turnCompleted: false,
+    turnFailed: false,
+    turnError: '',
+    usage: null,
+    commandExecutions: [],
+    fileChanges: [],
+    agentMessages: [],
+    errors: [],
+    malformedLines: 0,
+  };
+
+  if (parsedEvents.threadId) {
+    state.threadId = parsedEvents.threadId;
+  }
+
+  const maxDiffFiles = Math.min(policy.maxDiffFiles, contract.maxDiffFiles ?? policy.maxDiffFiles);
+  const maxDiffLines = Math.min(policy.maxDiffLines, contract.maxDiffLines ?? policy.maxDiffLines);
+
+  // Config error from adapter (e.g. windows_sandbox_missing).
+  if (runRes.configError) {
+    const nowIso = new Date(d.now()).toISOString();
+    state.state = RUN_STATES.FAILED;
+    state.reason = runRes.reason || 'config_error';
+    state.updatedAt = nowIso;
+    persistStateAndIndex(dataDir, state, applyRedact(d.redact, runRes.configError));
+    return {
+      ok: false,
+      exitCode: runRes.configExitCode || EXIT_CODES.NEEDS_HUMAN,
+      runId: state.runId,
+      round,
+      state: state.state,
+      reason: state.reason,
+      message: applyRedact(d.redact, runRes.configError),
+    };
+  }
+
+  // Extract real JSONL command receipts (never trust self-reported exit codes).
+  const commandReceipts = (parsedEvents.commandExecutions || []).map((c) => {
+    const exitCode = c.exitCode === undefined ? null : c.exitCode;
+    const status = String(c.status || '');
+    const ok = exitCode !== null && exitCode === 0 && status === 'completed';
+    return {
+      command: applyRedact(d.redact, c.command || ''),
+      exitCode,
+      status,
+      ok,
+      outputExcerpt: applyRedact(d.redact, String(c.output || '').slice(0, 500)),
+    };
+  });
+
+  // Read last message file written via `-o`.
+  let lastMessageRaw = '';
+  if (outputLastMessagePath && existsSync(outputLastMessagePath)) {
+    try {
+      lastMessageRaw = readFileSync(outputLastMessagePath, 'utf8');
+    } catch {
+      lastMessageRaw = '';
+    }
+  }
+  let lastMessageJson = null;
+  if (contract.workspaceMode !== 'patch-only' && lastMessageRaw.trim()) {
+    try {
+      lastMessageJson = JSON.parse(lastMessageRaw);
+    } catch {
+      lastMessageJson = null;
+    }
+  }
+
+  // Step 4: Scan workspace after execution (even on cancel/timeout so rollback knows residual changes).
+  let diff = {
+    changes: [],
+    changedFiles: [],
+    scopeViolations: [],
+    diffStat: { filesChanged: 0, added: 0, modified: 0, deleted: 0, insertions: 0, deletions: 0, totalLines: 0 },
+  };
+  try {
+    const after = scanWorkspaceAfter({
+      workspace: contract.workspace,
+      baseline: baseRes.baseline,
+      writeScopes: contract.writeScopes,
+      extraDenyReadGlobs: policy.extraDenyReadGlobs,
+      gitBin,
+      limits: d.limits,
+      platform: d.platform,
+    });
+    diff = diffBaselineAndAfter({
+      baseline: baseRes.baseline,
+      after,
+      baselineDir,
+      workspace: contract.workspace,
+      writeScopes: contract.writeScopes,
+      extraDenyReadGlobs: policy.extraDenyReadGlobs,
+      maxDiffFiles,
+      maxDiffLines,
+      gitBin,
+      platform: d.platform,
+    });
+  } catch (err) {
+    diff.scopeViolations.push({
+      path: '*',
+      reason: 'after_scan_failed',
+      message: `After-run workspace scan failed: ${err.message}`,
+    });
+  }
+
+  state.changedFileCount = diff.changedFiles.length;
+
+  const isCancelled = Boolean(runRes.cancelled || cancelFlagged);
+  const nowIso = new Date(d.now()).toISOString();
+
+  // Cross-check self-reported commands against JSONL real exit codes.
+  const latestByCmd = new Map();
+  for (const cr of commandReceipts) {
+    latestByCmd.set(cr.command.trim(), cr);
+  }
+  const latestFailed = [...latestByCmd.values()].some((cr) => !cr.ok);
+  const claimedCommands = Array.isArray(lastMessageJson?.commandsRun) ? lastMessageJson.commandsRun : [];
+  let commandReceiptDiscrepancy = false;
+  if (latestFailed && (lastMessageJson?.status === 'completed' || (claimedCommands.length > 0 && claimedCommands.every((c) => c.exitCode === 0)))) {
+    commandReceiptDiscrepancy = true;
+  }
+  for (const claimed of claimedCommands) {
+    if (claimed && claimed.exitCode === 0 && typeof claimed.command === 'string') {
+      const redactedCmd = applyRedact(d.redact, claimed.command).trim();
+      const matched = latestByCmd.get(redactedCmd);
+      if (matched && !matched.ok) {
+        commandReceiptDiscrepancy = true;
+      }
+    }
+  }
+
+  const fallbackSummary = lastMessageJson?.summary
+    || (parsedEvents.agentMessages?.length > 0 ? parsedEvents.agentMessages[parsedEvents.agentMessages.length - 1].text : '')
+    || (runRes.spawnError ? `Spawn error: ${runRes.spawnError}` : '');
+
+  let nextState;
+  let receiptStatus;
+  let exitCode;
+  let reason = '';
+  let patchFile = '';
+  let patchFiles = [];
+
+  if (isCancelled) {
+    nextState = RUN_STATES.FAILED;
+    receiptStatus = 'cancelled';
+    reason = 'cancelled';
+    exitCode = EXIT_CODES.ERROR;
+  } else if (runRes.spawnError) {
+    nextState = RUN_STATES.FAILED;
+    receiptStatus = 'failed';
+    reason = 'spawn_error';
+    exitCode = EXIT_CODES.ERROR;
+  } else if (runRes.timedOut) {
+    if (diff.scopeViolations.length > 0) {
+      nextState = RUN_STATES.SCOPE_VIOLATION;
+      receiptStatus = 'scope_violation';
+      reason = 'timeout_with_scope_violation';
+      state.consecutiveScopeViolations = (state.consecutiveScopeViolations || 0) + 1;
+    } else {
+      nextState = RUN_STATES.FAILED;
+      receiptStatus = 'timeout';
+      reason = 'timeout';
+    }
+    exitCode = EXIT_CODES.NEEDS_HUMAN;
+  } else if (diff.scopeViolations.length > 0) {
+    nextState = RUN_STATES.SCOPE_VIOLATION;
+    receiptStatus = 'scope_violation';
+    reason = 'scope_violation';
+    state.consecutiveScopeViolations = (state.consecutiveScopeViolations || 0) + 1;
+    exitCode = state.consecutiveScopeViolations >= 2 ? EXIT_CODES.NEEDS_HUMAN : EXIT_CODES.WARNING;
+  } else if (contract.workspaceMode === 'patch-only') {
+    if (diff.changedFiles.length > 0) {
+      // Read-only patch-only round must not modify workspace files.
+      diff.scopeViolations.push({
+        path: diff.changedFiles[0],
+        reason: 'patch_only_modified_workspace',
+        message: 'patch-only round unexpectedly modified workspace files.',
+      });
+      nextState = RUN_STATES.SCOPE_VIOLATION;
+      receiptStatus = 'scope_violation';
+      reason = 'patch_only_modified_workspace';
+      state.consecutiveScopeViolations = (state.consecutiveScopeViolations || 0) + 1;
+      exitCode = EXIT_CODES.WARNING;
+    } else if (runRes.exitCode !== 0 && !parsedEvents.turnCompleted) {
+      nextState = RUN_STATES.FAILED;
+      receiptStatus = 'failed';
+      reason = 'process_failed';
+      exitCode = EXIT_CODES.ERROR;
+    } else {
+      const candidatePatchText = lastMessageRaw.trim()
+        || (parsedEvents.agentMessages?.length > 0 ? parsedEvents.agentMessages[parsedEvents.agentMessages.length - 1].text : '');
+      const extracted = extractUnifiedDiff(candidatePatchText);
+      if (!extracted.ok) {
+        nextState = RUN_STATES.FAILED;
+        receiptStatus = 'failed';
+        reason = 'invalid_patch_output';
+        exitCode = EXIT_CODES.ERROR;
+      } else {
+        const validated = validatePatchPaths(extracted.patch, {
+          workspace: contract.workspace,
+          writeScopes: contract.writeScopes,
+          extraDenyReadGlobs: policy.extraDenyReadGlobs,
+          platform: d.platform,
+        });
+        if (!validated.ok) {
+          diff.scopeViolations.push(...validated.errors.map((e) => ({
+            path: e.path || '*',
+            reason: 'invalid_patch_path',
+            message: e.message,
+          })));
+          nextState = RUN_STATES.SCOPE_VIOLATION;
+          receiptStatus = 'scope_violation';
+          reason = 'invalid_patch_path';
+          state.consecutiveScopeViolations = (state.consecutiveScopeViolations || 0) + 1;
+          exitCode = state.consecutiveScopeViolations >= 2 ? EXIT_CODES.NEEDS_HUMAN : EXIT_CODES.WARNING;
+        } else {
+          patchFile = join(runDir, `round-${round}.patch`);
+          atomicWriteFileSync(patchFile, extracted.patch, 'utf8');
+          patchFiles = validated.files;
+          state.consecutiveScopeViolations = 0;
+          nextState = RUN_STATES.PATCH_READY;
+          receiptStatus = 'patch_ready';
+          exitCode = EXIT_CODES.OK;
+        }
+      }
+    }
+  } else if (runRes.exitCode !== 0 && !parsedEvents.turnCompleted) {
+    nextState = RUN_STATES.FAILED;
+    receiptStatus = 'failed';
+    reason = 'process_failed';
+    exitCode = EXIT_CODES.ERROR;
+  } else if (parsedEvents.turnFailed) {
+    nextState = RUN_STATES.FAILED;
+    receiptStatus = 'failed';
+    reason = 'turn_failed';
+    exitCode = EXIT_CODES.ERROR;
+  } else {
+    state.consecutiveScopeViolations = 0;
+    const reportedStatus = lastMessageJson?.status || (parsedEvents.turnCompleted ? 'completed' : 'partial');
+    if (reportedStatus === 'blocked') {
+      nextState = RUN_STATES.IN_REVIEW;
+      receiptStatus = 'blocked';
+      reason = 'blocked';
+      exitCode = EXIT_CODES.NEEDS_HUMAN;
+    } else if (reportedStatus === 'failed') {
+      nextState = RUN_STATES.FAILED;
+      receiptStatus = 'failed';
+      reason = 'reported_failed';
+      exitCode = EXIT_CODES.ERROR;
+    } else if (commandReceiptDiscrepancy || latestFailed || reportedStatus === 'partial') {
+      nextState = RUN_STATES.IN_REVIEW;
+      receiptStatus = 'partial';
+      reason = commandReceiptDiscrepancy ? 'command_receipt_discrepancy' : '';
+      exitCode = EXIT_CODES.WARNING;
+    } else {
+      nextState = RUN_STATES.IN_REVIEW;
+      receiptStatus = 'completed';
+      exitCode = EXIT_CODES.OK;
+    }
+  }
+
+  const redactedSummary = applyRedact(d.redact, fallbackSummary);
+  const fullReceipt = {
+    runId: state.runId,
+    round,
+    mode,
+    threadId: state.threadId || '',
+    state: nextState,
+    status: receiptStatus,
+    reason,
+    summary: redactedSummary,
+    reportedStatus: lastMessageJson?.status || null,
+    reportedCommandsRun: claimedCommands.map((c) => ({
+      command: applyRedact(d.redact, c?.command || ''),
+      exitCode: c?.exitCode ?? null,
+    })),
+    commandReceipts,
+    commandReceiptDiscrepancy,
+    diffStat: diff.diffStat,
+    changedFiles: diff.changedFiles,
+    changes: diff.changes,
+    scopeViolations: diff.scopeViolations,
+    unresolved: Array.isArray(lastMessageJson?.unresolved)
+      ? lastMessageJson.unresolved.map((u) => applyRedact(d.redact, u))
+      : [],
+    usage: parsedEvents.usage || null,
+    processExitCode: runRes.exitCode,
+    stderrExcerpt: applyRedact(d.redact, String(runRes.stderrTail || '').slice(0, 2000)),
+    durationMs,
+    artifactsDir: runDir,
+    ...(patchFile ? { patchFile, patchFiles } : {}),
+    resolvedModel: { model, reasoningEffort, serviceTier },
+    completedAt: nowIso,
+  };
+
+  writeRoundReceipt(runDir, round, fullReceipt);
+
+  state.state = nextState;
+  state.reason = reason;
+  state.lastStatus = receiptStatus;
+  state.lastSummary = redactedSummary.slice(0, 300);
+  state.updatedAt = nowIso;
+  if (patchFile) {
+    state.lastPatchFile = patchFile;
+    state.lastPatchFiles = patchFiles;
+  }
+  if (!Array.isArray(state.rounds)) state.rounds = [];
+  state.rounds.push({
+    round,
+    mode,
+    state: nextState,
+    status: receiptStatus,
+    changedFileCount: diff.changedFiles.length,
+    durationMs,
+    completedAt: nowIso,
+  });
+
+  persistStateAndIndex(dataDir, state, redactedSummary);
+  appendAuditEvent(runDir, {
+    type: 'round_finished',
+    round,
+    mode,
+    state: nextState,
+    status: receiptStatus,
+    reason,
+    exitCode,
+  });
+
+  const compactReceipt = buildCompactReceipt(fullReceipt, {
+    runId: state.runId,
+    round,
+    redact: d.redact,
+    wrapUntrusted: d.wrapUntrusted,
+  });
+
+  return {
+    ok: exitCode === EXIT_CODES.OK,
+    exitCode,
+    runId: state.runId,
+    round,
+    mode,
+    state: nextState,
+    status: receiptStatus,
+    reason,
+    threadId: state.threadId || '',
+    receipt: compactReceipt,
+    fullReceiptPath: join(runDir, `round-${round}-receipt.json`),
+    artifactsDir: runDir,
+    resolvedModel: { model, reasoningEffort, serviceTier },
+  };
+}
+
+/**
+ * Runs environment & Codex CLI health diagnostics (redacted, never exposes tokens/emails).
+ */
+export async function runDoctor(opts = {}, deps) {
+  const { dataDir, workspace, codexPath, proxyMode } = opts || {};
+  const d = mergeDeps(deps);
+  let policyInfo = { globalEnabled: false, policy: { ...DEFAULT_SETTINGS } };
+  try {
+    const raw = await d.resolveEffectivePolicy({ workspace, dataDir });
+    policyInfo = normalizePolicy(raw);
+  } catch {
+    // Keep defaults if policy cannot be resolved.
+  }
+
+  const adapter = getAdapter(d);
+  const report = await adapter.doctor({
+    codexPath: codexPath || policyInfo.policy.codexPath,
+    proxyMode: proxyMode || policyInfo.policy.proxyMode,
+    env: d.env,
+    codexHome: d.codexHome,
+    homeDir: d.homeDir,
+    platform: d.platform,
+    workspace,
+  });
+
+  let trusted = null;
+  if (workspace && dataDir) {
+    try {
+      const wsHash = d.workspaceKey(workspace);
+      trusted = isTrustedEntry(dataDir, wsHash);
+    } catch {
+      trusted = false;
+    }
+  }
+
+  if (report.codex && report.codex.resolvedPath) {
+    report.codex = { ...report.codex, resolvedPath: applyRedact(d.redact, report.codex.resolvedPath) };
+  }
+  report.warnings = (report.warnings || []).map((w) => applyRedact(d.redact, w));
+  report.remediation = (report.remediation || []).map((r) => applyRedact(d.redact, r));
+
+  return {
+    ...report,
+    enabled: Boolean(policyInfo.globalEnabled && policyInfo.policy.enabled),
+    trusted,
+  };
+}
+
+/**
+ * Grants or revokes explicit workspace trust for outbound Codex delegation.
+ */
+export function setWorkspaceTrust(opts = {}, deps) {
+  const { dataDir, workspace, revoke = false, note = '' } = opts || {};
+  const d = mergeDeps(deps);
+  if (!dataDir || !workspace) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, message: 'dataDir and workspace are required.' };
+  }
+  if (!revoke) {
+    try {
+      if (!statSync(workspace).isDirectory()) {
+        return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, message: 'workspace is not a directory.' };
+      }
+    } catch {
+      return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, message: 'workspace does not exist.' };
+    }
+  }
+  const wsHash = d.workspaceKey(workspace);
+  const nowIso = new Date(d.now()).toISOString();
+  const abs = resolve(workspace);
+  const trusted = setTrustEntry(dataDir, {
+    wsHash,
+    workspaceName: basename(abs),
+    workspacePath: applyRedact(d.redact, abs),
+    trusted: !revoke,
+    nowIso,
+    note: applyRedact(d.redact, note),
+  });
+  return { ok: true, exitCode: EXIT_CODES.OK, wsHash, trusted };
+}
+
+/**
+ * Returns true if the given workspace has been explicitly trusted.
+ */
+export function isWorkspaceTrusted(opts = {}, deps) {
+  const { dataDir, workspace } = opts || {};
+  if (!dataDir || !workspace) return false;
+  const d = mergeDeps(deps);
+  try {
+    const wsHash = d.workspaceKey(workspace);
+    return isTrustedEntry(dataDir, wsHash);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates policy, trust, and contract, acquires the dual-PID lock, snapshots the workspace,
+ * and executes round 1.
+ */
+export async function dispatchRun(opts = {}, deps) {
+  const { dataDir, contract: rawContract, conversationId } = opts || {};
+  const d = mergeDeps(deps);
+  if (!dataDir || !rawContract || typeof rawContract !== 'object') {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_args', message: 'dataDir and contract are required.' };
+  }
+
+  const { globalEnabled, policy } = normalizePolicy(
+    await d.resolveEffectivePolicy({ workspace: rawContract.workspace, dataDir }),
+  );
+
+  if (!globalEnabled || !policy.enabled) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'disabled', message: 'catRideDragon is disabled in settings.' };
+  }
+
+  const quota = await d.checkLowQuota({ dataDir });
+  if (quota?.blocked) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'low_quota', message: quota.reason || 'Blocked by low-quota protection.' };
+  }
+
+  if (typeof rawContract.workspace !== 'string' || !rawContract.workspace.trim()) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_contract', errors: [{ field: 'workspace', message: 'workspace is required.' }] };
+  }
+  try {
+    if (!statSync(rawContract.workspace).isDirectory()) {
+      return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_contract', errors: [{ field: 'workspace', message: 'workspace is not a directory.' }] };
+    }
+  } catch {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_contract', errors: [{ field: 'workspace', message: 'workspace does not exist.' }] };
+  }
+
+  const wsHash = d.workspaceKey(rawContract.workspace);
+  if (!isTrustedEntry(dataDir, wsHash)) {
+    return {
+      ok: false,
+      exitCode: EXIT_CODES.NEEDS_HUMAN,
+      reason: 'workspace_untrusted',
+      wsHash,
+      message: 'Workspace is not trusted. Obtain explicit user approval and run `catdragon trust --workspace <dir>` first.',
+    };
+  }
+
+  const nowMs = d.now();
+  const inferredMode = rawContract.workspaceMode ?? policy.defaultWorkspaceMode;
+  const candidate = {
+    ...rawContract,
+    contractVersion: rawContract.contractVersion ?? 1,
+    runId: rawContract.runId || generateRunId(nowMs),
+    conversationId: conversationId !== undefined ? String(conversationId) : String(rawContract.conversationId || ''),
+    workspaceMode: inferredMode,
+    sandbox: rawContract.sandbox ?? (inferredMode === 'patch-only' ? 'read-only' : policy.defaultSandbox),
+    timeoutSec: rawContract.timeoutSec ?? policy.timeoutSec,
+    maxRounds: rawContract.maxRounds ?? policy.maxRounds,
+  };
+
+  const validated = validateTaskContract(candidate, {
+    extraDenyReadGlobs: policy.extraDenyReadGlobs,
+    platform: d.platform,
+  });
+  if (!validated.ok) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_contract', errors: validated.errors };
+  }
+
+  const clamped = clampContractToPolicy(validated.contract, policy);
+  if (!clamped.ok) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'policy_violation', violations: clamped.violations };
+  }
+
+  const contract = clamped.contract;
+  const whitelist = d.readCodexUserWhitelist({ codexHome: d.codexHome, env: d.env, homeDir: d.homeDir });
+
+  if (d.platform === 'win32' && contract.workspaceMode !== 'patch-only' && contract.sandbox === 'workspace-write' && !whitelist.windowsSandbox) {
+    return {
+      ok: false,
+      exitCode: EXIT_CODES.NEEDS_HUMAN,
+      reason: 'windows_sandbox_missing',
+      message: 'Windows workspace-write requires [windows].sandbox = "elevated" or "unelevated" in Codex config.toml, or switch to patch-only.',
+    };
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const lockRes = acquireLock({
+    dataDir,
+    wsHash,
+    runId: contract.runId,
+    conversationId: contract.conversationId,
+    timeoutSec: contract.timeoutSec,
+    nowMs,
+    isAlive: d.isProcessAlive,
+    getStartTime: d.getProcessStartTime,
+    killTree: d.killProcessTree,
+    onRecover: makeStaleRecoverHandler(dataDir, wsHash, nowIso),
+  });
+
+  if (!lockRes.ok) {
+    return {
+      ok: false,
+      exitCode: EXIT_CODES.NEEDS_HUMAN,
+      reason: 'lock_conflict',
+      activeLock: lockRes.activeLock,
+      message: `Another run (${lockRes.activeLock?.runId || 'unknown'}) holds the workspace lock.`,
+    };
+  }
+
+  const runDir = getRunDir(dataDir, wsHash, contract.runId);
+  mkdirSync(runDir, { recursive: true });
+
+  const state = {
+    schemaVersion: 1,
+    runId: contract.runId,
+    wsHash,
+    workspace: contract.workspace,
+    workspaceName: basename(contract.workspace),
+    conversationId: contract.conversationId,
+    state: RUN_STATES.CONTRACT_FROZEN,
+    reason: '',
+    workspaceMode: contract.workspaceMode,
+    sandbox: contract.sandbox,
+    currentRound: 0,
+    activeBaseRound: 1,
+    revertedRounds: [],
+    maxRounds: contract.maxRounds,
+    consecutiveScopeViolations: 0,
+    changedFileCount: 0,
+    durationMs: 0,
+    threadId: '',
+    threadDeleted: false,
+    applied: false,
+    patchVerified: false,
+    verifyReceipts: [],
+    archived: false,
+    archivedAt: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    artifactsDir: runDir,
+    rounds: [],
+  };
+
+  try {
+    writeRunContract(runDir, redactContractForDisk(contract, d.redact));
+    persistStateAndIndex(dataDir, state);
+    appendAuditEvent(runDir, {
+      type: 'contract_frozen',
+      conversationId: contract.conversationId,
+      workspaceMode: contract.workspaceMode,
+      sandbox: contract.sandbox,
+    });
+
+    const result = await executeRound({
+      dataDir,
+      wsHash,
+      runDir,
+      state,
+      contract,
+      policy,
+      whitelist,
+      round: 1,
+      mode: 'exec',
+      verdict: null,
+      lockPath: lockRes.lockPath,
+      d,
+    });
+
+    if (lockRes.recoveredRun?.runId) {
+      result.recoveredRunId = lockRes.recoveredRun.runId;
+    }
+    return result;
+  } finally {
+    releaseLock(lockRes.lockPath, { runId: contract.runId });
+  }
+}
+
+/**
+ * Resumes an open run for a revision round (`exec resume` or `--fresh` `exec`).
+ */
+export async function resumeRun(opts = {}, deps) {
+  const { dataDir, runId, verdict: rawVerdict, fresh = false } = opts || {};
+  const d = mergeDeps(deps);
+  const found = findRunById(dataDir, runId);
+  if (!found) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'run_not_found', message: `Run not found: ${runId}` };
+  }
+
+  const { state, wsHash, runDir } = found;
+  const contract = readRunContract(runDir);
+  if (!contract) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'contract_missing', message: 'Stored contract.json is missing.' };
+  }
+
+  const { globalEnabled, policy } = normalizePolicy(
+    await d.resolveEffectivePolicy({ workspace: contract.workspace, dataDir }),
+  );
+  if (!globalEnabled || !policy.enabled) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'disabled', message: 'catRideDragon is disabled in settings.' };
+  }
+
+  const quota = await d.checkLowQuota({ dataDir });
+  if (quota?.blocked) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'low_quota', message: quota.reason || 'Blocked by low-quota protection.' };
+  }
+
+  const nowMs = d.now();
+  const nowIso = new Date(nowMs).toISOString();
+  checkAndRecoverStaleLock({
+    dataDir,
+    wsHash,
+    nowMs,
+    isAlive: d.isProcessAlive,
+    getStartTime: d.getProcessStartTime,
+    killTree: d.killProcessTree,
+    onRecover: makeStaleRecoverHandler(dataDir, wsHash, nowIso),
+  });
+  const freshState = readRunState(dataDir, wsHash, runId) || state;
+
+  if (freshState.state === RUN_STATES.SCOPE_VIOLATION) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'must_rollback_first', message: 'Roll back the violating round before resuming.' };
+  }
+  const resumable = new Set([
+    RUN_STATES.IN_REVIEW,
+    RUN_STATES.REVISION_REQUESTED,
+    RUN_STATES.SCOPE_REVERTED,
+    RUN_STATES.APPLIED,
+    RUN_STATES.PATCH_READY,
+  ]);
+  if (!resumable.has(freshState.state)) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_state', state: freshState.state };
+  }
+  if ((freshState.consecutiveScopeViolations || 0) >= 2) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'consecutive_scope_violations', message: '2 consecutive scope violations; escalate or roll back.' };
+  }
+  if (freshState.currentRound >= contract.maxRounds) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'max_rounds_reached', message: `Reached maxRounds (${contract.maxRounds}); approve, escalate, or roll back.` };
+  }
+
+  const validated = validateReviewVerdict(rawVerdict);
+  if (!validated.ok) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_verdict', errors: validated.errors };
+  }
+  const verdict = validated.verdict;
+  if (verdict.decision !== 'revise') {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_decision', message: 'resumeRun requires verdict.decision === "revise".' };
+  }
+  if (freshState.state !== RUN_STATES.SCOPE_REVERTED && verdict.findings.length === 0) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'findings_required', message: 'At least one objective 4-element finding is required to request revision.' };
+  }
+
+  const prevVerdict = freshState.currentRound > 1 ? readVerdict(runDir, freshState.currentRound - 1) : null;
+  const sameRoot = hasSameRootCause(prevVerdict, verdict);
+  const useFresh = Boolean(
+    fresh
+    || contract.workspaceMode === 'patch-only'
+    || freshState.state === RUN_STATES.SCOPE_REVERTED
+    || !freshState.threadId
+    || freshState.currentRound >= 2
+    || sameRoot,
+  );
+
+  // Re-check policy clamp before starting new round.
+  const clamped = clampContractToPolicy(contract, policy);
+  if (!clamped.ok) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'policy_violation', violations: clamped.violations };
+  }
+
+  const whitelist = d.readCodexUserWhitelist({ codexHome: d.codexHome, env: d.env, homeDir: d.homeDir });
+  if (d.platform === 'win32' && contract.workspaceMode !== 'patch-only' && contract.sandbox === 'workspace-write' && !whitelist.windowsSandbox) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'windows_sandbox_missing', message: 'Windows [windows].sandbox is not configured.' };
+  }
+
+  const lockRes = acquireLock({
+    dataDir,
+    wsHash,
+    runId,
+    conversationId: freshState.conversationId,
+    timeoutSec: contract.timeoutSec,
+    nowMs,
+    isAlive: d.isProcessAlive,
+    getStartTime: d.getProcessStartTime,
+    killTree: d.killProcessTree,
+    onRecover: makeStaleRecoverHandler(dataDir, wsHash, nowIso),
+  });
+  if (!lockRes.ok) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'lock_conflict', activeLock: lockRes.activeLock };
+  }
+
+  try {
+    writeVerdict(runDir, freshState.currentRound, verdict);
+    freshState.state = RUN_STATES.REVISION_REQUESTED;
+    freshState.updatedAt = nowIso;
+    persistStateAndIndex(dataDir, freshState);
+
+    const res = await executeRound({
+      dataDir,
+      wsHash,
+      runDir,
+      state: freshState,
+      contract,
+      policy,
+      whitelist,
+      round: freshState.currentRound + 1,
+      mode: useFresh ? 'exec' : 'resume',
+      verdict,
+      lockPath: lockRes.lockPath,
+      d,
+    });
+    res.usedFresh = useFresh;
+    return res;
+  } finally {
+    releaseLock(lockRes.lockPath, { runId });
+  }
+}
+
+/**
+ * Applies a validated `patch-only` unified diff after taking a fresh baseline snapshot.
+ * Optionally executes `verifyCommands` when `verify === true`.
+ */
+export async function applyPatchRun(opts = {}, deps) {
+  const { dataDir, runId, round, verify = false, verifyResults = null } = opts || {};
+  const d = mergeDeps(deps);
+  const found = findRunById(dataDir, runId);
+  if (!found) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'run_not_found', message: `Run not found: ${runId}` };
+  }
+
+  const { state, wsHash, runDir } = found;
+  if (state.state !== RUN_STATES.PATCH_READY) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_state', state: state.state };
+  }
+
+  const contract = readRunContract(runDir);
+  if (!contract) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'contract_missing' };
+  }
+  const { policy } = normalizePolicy(await d.resolveEffectivePolicy({ workspace: contract.workspace, dataDir }));
+
+  const targetRound = round ?? state.currentRound;
+  const patchPath = join(runDir, `round-${targetRound}.patch`);
+  if (!existsSync(patchPath)) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'patch_missing', message: `Patch file missing for round ${targetRound}.` };
+  }
+  const patchText = readFileSync(patchPath, 'utf8');
+
+  const nowMs = d.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const lockRes = acquireLock({
+    dataDir,
+    wsHash,
+    runId,
+    conversationId: state.conversationId,
+    timeoutSec: contract.timeoutSec,
+    nowMs,
+    isAlive: d.isProcessAlive,
+    getStartTime: d.getProcessStartTime,
+    killTree: d.killProcessTree,
+    onRecover: makeStaleRecoverHandler(dataDir, wsHash, nowIso),
+  });
+  if (!lockRes.ok) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'lock_conflict', activeLock: lockRes.activeLock };
+  }
+
+  try {
+    const gitBin = d.gitBin || resolveGitBinary({ env: d.env, platform: d.platform }).command;
+    const baselineDir = getBaselineDir(dataDir, wsHash, runId, targetRound);
+    if (existsSync(baselineDir)) {
+      rmSync(baselineDir, { recursive: true, force: true });
+    }
+
+    // Capture a fresh baseline right before applying the patch.
+    const baseRes = captureBaseline({
+      workspace: contract.workspace,
+      baselineDir,
+      writeScopes: contract.writeScopes,
+      extraDenyReadGlobs: policy.extraDenyReadGlobs,
+      gitBin,
+      limits: d.limits,
+      platform: d.platform,
+    });
+    if (!baseRes.ok) {
+      return { ok: false, exitCode: baseRes.exitCode || EXIT_CODES.ERROR, reason: baseRes.reason, message: baseRes.message };
+    }
+    writeRoundBaseline(runDir, targetRound, baseRes.baseline);
+
+    const applied = applyUnifiedDiff({
+      patchText,
+      workspace: contract.workspace,
+      writeScopes: contract.writeScopes,
+      extraDenyReadGlobs: policy.extraDenyReadGlobs,
+      gitBin,
+      platform: d.platform,
+    });
+    if (!applied.ok) {
+      return {
+        ok: false,
+        exitCode: applied.exitCode || EXIT_CODES.ERROR,
+        reason: 'patch_apply_failed',
+        error: applied.error,
+        errors: applied.errors,
+      };
+    }
+
+    const after = scanWorkspaceAfter({
+      workspace: contract.workspace,
+      baseline: baseRes.baseline,
+      writeScopes: contract.writeScopes,
+      extraDenyReadGlobs: policy.extraDenyReadGlobs,
+      gitBin,
+      limits: d.limits,
+      platform: d.platform,
+    });
+    const maxDiffFiles = Math.min(policy.maxDiffFiles, contract.maxDiffFiles ?? policy.maxDiffFiles);
+    const maxDiffLines = Math.min(policy.maxDiffLines, contract.maxDiffLines ?? policy.maxDiffLines);
+    const diff = diffBaselineAndAfter({
+      baseline: baseRes.baseline,
+      after,
+      baselineDir,
+      workspace: contract.workspace,
+      writeScopes: contract.writeScopes,
+      extraDenyReadGlobs: policy.extraDenyReadGlobs,
+      maxDiffFiles,
+      maxDiffLines,
+      gitBin,
+      platform: d.platform,
+    });
+
+    const prevReceipt = readRoundReceipt(runDir, targetRound) || { runId, round: targetRound };
+    prevReceipt.diffStat = diff.diffStat;
+    prevReceipt.changedFiles = diff.changedFiles;
+    prevReceipt.changes = diff.changes;
+    prevReceipt.scopeViolations = diff.scopeViolations;
+    prevReceipt.appliedAt = new Date(d.now()).toISOString();
+    prevReceipt.applyStrategy = applied.strategy;
+
+    if (diff.scopeViolations.length > 0) {
+      state.state = RUN_STATES.SCOPE_VIOLATION;
+      state.reason = 'apply_scope_violation';
+      state.consecutiveScopeViolations = (state.consecutiveScopeViolations || 0) + 1;
+      state.changedFileCount = diff.changedFiles.length;
+      state.updatedAt = new Date(d.now()).toISOString();
+      writeRoundReceipt(runDir, targetRound, prevReceipt);
+      persistStateAndIndex(dataDir, state);
+      return {
+        ok: false,
+        exitCode: EXIT_CODES.WARNING,
+        state: state.state,
+        scopeViolations: diff.scopeViolations,
+        files: applied.files,
+      };
+    }
+
+    let verifyReceipts = [];
+    if (Array.isArray(verifyResults)) {
+      verifyReceipts = verifyResults.map((r) => ({
+        command: applyRedact(d.redact, r.command || ''),
+        ok: Boolean(r.ok),
+        exitCode: r.exitCode ?? (r.ok ? 0 : 1),
+        outputExcerpt: applyRedact(d.redact, r.outputExcerpt || ''),
+      }));
+    } else if (verify) {
+      for (const cmd of contract.verifyCommands || []) {
+        const res = typeof d.runVerifyCommand === 'function'
+          ? await d.runVerifyCommand(cmd, { workspace: contract.workspace, env: d.env })
+          : await execVerifyCommandDefault(cmd, { workspace: contract.workspace, env: d.env });
+        verifyReceipts.push({
+          command: applyRedact(d.redact, cmd),
+          ok: Boolean(res?.ok),
+          exitCode: res?.exitCode ?? null,
+          ...(res?.error ? { error: applyRedact(d.redact, res.error) } : {}),
+          outputExcerpt: applyRedact(d.redact, res?.outputExcerpt || ''),
+        });
+      }
+    }
+
+    const patchVerified = verifyReceipts.length > 0
+      ? verifyReceipts.every((r) => r.ok)
+      : (verify && (contract.verifyCommands || []).length === 0);
+
+    prevReceipt.verifyReceipts = verifyReceipts;
+    prevReceipt.state = RUN_STATES.APPLIED;
+    writeRoundReceipt(runDir, targetRound, prevReceipt);
+
+    state.state = RUN_STATES.APPLIED;
+    state.applied = true;
+    state.patchVerified = patchVerified;
+    state.verifyReceipts = verifyReceipts;
+    state.changedFileCount = diff.changedFiles.length;
+    state.updatedAt = new Date(d.now()).toISOString();
+    persistStateAndIndex(dataDir, state);
+    appendAuditEvent(runDir, {
+      type: 'patch_applied',
+      round: targetRound,
+      files: applied.files,
+      strategy: applied.strategy,
+      verified: patchVerified,
+    });
+
+    const anyVerifyFailed = verifyReceipts.some((r) => !r.ok);
+    return {
+      ok: !anyVerifyFailed,
+      exitCode: anyVerifyFailed ? EXIT_CODES.ERROR : EXIT_CODES.OK,
+      runId,
+      round: targetRound,
+      state: state.state,
+      files: applied.files,
+      strategy: applied.strategy,
+      diffStat: diff.diffStat,
+      verifyReceipts,
+      patchVerified,
+    };
+  } finally {
+    releaseLock(lockRes.lockPath, { runId });
+  }
+}
+
+/**
+ * Re-scans workspace against the round baseline and optionally runs the injected hygiene auditor.
+ */
+export async function auditRun(opts = {}, deps) {
+  const { dataDir, runId, round, hygiene = false } = opts || {};
+  const d = mergeDeps(deps);
+  const found = findRunById(dataDir, runId);
+  if (!found) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'run_not_found', message: `Run not found: ${runId}` };
+  }
+
+  const { wsHash, runDir } = found;
+  const nowMs = d.now();
+  const nowIso = new Date(nowMs).toISOString();
+  checkAndRecoverStaleLock({
+    dataDir,
+    wsHash,
+    nowMs,
+    isAlive: d.isProcessAlive,
+    getStartTime: d.getProcessStartTime,
+    killTree: d.killProcessTree,
+    onRecover: makeStaleRecoverHandler(dataDir, wsHash, nowIso),
+  });
+
+  const state = readRunState(dataDir, wsHash, runId) || found.state;
+  const contract = readRunContract(runDir);
+  if (!contract) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'contract_missing' };
+  }
+
+  const targetRound = round ?? state.currentRound;
+  const baseline = readRoundBaseline(runDir, targetRound);
+  if (!baseline) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'baseline_missing', message: `Baseline missing for round ${targetRound}.` };
+  }
+
+  const { policy } = normalizePolicy(await d.resolveEffectivePolicy({ workspace: contract.workspace, dataDir }));
+  const gitBin = d.gitBin || resolveGitBinary({ env: d.env, platform: d.platform }).command;
+  const baselineDir = getBaselineDir(dataDir, wsHash, runId, targetRound);
+
+  const after = scanWorkspaceAfter({
+    workspace: contract.workspace,
+    baseline,
+    writeScopes: contract.writeScopes,
+    extraDenyReadGlobs: policy.extraDenyReadGlobs,
+    gitBin,
+    limits: d.limits,
+    platform: d.platform,
+  });
+  const maxDiffFiles = Math.min(policy.maxDiffFiles, contract.maxDiffFiles ?? policy.maxDiffFiles);
+  const maxDiffLines = Math.min(policy.maxDiffLines, contract.maxDiffLines ?? policy.maxDiffLines);
+  const diff = diffBaselineAndAfter({
+    baseline,
+    after,
+    baselineDir,
+    workspace: contract.workspace,
+    writeScopes: contract.writeScopes,
+    extraDenyReadGlobs: policy.extraDenyReadGlobs,
+    maxDiffFiles,
+    maxDiffLines,
+    gitBin,
+    platform: d.platform,
+  });
+
+  let hygieneResult = null;
+  if (hygiene) {
+    hygieneResult = await d.hygieneAudit({ workspace: contract.workspace, files: diff.changedFiles, dataDir });
+  }
+
+  const prevReceipt = readRoundReceipt(runDir, targetRound) || { runId, round: targetRound, commandReceipts: [] };
+  if (state.state !== RUN_STATES.RUNNING && !TERMINAL_STATES.includes(state.state)) {
+    prevReceipt.changes = diff.changes;
+    prevReceipt.changedFiles = diff.changedFiles;
+    prevReceipt.diffStat = diff.diffStat;
+    prevReceipt.scopeViolations = diff.scopeViolations;
+    prevReceipt.auditedAt = nowIso;
+    writeRoundReceipt(runDir, targetRound, prevReceipt);
+
+    if (state.state === RUN_STATES.FAILED && diff.scopeViolations.length > 0) {
+      state.state = RUN_STATES.SCOPE_VIOLATION;
+    }
+    state.changedFileCount = diff.changedFiles.length;
+    state.auditedAt = nowIso;
+    state.updatedAt = nowIso;
+    persistStateAndIndex(dataDir, state);
+  }
+
+  return {
+    ok: diff.scopeViolations.length === 0,
+    exitCode: diff.scopeViolations.length > 0 ? EXIT_CODES.WARNING : EXIT_CODES.OK,
+    runId,
+    round: targetRound,
+    state: state.state,
+    diffStat: diff.diffStat,
+    changedFiles: diff.changedFiles,
+    changes: diff.changes,
+    scopeViolations: diff.scopeViolations,
+    commandReceipts: prevReceipt.commandReceipts || [],
+    verifyReceipts: prevReceipt.verifyReceipts || state.verifyReceipts || [],
+    hygiene: hygieneResult,
+  };
+}
+
+/**
+ * Approves a reviewed run after checking coverage, blocking findings,
+ * Q4 independent-review threshold, `patch-only` apply+verification, and optional Q5 thread deletion.
+ */
+export async function approveRun(opts = {}, deps) {
+  const { dataDir, runId, verdict: rawVerdict } = opts || {};
+  const d = mergeDeps(deps);
+  const found = findRunById(dataDir, runId);
+  if (!found) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'run_not_found', message: `Run not found: ${runId}` };
+  }
+
+  const { state, runDir } = found;
+  if (state.state === RUN_STATES.PATCH_READY) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'patch_not_applied', message: 'Apply and verify the patch before approving.' };
+  }
+  if (state.state === RUN_STATES.SCOPE_VIOLATION) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'scope_violation_unresolved', message: 'Resolve or roll back scope violations before approving.' };
+  }
+  if (state.state !== RUN_STATES.IN_REVIEW && state.state !== RUN_STATES.APPLIED) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_state', state: state.state };
+  }
+
+  const validated = validateReviewVerdict(rawVerdict);
+  if (!validated.ok) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_verdict', errors: validated.errors };
+  }
+  const verdict = validated.verdict;
+  if (verdict.decision !== 'approve') {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_decision', message: 'approveRun requires verdict.decision === "approve".' };
+  }
+  if (verdict.runId && verdict.runId !== runId) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'run_id_mismatch' };
+  }
+
+  const blocking = verdict.findings.filter((f) => BLOCKING_SEVERITIES.has(f.severity));
+  if (blocking.length > 0) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'blocking_findings_present', blocking };
+  }
+
+  const contract = readRunContract(runDir);
+  if (!contract) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'contract_missing' };
+  }
+  const { policy, dailyReview } = normalizePolicy(
+    await d.resolveEffectivePolicy({ workspace: contract.workspace, dataDir }),
+  );
+  const receipt = readRoundReceipt(runDir, state.currentRound) || {};
+  const activeBaseRound = getActiveBaseRound(state);
+  const revertedSet = getRevertedSet(state);
+  const revertedRounds = [...revertedSet];
+  const cumulativeChanges = mergeRoundChanges(
+    dataDir,
+    found.wsHash,
+    runId,
+    runDir,
+    activeBaseRound,
+    state.currentRound,
+    null,
+    revertedRounds,
+  );
+  const changedFiles = cumulativeChanges.length > 0
+    ? cumulativeChanges.map((c) => c.path)
+    : (Array.isArray(receipt.changedFiles) ? receipt.changedFiles : []);
+
+  // Compute cumulative net changed lines from the earliest effective baseline to current workspace
+  // (falling back to summing non-reverted round diffStat.totalLines if baseline is unavailable).
+  let baselineRoundForLines = activeBaseRound;
+  if (contract.workspaceMode === 'patch-only') {
+    for (let r = activeBaseRound; r <= state.currentRound; r += 1) {
+      if (revertedSet.has(r)) continue;
+      const rReceipt = readRoundReceipt(runDir, r);
+      if (Array.isArray(rReceipt?.changes) && rReceipt.changes.length > 0) {
+        baselineRoundForLines = r;
+        break;
+      }
+    }
+  }
+  let sumEffectiveLines = 0;
+  for (let r = activeBaseRound; r <= state.currentRound; r += 1) {
+    if (revertedSet.has(r)) continue;
+    const rReceipt = readRoundReceipt(runDir, r);
+    sumEffectiveLines += Number(rReceipt?.diffStat?.totalLines) || 0;
+  }
+  let totalLines = sumEffectiveLines;
+  const baseBaseline = readRoundBaseline(runDir, baselineRoundForLines);
+  if (baseBaseline) {
+    try {
+      const gitBin = d.gitBin || resolveGitBinary({ env: d.env, platform: d.platform }).command;
+      const after = scanWorkspaceAfter({
+        workspace: contract.workspace,
+        baseline: baseBaseline,
+        writeScopes: contract.writeScopes,
+        extraDenyReadGlobs: policy.extraDenyReadGlobs,
+        gitBin,
+        limits: d.limits,
+        platform: d.platform,
+      });
+      const netDiff = diffBaselineAndAfter({
+        baseline: baseBaseline,
+        after,
+        baselineDir: getBaselineDir(dataDir, found.wsHash, runId, baselineRoundForLines),
+        workspace: contract.workspace,
+        writeScopes: contract.writeScopes,
+        extraDenyReadGlobs: policy.extraDenyReadGlobs,
+        gitBin,
+        platform: d.platform,
+      });
+      totalLines = Number(netDiff.diffStat?.totalLines) || 0;
+    } catch {
+      totalLines = sumEffectiveLines;
+    }
+  }
+
+  // `patch-only` MUST be APPLIED and carry passing verification evidence.
+  if (contract.workspaceMode === 'patch-only') {
+    if (!state.applied || state.state !== RUN_STATES.APPLIED) {
+      return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'patch_not_applied' };
+    }
+    const vr = Array.isArray(state.verifyReceipts) ? state.verifyReceipts : [];
+    if (vr.some((r) => !r.ok)) {
+      return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'verification_failed', verifyReceipts: vr };
+    }
+    const hasReceipt = vr.length > 0 && vr.every((r) => r.ok);
+    const hasManualVerified = verdict.verified.length > 0;
+    const verifiedEmpty = state.patchVerified && (contract.verifyCommands || []).length === 0;
+    if (!hasReceipt && !hasManualVerified && !verifiedEmpty) {
+      return {
+        ok: false,
+        exitCode: EXIT_CODES.NEEDS_HUMAN,
+        reason: 'missing_verification_receipt',
+        message: 'patch-only run requires passing verification receipt (`apply --verify` or verdict.verified) before approval.',
+      };
+    }
+  } else if (receipt.commandReceiptDiscrepancy && verdict.verified.length === 0) {
+    return {
+      ok: false,
+      exitCode: EXIT_CODES.NEEDS_HUMAN,
+      reason: 'unverified_command_failure',
+      message: 'Command receipt discrepancy detected; rerun verification and record it in verdict.verified before approval.',
+    };
+  }
+
+  // Coverage check: every changed file must be recorded as inspected or inapplicable.
+  const coverageMap = new Map();
+  for (const c of verdict.coverage) {
+    coverageMap.set(normalizeRelPath(c.file), c.state);
+  }
+  const missingFiles = [];
+  const blockedFiles = [];
+  for (const file of changedFiles) {
+    const norm = normalizeRelPath(file);
+    const st = coverageMap.get(norm);
+    if (!st) missingFiles.push(norm);
+    else if (st === 'blocked') blockedFiles.push(norm);
+  }
+  if (missingFiles.length > 0 || blockedFiles.length > 0) {
+    return {
+      ok: false,
+      exitCode: EXIT_CODES.INVALID_CONTRACT,
+      reason: 'incomplete_coverage',
+      missingFiles,
+      blockedFiles,
+      message: 'ReviewVerdict.coverage must mark every changed file as inspected or inapplicable.',
+    };
+  }
+
+  // Q4 threshold check: independent reviewerRef required once cumulative threshold is met.
+  const substantiveFiles = changedFiles.filter((f) => !LOCKFILE_RE.test(f)).length;
+  const needsIndependent = substantiveFiles >= dailyReview.minSubstantiveFiles
+    || totalLines >= dailyReview.minChangedLines;
+  if (needsIndependent && !verdict.reviewerRef) {
+    return {
+      ok: false,
+      exitCode: EXIT_CODES.NEEDS_HUMAN,
+      reason: 'independent_reviewer_required',
+      threshold: dailyReview,
+      actual: { substantiveFiles, totalLines },
+      message: `Change meets review threshold (${dailyReview.minSubstantiveFiles} files / ${dailyReview.minChangedLines} lines); independent reviewerRef is required.`,
+    };
+  }
+
+  const nowIso = new Date(d.now()).toISOString();
+  writeVerdict(runDir, state.currentRound, verdict);
+  state.state = RUN_STATES.APPROVED;
+  state.reason = '';
+  state.approvedAt = nowIso;
+  state.updatedAt = nowIso;
+  state.reviewerRef = verdict.reviewerRef || '';
+  persistStateAndIndex(dataDir, state);
+  appendAuditEvent(runDir, {
+    type: 'approved',
+    round: state.currentRound,
+    reviewerRef: verdict.reviewerRef || '',
+    substantiveFiles,
+    totalLines,
+  });
+
+  const warnings = [];
+  const adapter = getAdapter(d);
+  const threadDeleted = await maybeDeleteThreadOnClose(state, policy, adapter, d, runDir, warnings);
+  if (threadDeleted) {
+    persistStateAndIndex(dataDir, state);
+  }
+
+  return {
+    ok: true,
+    exitCode: EXIT_CODES.OK,
+    runId,
+    state: state.state,
+    threadDeleted,
+    warnings,
+  };
+}
+
+/**
+ * Transitions an open run to terminal ESCALATED state for human resolution.
+ */
+export function escalateRun(opts = {}, deps) {
+  const { dataDir, runId, reason = '' } = opts || {};
+  const d = mergeDeps(deps);
+  const found = findRunById(dataDir, runId);
+  if (!found) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'run_not_found', message: `Run not found: ${runId}` };
+  }
+  const { state, runDir } = found;
+  if (TERMINAL_STATES.includes(state.state)) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'already_terminal', state: state.state };
+  }
+  const nowIso = new Date(d.now()).toISOString();
+  state.state = RUN_STATES.ESCALATED;
+  state.reason = applyRedact(d.redact, reason || 'escalated_by_user');
+  state.escalatedAt = nowIso;
+  state.updatedAt = nowIso;
+  persistStateAndIndex(dataDir, state);
+  appendAuditEvent(runDir, { type: 'escalated', reason: state.reason });
+  return { ok: true, exitCode: EXIT_CODES.OK, runId, state: state.state, reason: state.reason };
+}
+
+/**
+ * Two-phase rollback of one round (or the entire run from round 1).
+ * Transitions SCOPE_VIOLATION -> SCOPE_REVERTED when rolling back currentRound with < 2 consecutive violations.
+ */
+export async function rollbackRun(opts = {}, deps) {
+  const { dataDir, runId, round, force = false, terminate = false } = opts || {};
+  const d = mergeDeps(deps);
+  const found = findRunById(dataDir, runId);
+  if (!found) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'run_not_found', message: `Run not found: ${runId}` };
+  }
+
+  const { wsHash, runDir } = found;
+  const nowMs = d.now();
+  const nowIso = new Date(nowMs).toISOString();
+  checkAndRecoverStaleLock({
+    dataDir,
+    wsHash,
+    nowMs,
+    isAlive: d.isProcessAlive,
+    getStartTime: d.getProcessStartTime,
+    killTree: d.killProcessTree,
+    onRecover: makeStaleRecoverHandler(dataDir, wsHash, nowIso),
+  });
+
+  const state = readRunState(dataDir, wsHash, runId) || found.state;
+  if (state.state === RUN_STATES.RUNNING) {
+    return { ok: false, exitCode: EXIT_CODES.NEEDS_HUMAN, reason: 'run_is_active', message: 'Cancel the running job before rolling back.' };
+  }
+
+  const contract = readRunContract(runDir);
+  if (!contract) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'contract_missing' };
+  }
+  const { policy } = normalizePolicy(await d.resolveEffectivePolicy({ workspace: contract.workspace, dataDir }));
+
+  if (state.state === RUN_STATES.PATCH_READY && !state.applied) {
+    state.state = RUN_STATES.ROLLED_BACK;
+    state.reason = 'patch_discarded';
+    state.updatedAt = nowIso;
+    persistStateAndIndex(dataDir, state);
+    appendAuditEvent(runDir, { type: 'rolled_back', reason: 'patch_discarded' });
+    const warnings = [];
+    const threadDeleted = await maybeDeleteThreadOnClose(state, policy, getAdapter(d), d, runDir, warnings);
+    if (threadDeleted) persistStateAndIndex(dataDir, state);
+    return {
+      ok: true,
+      exitCode: EXIT_CODES.OK,
+      runId,
+      state: state.state,
+      restored: [],
+      removed: [],
+      partialFiles: [],
+      conflicts: [],
+      threadDeleted,
+      warnings,
+    };
+  }
+
+  const activeBaseRound = getActiveBaseRound(state);
+  const revertedSet = getRevertedSet(state);
+  const toRound = state.currentRound || 1;
+
+  // If every round up to currentRound was already reverted (e.g. R1 SCOPE_REVERTED, abandoning run),
+  // a whole-run rollback (no explicit `round`) cleanly closes the run as ROLLED_BACK.
+  if (
+    (round === undefined || round === null)
+    && state.state === RUN_STATES.SCOPE_REVERTED
+    && activeBaseRound > toRound
+  ) {
+    state.state = RUN_STATES.ROLLED_BACK;
+    state.reason = 'rolled_back';
+    state.applied = false;
+    state.patchVerified = false;
+    state.updatedAt = nowIso;
+    persistStateAndIndex(dataDir, state);
+    appendAuditEvent(runDir, { type: 'rolled_back', reason: 'abandoned_after_scope_revert' });
+    const warnings = [];
+    const threadDeleted = await maybeDeleteThreadOnClose(state, policy, getAdapter(d), d, runDir, warnings);
+    if (threadDeleted) persistStateAndIndex(dataDir, state);
+    return {
+      ok: true,
+      exitCode: EXIT_CODES.OK,
+      runId,
+      state: state.state,
+      restored: [],
+      removed: [],
+      partialFiles: [],
+      conflicts: [],
+      threadDeleted,
+      warnings,
+    };
+  }
+
+  const fromRound = round !== undefined && round !== null ? Number(round) : activeBaseRound;
+  if (
+    !Number.isInteger(fromRound)
+    || fromRound < activeBaseRound
+    || fromRound > toRound
+    || revertedSet.has(fromRound)
+  ) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, reason: 'invalid_round' };
+  }
+
+  const gitBin = d.gitBin || resolveGitBinary({ env: d.env, platform: d.platform }).command;
+  const gitInfo = isGitWorkspace(contract.workspace, { gitBin });
+
+  // If latest round was never audited (e.g. stale_lock_recovered crash) and not already reverted, compute diff right now.
+  let latestOverride = null;
+  if (!revertedSet.has(toRound)) {
+    const latestReceipt = readRoundReceipt(runDir, toRound);
+    if (!latestReceipt || !Array.isArray(latestReceipt.changes)) {
+      const latestBaseline = readRoundBaseline(runDir, toRound);
+      if (latestBaseline) {
+        const after = scanWorkspaceAfter({
+          workspace: contract.workspace,
+          baseline: latestBaseline,
+          writeScopes: contract.writeScopes,
+          extraDenyReadGlobs: policy.extraDenyReadGlobs,
+          gitBin,
+          limits: d.limits,
+          platform: d.platform,
+        });
+        const diff = diffBaselineAndAfter({
+          baseline: latestBaseline,
+          after,
+          baselineDir: getBaselineDir(dataDir, wsHash, runId, toRound),
+          workspace: contract.workspace,
+          writeScopes: contract.writeScopes,
+          extraDenyReadGlobs: policy.extraDenyReadGlobs,
+          gitBin,
+          platform: d.platform,
+        });
+        latestOverride = diff.changes;
+      }
+    }
+  }
+
+  const mergedChanges = mergeRoundChanges(
+    dataDir,
+    wsHash,
+    runId,
+    runDir,
+    fromRound,
+    toRound,
+    latestOverride,
+    [...revertedSet],
+  );
+  const rb = rollbackRound({
+    workspace: contract.workspace,
+    baselineDir: getBaselineDir(dataDir, wsHash, runId, fromRound),
+    changes: mergedChanges,
+    isGit: gitInfo.isGit,
+    hasHead: gitInfo.hasHead,
+    gitBin,
+    force,
+    limits: d.limits,
+    platform: d.platform,
+  });
+
+  if (rb.reason === 'secondary_edit_conflict') {
+    return { ...rb, runId, state: state.state };
+  }
+
+  if (rb.reason === 'partial_rollback') {
+    state.state = RUN_STATES.ROLLED_BACK;
+    state.reason = 'partial_rollback';
+    state.partialRollback = true;
+    state.partialFiles = rb.partialFiles;
+    state.updatedAt = nowIso;
+    persistStateAndIndex(dataDir, state);
+    appendAuditEvent(runDir, { type: 'partial_rollback', fromRound, toRound, partialFiles: rb.partialFiles });
+    return { ...rb, runId, state: state.state, threadDeleted: false, warnings: [] };
+  }
+
+  const isSingleRoundScopeRevert = state.state === RUN_STATES.SCOPE_VIOLATION
+    && round !== undefined
+    && round !== null
+    && fromRound === toRound
+    && !terminate
+    && (state.consecutiveScopeViolations || 0) < 2;
+
+  const warnings = [];
+  let threadDeleted = false;
+
+  if (isSingleRoundScopeRevert) {
+    revertedSet.add(fromRound);
+    state.revertedRounds = [...revertedSet].sort((a, b) => a - b);
+    state.activeBaseRound = computeNextActiveBaseRound(activeBaseRound, revertedSet);
+    state.state = RUN_STATES.SCOPE_REVERTED;
+    state.reason = 'scope_reverted';
+    state.updatedAt = nowIso;
+    persistStateAndIndex(dataDir, state);
+    appendAuditEvent(runDir, {
+      type: 'scope_reverted',
+      round: fromRound,
+      revertedRounds: state.revertedRounds,
+      activeBaseRound: state.activeBaseRound,
+    });
+  } else {
+    state.state = RUN_STATES.ROLLED_BACK;
+    state.reason = 'rolled_back';
+    state.applied = false;
+    state.patchVerified = false;
+    state.updatedAt = nowIso;
+    persistStateAndIndex(dataDir, state);
+    appendAuditEvent(runDir, { type: 'rolled_back', fromRound, toRound });
+    threadDeleted = await maybeDeleteThreadOnClose(state, policy, getAdapter(d), d, runDir, warnings);
+    if (threadDeleted) persistStateAndIndex(dataDir, state);
+  }
+
+  return {
+    ...rb,
+    runId,
+    state: state.state,
+    threadDeleted,
+    warnings,
+  };
+}
+
+/**
+ * Cancels an active run: flags `cancel.flag`, kills `childPid` tree first,
+ * waits up to `graceMs` for `runnerPid` to flush receipt & release lock.
+ */
+export async function cancelRun(opts = {}, deps) {
+  const { dataDir, runId, workspace, graceMs = 10000 } = opts || {};
+  const d = mergeDeps(deps);
+  if (!dataDir) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, message: 'dataDir is required.' };
+  }
+
+  let wsHash = workspace ? d.workspaceKey(workspace) : '';
+  let found = runId ? findRunById(dataDir, runId, wsHash) : null;
+  if (!wsHash && found) wsHash = found.wsHash;
+  if (!wsHash) {
+    return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'run_not_found', message: 'Provide a valid runId or workspace.' };
+  }
+
+  const lockPath = getLockPath(dataDir, wsHash);
+  const existingLock = readLock(lockPath);
+  const targetRunId = runId || existingLock?.runId || '';
+  if (!found && targetRunId) {
+    found = findRunById(dataDir, targetRunId, wsHash);
+  }
+
+  const nowIso = new Date(d.now()).toISOString();
+  let cancelFlagPath = '';
+  if (found && existingLock && (!runId || existingLock.runId === runId)) {
+    cancelFlagPath = join(found.runDir, 'cancel.flag');
+    try {
+      mkdirSync(found.runDir, { recursive: true });
+      writeFileSync(cancelFlagPath, JSON.stringify({ requestedAt: nowIso }), 'utf8');
+    } catch {
+      // Best effort.
+    }
+  }
+
+  const res = await cancelActiveRun({
+    dataDir,
+    wsHash,
+    runId,
+    graceMs,
+    isAlive: d.isProcessAlive,
+    killTree: d.killProcessTree,
+    onTimeoutFinalize: async (lock) => {
+      const st = readRunState(dataDir, wsHash, lock.runId);
+      if (st && !TERMINAL_STATES.includes(st.state)) {
+        st.state = RUN_STATES.FAILED;
+        st.reason = 'cancelled';
+        st.forcedLockCleanup = true;
+        st.updatedAt = new Date(d.now()).toISOString();
+        persistStateAndIndex(dataDir, st, 'Run cancelled (lock cleaned after grace timeout).');
+        appendAuditEvent(getRunDir(dataDir, wsHash, lock.runId), {
+          type: 'cancelled_forced_cleanup',
+        });
+      }
+    },
+  });
+
+  if (!res.ok) {
+    if (cancelFlagPath && existsSync(cancelFlagPath)) {
+      try {
+        unlinkSync(cancelFlagPath);
+      } catch {
+        // Ignore.
+      }
+    }
+    // Handle orphan RUNNING state without an active lock.
+    if (found && found.state.state === RUN_STATES.RUNNING) {
+      found.state.state = RUN_STATES.FAILED;
+      found.state.reason = 'cancelled';
+      found.state.updatedAt = nowIso;
+      persistStateAndIndex(dataDir, found.state);
+      return { ok: true, exitCode: EXIT_CODES.OK, runId: found.state.runId, graceful: false, orphanRecovered: true };
+    }
+    return { ok: false, exitCode: EXIT_CODES.ERROR, ...res };
+  }
+
+  const finalState = targetRunId ? readRunState(dataDir, wsHash, targetRunId) : null;
+  return {
+    ok: true,
+    exitCode: EXIT_CODES.OK,
+    ...res,
+    state: finalState?.state || RUN_STATES.FAILED,
+    reason: finalState?.reason || 'cancelled',
+  };
+}
+
+/**
+ * Returns status for a specific `runId` or summary for a `workspace`.
+ */
+export function getRunStatus(opts = {}, deps) {
+  const { dataDir, runId, workspace, conversationId } = opts || {};
+  const d = mergeDeps(deps);
+  if (!dataDir) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, message: 'dataDir is required.' };
+  }
+
+  const nowMs = d.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  if (runId) {
+    const found = findRunById(dataDir, runId, workspace ? d.workspaceKey(workspace) : '');
+    if (!found) {
+      return { ok: false, exitCode: EXIT_CODES.ERROR, reason: 'run_not_found' };
+    }
+    const check = checkAndRecoverStaleLock({
+      dataDir,
+      wsHash: found.wsHash,
+      nowMs,
+      isAlive: d.isProcessAlive,
+      getStartTime: d.getProcessStartTime,
+      killTree: d.killProcessTree,
+      onRecover: makeStaleRecoverHandler(dataDir, found.wsHash, nowIso),
+    });
+    sweepArchivedPendingRuns(dataDir, nowMs);
+    const state = readRunState(dataDir, found.wsHash, runId) || found.state;
+    const latestReceipt = state.currentRound > 0 ? readRoundReceipt(found.runDir, state.currentRound) : null;
+    return {
+      ok: true,
+      exitCode: EXIT_CODES.OK,
+      run: state,
+      activeLock: check.activeLock?.runId === runId ? check.activeLock : null,
+      latestReceipt,
+    };
+  }
+
+  const wsHash = workspace ? d.workspaceKey(workspace) : undefined;
+  let activeLock = null;
+  if (wsHash) {
+    const check = checkAndRecoverStaleLock({
+      dataDir,
+      wsHash,
+      nowMs,
+      isAlive: d.isProcessAlive,
+      getStartTime: d.getProcessStartTime,
+      killTree: d.killProcessTree,
+      onRecover: makeStaleRecoverHandler(dataDir, wsHash, nowIso),
+    });
+    activeLock = check.activeLock;
+  }
+
+  const recent = listRunsFromIndex(dataDir, { wsHash, nowMs });
+  const pendingRes = listPendingRuns({ dataDir, conversationId, workspace, includeOtherConversations: Boolean(workspace) }, d);
+  return {
+    ok: true,
+    exitCode: EXIT_CODES.OK,
+    wsHash: wsHash || null,
+    activeLock,
+    runs: recent.runs,
+    pending: pendingRes.pending,
+    otherPending: pendingRes.otherPending,
+  };
+}
+
+/**
+ * Lists compact recent runs (default 20, max 50). Never returns events.jsonl contents.
+ */
+export function listRecentRuns(opts = {}, deps) {
+  const { dataDir, workspace, workspaceKey, status, limit, includeArchived = true } = opts || {};
+  const d = mergeDeps(deps);
+  if (!dataDir) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, runs: [], total: 0 };
+  }
+  const wsHash = workspaceKey || (workspace ? d.workspaceKey(workspace) : undefined);
+  const res = listRunsFromIndex(dataDir, {
+    wsHash,
+    status,
+    includeArchived,
+    limit,
+    nowMs: d.now(),
+  });
+  return { ok: true, exitCode: EXIT_CODES.OK, runs: res.runs, total: res.total };
+}
+
+/**
+ * Lists pending (unclosed gate-state) runs for an exact non-empty `conversationId`.
+ * NEVER wildcards when `conversationId` is empty or missing!
+ * Automatically archives pending runs older than 7 days.
+ */
+export function listPendingRuns(opts = {}, deps) {
+  const { dataDir, conversationId, workspace, workspaceKey, includeOtherConversations = false } = opts || {};
+  const d = mergeDeps(deps);
+  if (!dataDir) {
+    return { ok: false, exitCode: EXIT_CODES.INVALID_CONTRACT, conversationId: '', pending: [], otherPending: [], archivedCount: 0 };
+  }
+
+  const convId = String(conversationId ?? '').trim();
+  const wsHash = workspaceKey || (workspace ? d.workspaceKey(workspace) : undefined);
+  const { runs, archivedNow } = sweepArchivedPendingRuns(dataDir, d.now());
+
+  const activePending = runs.filter((r) => !r.archived && PENDING_GATE_STATES.includes(r.state) && (!wsHash || r.wsHash === wsHash));
+
+  if (!convId) {
+    // Strictly forbid empty conversationId wildcard matching!
+    return {
+      ok: true,
+      exitCode: EXIT_CODES.OK,
+      conversationId: '',
+      pending: [],
+      otherPending: includeOtherConversations && wsHash ? activePending : [],
+      archivedCount: archivedNow,
+    };
+  }
+
+  const pending = [];
+  const otherPending = [];
+  for (const entry of activePending) {
+    if (entry.conversationId && entry.conversationId === convId) {
+      pending.push(entry);
+    } else if (includeOtherConversations && wsHash) {
+      otherPending.push(entry);
+    }
+  }
+
+  return {
+    ok: true,
+    exitCode: EXIT_CODES.OK,
+    conversationId: convId,
+    pending,
+    otherPending,
+    archivedCount: archivedNow,
+  };
+}
+
+export { readJsonSafe, realpathWithParent };

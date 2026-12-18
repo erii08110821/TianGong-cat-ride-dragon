@@ -10,6 +10,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { atomicWriteFileSync } from './atomic-fs.mjs';
+import { FORK_ORIGIN, isBlockedUpstreamRepo } from './fork-meta.mjs';
 
 export const PACKAGE_ID = 'tiangong';
 export const PACKAGE_FORMAT = 1;
@@ -156,6 +157,9 @@ export function validateReleaseBundle(bundle, expectedVersion = '') {
   if (bundle.format !== PACKAGE_FORMAT || bundle.id !== PACKAGE_ID) {
     throw new Error('安装包标识或格式版本不匹配');
   }
+  if (bundle.forkOrigin !== FORK_ORIGIN) {
+    throw new Error('安装包 Fork 来源标识不匹配（已拒绝非猫猫骑龙安装包）');
+  }
   if (typeof bundle.version !== 'string' || !SEMVER_REGEX.test(bundle.version)) {
     throw new Error('安装包版本号格式无效');
   }
@@ -237,6 +241,9 @@ export function validateReleaseBundle(bundle, expectedVersion = '') {
       if (parsed?.name !== PACKAGE_ID || parsed?.version !== bundle.version) {
         throw new Error('安装包内 plugin.json 名称或版本号与包头不一致');
       }
+      if (isBlockedUpstreamRepo(parsed?.repository) || isBlockedUpstreamRepo(parsed?.homepage)) {
+        throw new Error('安装包内 plugin.json 指向被拦截的上游仓库');
+      }
     }
   }
 
@@ -273,6 +280,7 @@ export function collectReleaseBundle(sourceRoot) {
   return validateReleaseBundle({
     format: PACKAGE_FORMAT,
     id: PACKAGE_ID,
+    forkOrigin: FORK_ORIGIN,
     version,
     files
   });

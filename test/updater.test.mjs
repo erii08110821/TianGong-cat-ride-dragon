@@ -35,6 +35,7 @@ import {
 } from '../src/core/updater.mjs';
 import { hasRunningConversations } from '../src/core/antigravity-db.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
+import { FORK_ORIGIN, FORK_REPOSITORY } from '../src/core/fork-meta.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import { buildReleaseNotes, extractChangelogSection } from '../scripts/extract-release-notes.mjs';
 
@@ -63,7 +64,7 @@ function makeSyntheticBundle(version) {
   for (const rel of SIDECAR_CORE_FILES) {
     assert.ok(present.has(rel), `合成安装包缺少 Sidecar 核心文件：${rel}`);
   }
-  return validateReleaseBundle({ format: 1, id: 'tiangong', version, files });
+  return validateReleaseBundle({ format: 1, id: 'tiangong', forkOrigin: FORK_ORIGIN, version, files });
 }
 
 function makeMockResponse({ status = 200, body = '', url = '' }) {
@@ -318,7 +319,10 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（含跨大版本升级、
   try {
     // 1. 初始安装 v0.1.0，并写入用户配置确保热更新绝不触碰 ${PLUGIN_DATA}
     applyBundleToPluginDir(makeSyntheticBundle('0.1.0'), pluginRoot);
-    saveSettings({ modules: { quotaGuard: { quota: { singleSession5hWindDownPct: 4 } } } }, { dataDir });
+    saveSettings({
+      autoUpdate: { autoInstallOnIdle: true },
+      modules: { quotaGuard: { quota: { singleSession5hWindDownPct: 4 } } }
+    }, { dataDir });
 
     const nextBundle = makeSyntheticBundle('0.2.0');
     const nextGz = encodeReleaseBundle(nextBundle);
@@ -330,7 +334,7 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（含跨大版本升级、
     let restartCalled = false;
 
     const mockFetcher = async (url) => {
-      if (url === 'https://api.github.com/repos/jlxzl/TianGong/releases/latest') {
+      if (url === `https://api.github.com/repos/${FORK_REPOSITORY}/releases/latest`) {
         apiHits += 1;
         return makeMockResponse({
           status: 200,
@@ -551,11 +555,11 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（含跨大版本升级、
       currentVersion: '0.1.0',
       fetcher: async (url, init) => {
         if (url.startsWith('https://api.github.com/')) return makeMockResponse({ status: 403, url });
-        if (url === 'https://github.com/jlxzl/TianGong/releases/latest') {
+        if (url === `https://github.com/${FORK_REPOSITORY}/releases/latest`) {
           return {
             ok: false,
             status: 302,
-            headers: new Headers({ location: 'https://github.com/jlxzl/TianGong/releases/tag/v0.2.0' })
+            headers: new Headers({ location: `https://github.com/${FORK_REPOSITORY}/releases/tag/v0.2.0` })
           };
         }
         if (init?.method === 'HEAD' && url.endsWith('.sha256')) {
@@ -594,6 +598,7 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（含跨大版本升级、
 
     // 11. m2：update-state.json 中含非法版本号（compareVersions 返回 null）时不得被 null >= 0 误改为 current
     writeFileSync(join(dataDir, 'update-state.json'), JSON.stringify({
+      forkOrigin: FORK_ORIGIN,
       status: 'available',
       currentVersion: '0.2.0',
       latestVersion: 'invalid-ver',
@@ -634,8 +639,8 @@ test('release-notes: 从 CHANGELOG.md 精准提取对应版本完整更新正文
   assert.equal(/Full Changelog/i.test(notes), false);
 
   const v01 = extractChangelogSection(readFileSync('CHANGELOG.md', 'utf8'), 'v0.1.0');
-  assert.match(v01, /初始版本/);
-  assert.equal(v01.includes('后台静默自动更新'), false);
+  assert.match(v01, /猫猫骑龙/);
+  assert.equal(v01.includes('工程验收逐项对应原始要求'), false);
 
   // m7：0.3.0 绝不可误匹配写在前面的 0.3.0-rc.1 章节；strict 模式缺失章节必须报错
   const preMd = '## v0.3.0-rc.1\nRC内容\n\n## v0.3.0（2026-11-28）\n正式版内容\n';
@@ -695,6 +700,7 @@ test('release-notes-local: CHANGELOG 多版本解析、离线近期列表、旧�
 
     // 模拟跨两版（0.15.0 -> 1.0.0）
     writeFileSync(join(freshData, 'update-state.json'), JSON.stringify({
+      forkOrigin: FORK_ORIGIN,
       status: 'current',
       currentVersion: '0.15.0',
       lastSeenReleaseNotesVersion: '0.15.0'
@@ -706,6 +712,7 @@ test('release-notes-local: CHANGELOG 多版本解析、离线近期列表、旧�
     const legacyData = join(root, 'legacy-data');
     mkdirSync(legacyData, { recursive: true });
     writeFileSync(join(legacyData, 'update-state.json'), JSON.stringify({
+      forkOrigin: FORK_ORIGIN,
       status: 'completed',
       currentVersion: '1.0.0',
       latestVersion: '1.0.0',
@@ -737,6 +744,7 @@ test('release-notes-local: CHANGELOG 多版本解析、离线近期列表、旧�
     const inFlightData = join(root, 'inflight-data');
     mkdirSync(inFlightData, { recursive: true });
     writeFileSync(join(inFlightData, 'update-state.json'), JSON.stringify({
+      forkOrigin: FORK_ORIGIN,
       status: 'installing',
       currentVersion: '0.16.0',
       latestVersion: '1.0.0',
@@ -751,6 +759,7 @@ test('release-notes-local: CHANGELOG 多版本解析、离线近期列表、旧�
     const legacyCurrentData = join(root, 'legacy-current-data');
     mkdirSync(legacyCurrentData, { recursive: true });
     writeFileSync(join(legacyCurrentData, 'update-state.json'), JSON.stringify({
+      forkOrigin: FORK_ORIGIN,
       status: 'current',
       currentVersion: '1.0.0',
       latestVersion: '1.0.0',
@@ -791,6 +800,7 @@ test('updater v0.17 暗病回归: >512KB CHANGELOG 头部读取、obsoleteFiles 
     const goodBundle = {
       format: 1,
       id: 'tiangong',
+      forkOrigin: FORK_ORIGIN,
       version: '0.17.0',
       builtAt: new Date().toISOString(),
       obsoleteFiles: ['skills/old-skill/SKILL.md'],
@@ -833,6 +843,7 @@ test('updater v0.17 暗病回归: >512KB CHANGELOG 头部读取、obsoleteFiles 
     // 3) 活跃更新锁存在时 runUpdateCheck 不得覆盖 installing 状态
     writeFileSync(join(dataDir, 'update.lock'), JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8');
     writeFileSync(join(dataDir, 'update-state.json'), JSON.stringify({
+      forkOrigin: FORK_ORIGIN,
       status: 'installing',
       currentVersion: '0.16.0',
       latestVersion: '0.17.0',
@@ -855,6 +866,7 @@ test('updater v0.17 暗病回归: >512KB CHANGELOG 头部读取、obsoleteFiles 
       pluginRoot,
       fetcher: async (url) => {
         writeFileSync(join(toctouData, 'update-state.json'), JSON.stringify({
+          forkOrigin: FORK_ORIGIN,
           status: 'installing',
           currentVersion: '0.16.0',
           latestVersion: '0.17.0',
@@ -872,6 +884,7 @@ test('updater v0.17 暗病回归: >512KB CHANGELOG 头部读取、obsoleteFiles 
     const incompatPlugin = join(root, 'incompat-plugin');
     mkdirSync(incompatData, { recursive: true });
     mkdirSync(incompatPlugin, { recursive: true });
+    saveSettings({ autoUpdate: { autoInstallOnIdle: true } }, { dataDir: incompatData });
     writeFileSync(join(incompatPlugin, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '0.17.0' }), 'utf8');
     const badFormatGz = gzipSync(Buffer.from(JSON.stringify({ format: 99, id: 'tiangong', version: '2.0.0', files: [] }), 'utf8'));
     const badFormatSha = sha256Hex(badFormatGz);

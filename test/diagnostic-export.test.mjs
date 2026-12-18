@@ -20,6 +20,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { appendEvent } from '../src/core/events.mjs';
+import { FORK_REPOSITORY } from '../src/core/fork-meta.mjs';
 import {
   acquireExclusiveLock,
   createInboxProposal,
@@ -1136,7 +1137,7 @@ test('panel.exportDiagnostics 扩展脱敏（非 Users 盘符/WSL/敏感对象�
       assert.equal(diskText.includes(needle), false, `诊断包不得泄露：${needle}`);
     }
 
-    assert.equal(parsed.settingsSummary.autoUpdate.repository, 'jlxzl/TianGong');
+    assert.equal(parsed.settingsSummary.autoUpdate.repository, FORK_REPOSITORY);
     assert.ok(diskText.includes(safeHttpsUrl), '无凭据 https URL 不得被误伤');
     assert.ok(diskText.includes('<LOCAL_PATH>'));
     assert.ok(diskText.includes('<REDACTED_SECRET>'));

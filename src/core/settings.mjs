@@ -23,17 +23,25 @@ import {
 import { PROJECT_PROFILES } from './evolution-contract.mjs';
 import { requireCredentialFree } from './checked-json.mjs';
 import { assertManagedFile, readManagedRecord, unsafeMemoryPath } from './tiangong-home.mjs';
+import {
+  FORK_ORIGIN,
+  FORK_REPOSITORY,
+  FORK_SCHEMA_VERSION,
+  isBlockedUpstreamRepo
+} from './fork-meta.mjs';
 
 export const SCHEMA_VERSION = 7;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   schemaVersion: SCHEMA_VERSION,
+  forkOrigin: FORK_ORIGIN,
+  forkSchemaVersion: FORK_SCHEMA_VERSION,
   enabled: true,
   autoUpdate: {
     autoCheckOnStart: true,
-    autoInstallOnIdle: true,
+    autoInstallOnIdle: false,
     checkIntervalHours: 6,
-    repository: 'jlxzl/TianGong'
+    repository: FORK_REPOSITORY
   },
   modules: {
     quotaGuard: {
@@ -183,6 +191,28 @@ export const DEFAULT_SETTINGS = Object.freeze({
         enabled: true,
         indexClaudeHistory: false
       }
+    },
+    catRideDragon: {
+      schemaVersion: 1,
+      enabled: false,
+      autoInjectEnabled: false,
+      stopGuardEnabled: true,
+      adapter: 'codex-exec',
+      codexPath: 'codex',
+      defaultModel: '',
+      defaultReasoningEffort: '',
+      proxyMode: 'inherit_system',
+      defaultSandbox: 'workspace-write',
+      defaultWorkspaceMode: 'in-place',
+      disableCodexMcp: true,
+      autoDeleteThreadOnClose: false,
+      extraDenyReadGlobs: [],
+      timeoutSec: 900,
+      maxRounds: 3,
+      maxDiffFiles: 25,
+      maxDiffLines: 1500,
+      runHygieneAudit: true,
+      syncBlueprint: false
     }
   }
 });
@@ -204,6 +234,14 @@ const VALID_AUTO_OVERVIEW_STEPS = new Set(AUTO_OVERVIEW_STEPS_OPTIONS);
 const VALID_DELTA_BASES = new Set(DELTA_BASE_MODES);
 const VALID_TOOL_SORTS = new Set(TOOL_SORT_MODES);
 const VALID_FILE_SORTS = new Set(FILE_SORT_MODES);
+const VALID_DRAGON_ADAPTERS = new Set(['codex-exec']);
+const VALID_DRAGON_REASONING_EFFORTS = new Set(['', 'low', 'medium', 'high', 'xhigh']);
+const VALID_DRAGON_PROXY_MODES = new Set(['inherit_system', 'none']);
+const VALID_DRAGON_SANDBOXES = new Set(['workspace-write', 'read-only']);
+const VALID_DRAGON_WORKSPACE_MODES = new Set(['in-place', 'patch-only']);
+const MAX_DRAGON_DENY_GLOBS = 64;
+const MAX_DRAGON_DENY_GLOB_LEN = 256;
+const DRAGON_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const MODAL_SHORTCUT_MOD_MAP = {
   ctrl: 'Ctrl',
   alt: 'Alt',
@@ -302,6 +340,34 @@ function sanitizeRoleModel(val, fallback, catalogOpts) {
   return isValidCatalogModelId(normalized, catalogOpts) ? normalized : fallback;
 }
 
+function sanitizeDragonText(val, fallback, { allowEmpty = false, maxLen = 256 } = {}) {
+  if (typeof val !== 'string') return fallback;
+  const clean = val.trim();
+  if (!clean) return allowEmpty ? '' : fallback;
+  if (clean.length > maxLen || DRAGON_CONTROL_CHAR_RE.test(clean) || unsafeMemoryPath(clean)) {
+    return fallback;
+  }
+  return clean;
+}
+
+function sanitizeDragonDenyGlobs(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!clean || clean.length > MAX_DRAGON_DENY_GLOB_LEN || DRAGON_CONTROL_CHAR_RE.test(clean) || unsafeMemoryPath(clean)) {
+      continue;
+    }
+    if (seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= MAX_DRAGON_DENY_GLOBS) break;
+  }
+  return out;
+}
+
 /**
  * 将任意输入对象与默认值深度合并并做完整范围/合法性消毒
  */
@@ -321,10 +387,17 @@ export function sanitizeSettings(raw, opts = {}) {
   const ins = isPlainObject(merged.modules?.insights) ? merged.modules.insights : dins;
   const rem = isPlainObject(ins.reminders) ? ins.reminders : dins.reminders;
   const searchCfg = isPlainObject(ins.search) ? ins.search : dins.search;
+  const dcrd = defaults.modules.catRideDragon;
+  const crd = isPlainObject(merged.modules?.catRideDragon) ? merged.modules.catRideDragon : dcrd;
   const au = isPlainObject(merged.autoUpdate) ? merged.autoUpdate : defaults.autoUpdate;
-  const repoSlug = typeof au.repository === 'string' && REPO_SLUG_REGEX.test(au.repository.trim()) && !unsafeMemoryPath(au.repository)
-    ? au.repository.trim()
+  const rawRepo = typeof au.repository === 'string' ? au.repository.trim() : '';
+  const blockedUpstreamRepo = isBlockedUpstreamRepo(rawRepo);
+  const repoSlug = (!blockedUpstreamRepo && rawRepo && REPO_SLUG_REGEX.test(rawRepo) && !unsafeMemoryPath(rawRepo))
+    ? rawRepo
     : defaults.autoUpdate.repository;
+  const autoInstallOnIdle = blockedUpstreamRepo
+    ? false
+    : toBool(au.autoInstallOnIdle, defaults.autoUpdate.autoInstallOnIdle);
 
   const q = isPlainObject(qg.quota) ? qg.quota : dqg.quota;
   const cp = isPlainObject(qg.cacheProtection) ? qg.cacheProtection : dqg.cacheProtection;
@@ -403,10 +476,12 @@ export function sanitizeSettings(raw, opts = {}) {
 
   return {
     schemaVersion: SCHEMA_VERSION,
+    forkOrigin: FORK_ORIGIN,
+    forkSchemaVersion: FORK_SCHEMA_VERSION,
     enabled: toBool(merged.enabled, defaults.enabled),
     autoUpdate: {
       autoCheckOnStart: toBool(au.autoCheckOnStart, defaults.autoUpdate.autoCheckOnStart),
-      autoInstallOnIdle: toBool(au.autoInstallOnIdle, defaults.autoUpdate.autoInstallOnIdle),
+      autoInstallOnIdle,
       checkIntervalHours: clampNumber(au.checkIntervalHours, defaults.autoUpdate.checkIntervalHours, 1, 168, true),
       repository: repoSlug
     },
@@ -596,6 +671,35 @@ export function sanitizeSettings(raw, opts = {}) {
           enabled: toBool(searchCfg.enabled, dins.search.enabled),
           indexClaudeHistory: toBool(searchCfg.indexClaudeHistory, dins.search.indexClaudeHistory)
         }
+      },
+      catRideDragon: {
+        schemaVersion: clampNumber(crd.schemaVersion, dcrd.schemaVersion, 1, 100, true),
+        enabled: toBool(crd.enabled, dcrd.enabled),
+        autoInjectEnabled: toBool(crd.autoInjectEnabled, dcrd.autoInjectEnabled),
+        stopGuardEnabled: toBool(crd.stopGuardEnabled, dcrd.stopGuardEnabled),
+        adapter: VALID_DRAGON_ADAPTERS.has(crd.adapter) ? crd.adapter : dcrd.adapter,
+        codexPath: sanitizeDragonText(crd.codexPath, dcrd.codexPath, { allowEmpty: false, maxLen: 512 }),
+        defaultModel: sanitizeDragonText(crd.defaultModel, dcrd.defaultModel, { allowEmpty: true, maxLen: 128 }),
+        defaultReasoningEffort: (() => {
+          const effort = typeof crd.defaultReasoningEffort === 'string'
+            ? crd.defaultReasoningEffort.trim().toLowerCase()
+            : '';
+          return VALID_DRAGON_REASONING_EFFORTS.has(effort) ? effort : dcrd.defaultReasoningEffort;
+        })(),
+        proxyMode: VALID_DRAGON_PROXY_MODES.has(crd.proxyMode) ? crd.proxyMode : dcrd.proxyMode,
+        defaultSandbox: VALID_DRAGON_SANDBOXES.has(crd.defaultSandbox) ? crd.defaultSandbox : dcrd.defaultSandbox,
+        defaultWorkspaceMode: VALID_DRAGON_WORKSPACE_MODES.has(crd.defaultWorkspaceMode)
+          ? crd.defaultWorkspaceMode
+          : dcrd.defaultWorkspaceMode,
+        disableCodexMcp: toBool(crd.disableCodexMcp, dcrd.disableCodexMcp),
+        autoDeleteThreadOnClose: toBool(crd.autoDeleteThreadOnClose, dcrd.autoDeleteThreadOnClose),
+        extraDenyReadGlobs: sanitizeDragonDenyGlobs(crd.extraDenyReadGlobs),
+        timeoutSec: clampNumber(crd.timeoutSec, dcrd.timeoutSec, 60, 3600, true),
+        maxRounds: clampNumber(crd.maxRounds, dcrd.maxRounds, 1, 5, true),
+        maxDiffFiles: clampNumber(crd.maxDiffFiles, dcrd.maxDiffFiles, 1, 200, true),
+        maxDiffLines: clampNumber(crd.maxDiffLines, dcrd.maxDiffLines, 50, 20000, true),
+        runHygieneAudit: toBool(crd.runHygieneAudit, dcrd.runHygieneAudit),
+        syncBlueprint: toBool(crd.syncBlueprint, dcrd.syncBlueprint)
       }
     }
   };

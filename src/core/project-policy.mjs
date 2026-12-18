@@ -11,6 +11,7 @@ import {
 } from './atomic-fs.mjs';
 import { appendEvent } from './events.mjs';
 import {
+  CAT_DRAGON_HARD_DENIED_KEYS,
   MAX_REPO_POLICY_BYTES,
   MAX_STACK_TAG_LEN,
   MAX_STACK_TAGS,
@@ -18,7 +19,12 @@ import {
   POLICY_HARD_DENIED_PREFIXES,
   PROJECT_PROFILES,
   REPO_POLICY_ALLOWED_KEYS,
-  REPO_POLICY_TIGHTEN_MIN_KEYS
+  REPO_POLICY_BOOL_TRUE_ONLY_KEYS,
+  REPO_POLICY_ENUM_ORDER_MAP,
+  REPO_POLICY_TIGHTEN_MAX_BOUNDS,
+  REPO_POLICY_TIGHTEN_MAX_KEYS,
+  REPO_POLICY_TIGHTEN_MIN_KEYS,
+  REPO_POLICY_UNION_ARRAY_KEYS
 } from './evolution-contract.mjs';
 import {
   DEFAULT_SETTINGS,
@@ -62,6 +68,20 @@ export const PROFILE_DIFFS = Object.freeze({
 const VALID_PROFILES_SET = new Set(PROJECT_PROFILES);
 const REPO_ALLOWED_KEY_SET = new Set(REPO_POLICY_ALLOWED_KEYS);
 const REPO_TIGHTEN_MIN_SET = new Set(REPO_POLICY_TIGHTEN_MIN_KEYS);
+const REPO_TIGHTEN_MAX_SET = new Set(REPO_POLICY_TIGHTEN_MAX_KEYS);
+const REPO_BOOL_TRUE_ONLY_SET = new Set(REPO_POLICY_BOOL_TRUE_ONLY_KEYS);
+const REPO_ENUM_ORDER_KEYS = Object.keys(REPO_POLICY_ENUM_ORDER_MAP);
+const REPO_ENUM_ORDER_SET = new Set(REPO_ENUM_ORDER_KEYS);
+const REPO_UNION_ARRAY_SET = new Set(REPO_POLICY_UNION_ARRAY_KEYS);
+const CAT_DRAGON_REPO_ALLOWED_KEYS = Object.freeze([
+  ...REPO_POLICY_TIGHTEN_MAX_KEYS,
+  ...REPO_POLICY_BOOL_TRUE_ONLY_KEYS,
+  ...REPO_ENUM_ORDER_KEYS,
+  ...REPO_POLICY_UNION_ARRAY_KEYS
+]);
+const CAT_DRAGON_REPO_ALLOWED_KEY_SET = new Set(CAT_DRAGON_REPO_ALLOWED_KEYS);
+const CAT_DRAGON_HARD_DENIED_KEY_SET = new Set(CAT_DRAGON_HARD_DENIED_KEYS);
+const PRIVATE_CAT_DRAGON_HARD_DENIED_KEY_SET = new Set(['catRideDragon.schemaVersion']);
 const REPO_HARD_DENIED_KEY_SET = new Set(POLICY_HARD_DENIED_KEYS);
 const REPO_HARD_DENIED_PREFIX_LIST = [...POLICY_HARD_DENIED_PREFIXES];
 // 本机私有 overlay 允许调节 evolution.* 运行期开关，仍硬拒绝安全围栏、防切 3P、缓存保护、卫生硬伤、主总开关与自动更新
@@ -140,7 +160,12 @@ function buildSettingsKeyRegistry() {
 
   const walk = (node, pathParts) => {
     if (!isPlainObject(node)) {
-      if (pathParts.length === 1 && pathParts[0] === 'schemaVersion') return;
+      if (
+        pathParts.length === 1 &&
+        (pathParts[0] === 'schemaVersion' || pathParts[0] === 'forkOrigin' || pathParts[0] === 'forkSchemaVersion')
+      ) {
+        return;
+      }
       let shortKey = pathParts.join('.');
       const extras = [];
       if (pathParts[0] === 'modules' && pathParts[1] === 'quotaGuard' && pathParts.length > 3) {
@@ -272,6 +297,13 @@ export function isHardDeniedPolicyKey(rawKey, { scope = 'repo' } = {}) {
   ) {
     return true;
   }
+  if (scope === 'private') {
+    if (PRIVATE_CAT_DRAGON_HARD_DENIED_KEY_SET.has(raw) || PRIVATE_CAT_DRAGON_HARD_DENIED_KEY_SET.has(canon)) {
+      return true;
+    }
+  } else if (CAT_DRAGON_HARD_DENIED_KEY_SET.has(raw) || CAT_DRAGON_HARD_DENIED_KEY_SET.has(canon)) {
+    return true;
+  }
   const prefixes = scope === 'private' ? PRIVATE_HARD_DENIED_PREFIX_LIST : REPO_HARD_DENIED_PREFIX_LIST;
   for (const prefix of prefixes) {
     const bareGroup = prefix.slice(0, -1);
@@ -280,6 +312,20 @@ export function isHardDeniedPolicyKey(rawKey, { scope = 'repo' } = {}) {
     }
   }
   return false;
+}
+
+function sanitizePolicyGlobs(rawList) {
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!clean || clean.length > 256 || /[\x00-\x1f\x7f]/.test(clean) || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 64) break;
+  }
+  return out;
 }
 
 function sanitizeStackTags(rawTags) {
@@ -543,6 +589,69 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
           continue;
         }
 
+        if (CAT_DRAGON_REPO_ALLOWED_KEY_SET.has(canonKey)) {
+          if (REPO_TIGHTEN_MAX_SET.has(canonKey)) {
+            if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+              overrides[canonKey] = Math.trunc(rawVal);
+            } else {
+              if (!ignoredKeys.includes(canonKey)) ignoredKeys.push(canonKey);
+              emitPolicyEvent('policy_ignored_key', {
+                action: 'ignore',
+                target: canonKey,
+                reason: `仓库配置白名单上限整数键 ${canonKey} 类型非法，已忽略`,
+                dataDir,
+                now,
+                emitEvents
+              });
+            }
+          } else if (REPO_BOOL_TRUE_ONLY_SET.has(canonKey)) {
+            if (typeof rawVal === 'boolean') {
+              overrides[canonKey] = rawVal;
+            } else {
+              if (!ignoredKeys.includes(canonKey)) ignoredKeys.push(canonKey);
+              emitPolicyEvent('policy_ignored_key', {
+                action: 'ignore',
+                target: canonKey,
+                reason: `仓库配置白名单单向布尔键 ${canonKey} 类型非法，已忽略`,
+                dataDir,
+                now,
+                emitEvents
+              });
+            }
+          } else if (REPO_ENUM_ORDER_SET.has(canonKey)) {
+            const allowedOrder = REPO_POLICY_ENUM_ORDER_MAP[canonKey];
+            const cleanEnum = typeof rawVal === 'string' ? rawVal.trim() : '';
+            if (cleanEnum && allowedOrder.includes(cleanEnum)) {
+              overrides[canonKey] = cleanEnum;
+            } else {
+              if (!ignoredKeys.includes(canonKey)) ignoredKeys.push(canonKey);
+              emitPolicyEvent('policy_ignored_key', {
+                action: 'ignore',
+                target: canonKey,
+                reason: `仓库配置白名单枚举键 ${canonKey} 取值非法，已忽略`,
+                dataDir,
+                now,
+                emitEvents
+              });
+            }
+          } else if (REPO_UNION_ARRAY_SET.has(canonKey)) {
+            if (Array.isArray(rawVal)) {
+              overrides[canonKey] = sanitizePolicyGlobs(rawVal);
+            } else {
+              if (!ignoredKeys.includes(canonKey)) ignoredKeys.push(canonKey);
+              emitPolicyEvent('policy_ignored_key', {
+                action: 'ignore',
+                target: canonKey,
+                reason: `仓库配置白名单数组键 ${canonKey} 类型非法，已忽略`,
+                dataDir,
+                now,
+                emitEvents
+              });
+            }
+          }
+          continue;
+        }
+
         if (isHardDeniedPolicyKey(rawKey, { scope: 'repo' })) {
           if (!deniedKeys.includes(canonKey)) deniedKeys.push(canonKey);
           emitPolicyEvent('policy_denied_key', {
@@ -731,6 +840,95 @@ export function getEffectivePolicyMeta(effectiveSettings) {
   return policyMetaMap.get(effectiveSettings) || effectiveSettings[EFFECTIVE_POLICY_META_SYMBOL] || null;
 }
 
+function applyRepoTightenMax(effective, key, repoVal, baseVal, curVal, sources, relaxedKeys, eventOpts) {
+  const bounds = REPO_POLICY_TIGHTEN_MAX_BOUNDS[key];
+  const candidate = Math.min(bounds.max, Math.max(bounds.min, Math.trunc(repoVal)));
+  const clampedBase = typeof baseVal === 'number'
+    ? Math.min(bounds.max, Math.max(bounds.min, Math.trunc(baseVal)))
+    : undefined;
+  const clampedCur = typeof curVal === 'number'
+    ? Math.min(bounds.max, Math.max(bounds.min, Math.trunc(curVal)))
+    : undefined;
+  if (
+    typeof baseVal === 'number' &&
+    typeof curVal === 'number' &&
+    repoVal <= baseVal &&
+    repoVal <= curVal &&
+    candidate <= clampedBase &&
+    candidate <= clampedCur
+  ) {
+    setSettingByKey(effective, key, candidate);
+    sources[key] = 'repo';
+  } else {
+    if (typeof baseVal === 'number') {
+      setSettingByKey(effective, key, baseVal);
+    }
+    sources[key] = 'global';
+    relaxedKeys.push(key);
+    emitPolicyEvent('policy_relax_denied', {
+      ...eventOpts,
+      action: 'deny',
+      target: key,
+      reason: `仓库配置尝试放宽 ${key}（请求 ${repoVal} > 全局/当前 ${Math.min(Number(baseVal || 0), Number(curVal || 0))}），已保留严格值`
+    });
+  }
+}
+
+function applyRepoBoolTrueOnly(effective, key, repoVal, baseVal, curVal, sources, relaxedKeys, eventOpts) {
+  if (repoVal === true) {
+    setSettingByKey(effective, key, true);
+    sources[key] = 'repo';
+  } else if (baseVal === true || curVal === true) {
+    setSettingByKey(effective, key, true);
+    sources[key] = 'global';
+    relaxedKeys.push(key);
+    emitPolicyEvent('policy_relax_denied', {
+      ...eventOpts,
+      action: 'deny',
+      target: key,
+      reason: `仓库配置尝试关闭布尔约束 ${key}，已保留严格值 true`
+    });
+  } else {
+    sources[key] = 'global';
+  }
+}
+
+function applyRepoEnumOrder(effective, key, repoVal, baseVal, curVal, sources, relaxedKeys, eventOpts) {
+  const order = REPO_POLICY_ENUM_ORDER_MAP[key];
+  const repoIdx = order.indexOf(repoVal);
+  const baseIdx = order.indexOf(baseVal);
+  const curIdx = order.indexOf(curVal);
+  const strictestIdx = Math.max(baseIdx, curIdx);
+  if (repoIdx >= 0 && strictestIdx >= 0 && repoIdx >= strictestIdx) {
+    setSettingByKey(effective, key, repoVal);
+    sources[key] = 'repo';
+  } else {
+    const keepVal = strictestIdx >= 0 ? order[strictestIdx] : baseVal;
+    if (keepVal !== undefined) {
+      setSettingByKey(effective, key, keepVal);
+    }
+    sources[key] = 'global';
+    relaxedKeys.push(key);
+    emitPolicyEvent('policy_relax_denied', {
+      ...eventOpts,
+      action: 'deny',
+      target: key,
+      reason: `仓库配置尝试放宽枚举约束 ${key}（请求 ${String(repoVal)}，严格值 ${String(keepVal)}），已保留严格值`
+    });
+  }
+}
+
+function applyRepoUnionArray(effective, key, repoVal, baseVal, curVal, sources) {
+  const baseArr = Array.isArray(baseVal) ? baseVal : [];
+  const curArr = Array.isArray(curVal) ? curVal : [];
+  const repoArr = Array.isArray(repoVal) ? repoVal : [];
+  const merged = sanitizePolicyGlobs([...baseArr, ...curArr, ...repoArr]);
+  setSettingByKey(effective, key, merged);
+  const baseSet = new Set(sanitizePolicyGlobs(baseArr));
+  const addedFromRepo = merged.some((item) => !baseSet.has(item));
+  sources[key] = addedFromRepo ? 'repo' : 'global';
+}
+
 /**
  * 执行 B4 四层合并算法并返回完整诊断视图（含最终生效设置、画像、来源映射与拒绝列表）
  */
@@ -833,6 +1031,27 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot, { dataDir, n
         sources[key] = 'repo';
       }
     }
+
+    const eventOpts = { dataDir, now, emitEvents };
+    for (const key of CAT_DRAGON_REPO_ALLOWED_KEYS) {
+      if (!Object.prototype.hasOwnProperty.call(repoConfig.overrides, key)) continue;
+      const repoVal = repoConfig.overrides[key];
+      const defVal = getSettingByKey(DEFAULT_SETTINGS, key);
+      const rawGlobal = getSettingByKey(safeBase, key);
+      const rawCurrent = getSettingByKey(effective, key);
+      const baseVal = rawGlobal !== undefined ? rawGlobal : defVal;
+      const curVal = rawCurrent !== undefined ? rawCurrent : defVal;
+
+      if (REPO_TIGHTEN_MAX_SET.has(key)) {
+        applyRepoTightenMax(effective, key, repoVal, baseVal, curVal, sources, relaxedKeys, eventOpts);
+      } else if (REPO_BOOL_TRUE_ONLY_SET.has(key)) {
+        applyRepoBoolTrueOnly(effective, key, repoVal, baseVal, curVal, sources, relaxedKeys, eventOpts);
+      } else if (REPO_ENUM_ORDER_SET.has(key)) {
+        applyRepoEnumOrder(effective, key, repoVal, baseVal, curVal, sources, relaxedKeys, eventOpts);
+      } else if (REPO_UNION_ARRAY_SET.has(key)) {
+        applyRepoUnionArray(effective, key, repoVal, baseVal, curVal, sources);
+      }
+    }
   }
 
   // 第 1 层：本机私有 overlay（最后应用，除硬拒绝键外直接覆盖）
@@ -902,12 +1121,23 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot, { dataDir, n
         sources[key] = prePrivateSources[key];
       }
     }
-    // 若 sanitize 夹紧了第 2 层整数，确保仍不低于全局阈值
+    // 若 sanitize 夹紧了第 2 层整数，确保仍不低于全局阈值（tightenMin）且不高于全局阈值（tightenMax）
     for (const key of REPO_TIGHTEN_MIN_SET) {
       if (sources[key] === 'repo') {
         const gVal = getSettingByKey(safeBase, key);
         const sVal = getSettingByKey(effective, key);
         if (typeof gVal === 'number' && typeof sVal === 'number' && sVal < gVal) {
+          setSettingByKey(effective, key, gVal);
+          sources[key] = 'global';
+        }
+      }
+    }
+    for (const key of REPO_TIGHTEN_MAX_SET) {
+      if (sources[key] === 'repo') {
+        const rawGlobal = getSettingByKey(safeBase, key);
+        const gVal = rawGlobal !== undefined ? rawGlobal : getSettingByKey(DEFAULT_SETTINGS, key);
+        const sVal = getSettingByKey(effective, key);
+        if (typeof gVal === 'number' && typeof sVal === 'number' && sVal > gVal) {
           setSettingByKey(effective, key, gVal);
           sources[key] = 'global';
         }
