@@ -29,6 +29,10 @@ test('全量自动纳入所有测试且每个文件只执行一次，计时独�
   assert.equal(waves.length, 2);
   assert.deepEqual(waves[0], [groups[0]]);
   assert.deepEqual(waves[1][0], ['test/dev-servers-topo.test.mjs']);
+  assert.deepEqual(waves[1][1], ['test/sidecar-bridge.test.mjs']);
+  assert.deepEqual(executionWaves(waves[1][1]), [waves[1][1]]);
+  assert.deepEqual(executionWaves([...waves[1][1], ...waves[1][0]]), waves[1].slice(0, 2));
+  assert.deepEqual(executionWaves([]), []);
   assert.deepEqual(waves.flat(2).sort(), expected);
   assert.deepEqual(executionWaves(waves[1][0]), [waves[1][0]]);
   assert.deepEqual(groups.flat().sort(), expected);

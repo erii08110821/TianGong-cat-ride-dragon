@@ -279,7 +279,8 @@ test('G2 verification: failed main checks cannot approve, CLI retry never rewrit
 });
 
 test('G2 receipts: missing or failed executor commands cannot be replaced by verified text', async t => {
-  for (const commands of [[], [execution('node --help')], [execution(), execution(command, 2)]]) {
+  for (const commands of [[], [execution('node --help')], [execution(), execution(command, 2)],
+    [execution(), execution(`pwsh -Command '${command}'`, 2)]]) {
     const f = setup(t, undefined, commands);
     assert.equal((await f.start()).exitCode, 3);
     await f.review();

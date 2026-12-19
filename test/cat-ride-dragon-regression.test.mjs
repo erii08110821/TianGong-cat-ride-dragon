@@ -125,6 +125,16 @@ test('G6 release: reject version drift, lockfile changes, extra MCP tools and up
   }
 });
 
+test('G7 entry: reject missing opt-in, missing model and offline test processes before touching reports', () => {
+  const run = (...args) => runVerification(process.execPath, ['--import', './test/helpers/isolate-tiangong-home.mjs',
+    'test/helpers/m2-acceptance-runner.mjs', '--gate', 'codex-e2e', ...args]);
+  for (const flags of [['--model', 'fixture'], ['--allow-real'], ['--allow-real', '--model', 'fixture']]) {
+    const result = run(...flags);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+  }
+});
+
 test('G7 commands: only a standalone verification command matches a shell receipt', () => {
   const cmd = 'node verify.mjs';
   const pwsh = '<USER_HOME>\\\\.cache\\\\codex-runtimes\\\\codex-primary-runtime\\\\dependencies\\\\native\\\\powershell\\\\pwsh.exe';
@@ -203,23 +213,84 @@ test('G7 cleanup: reject unowned resume and pending deletion, never delete ephem
 test('G7 evidence: require exactly eight ordered cases from one clean round and candidate', () => {
   const revision = { head: '1'.repeat(40), tree: '2'.repeat(40), version: '0.2.0' };
   const round = 'a'.repeat(32), version = 'codex-cli fixture';
-  const good = { revision, round, version, gate: 'codex-e2e', executor: 'official-cli', host: 'simulated',
+  function sample(id, names, steps, checks = [0]) {
+    const linked = id.startsWith('R6-');
+    const modes = id === 'R6-4' ? ['exec', 'exec'] : ['R6-2', 'T1'].includes(id) ? ['exec', 'resume'] : ['exec'];
+    const results = {
+      dispatch: ['dispatch', 0, 'IN_REVIEW'], draft: ['dispatch', 3, 'IN_REVIEW'], patch: ['dispatch', 0, 'PATCH_READY'],
+      scope: ['dispatch', 3, 'SCOPE_VIOLATION'], revert: ['rollback', 0, 'SCOPE_REVERTED'],
+      audit: ['audit', 0, 'IN_REVIEW'], resume: ['resume', 0, 'IN_REVIEW'], apply: ['apply', 0, 'APPLIED', [0]],
+      approve: ['approve', 0, 'APPROVED'], rollback: ['rollback', 0, 'ROLLED_BACK'],
+      conflict: ['apply', 4, undefined, undefined, 'worktree_dirty_inputs'],
+      failure: ['apply', 1, 'APPLIED', [7], 'verification_failed'],
+      denied: ['approve', 4, undefined, undefined, 'verification_failed'],
+      preserve: ['rollback', 4, undefined, undefined, 'worktree_rollback_conflict'],
+      stale: ['dispatch', 4, undefined, undefined, 'DRAGON_STALE_ATTEMPT'],
+      bound: ['dispatch', 4, undefined, undefined, 'DRAGON_ALREADY_BOUND'],
+    };
+    const operations = steps.split(' ').map(key => {
+      const [operation, exitCode, state, verify, reason] = results[key];
+      return { operation, exitCode, state, verify, reason };
+    });
+    const labels = ['cli-login', 'isolated-before-trust', ...(linked ? ['detached-fixture'] : []),
+      'trusted-only-fixture', ...names.split(' '), ...checks.map(() => 'independent-verification'), 'owned-turns'];
+    if (linked || id === 'T3') labels.push(...operations.map(() => linked ? 'seed-unchanged' : 'cli-exit'));
+    const automatic = id === 'R6-3' ? 0 : 1;
+    const explicit = id === 'R6-4' ? 1 : 0;
+    return { version, status: 'passed', operations, assertions: labels.map(id => ({ id, status: 'passed' })),
+      checks: checks.map(exitCode => ({ expected: exitCode, exitCode })),
+      turns: modes.map(mode => ({ mode, owned: true, completed: true, timedOut: false, cancelled: false, exitCode: 0 })),
+      review: { files: id === 'T3' ? 1 : 2, round: modes.length, digest: 'b'.repeat(64), patchSha256: 'a'.repeat(64) },
+      cleanup: { detachedRemoved: linked, seedUnchanged: linked, started: 1 + explicit, ephemeral: 1 - automatic,
+        automatic, explicit, pending: 0, unknown: false, children: 0, locks: 0, worktrees: 0, removed: true,
+        outcomes: Array.from({ length: automatic + explicit }, (_, i) => ({ automatic: i === 0, exitCode: 0 })) } };
+  }
+  const samples = [
+    [sample('R6-1', 'in-review audit approved', 'dispatch audit approve')],
+    [sample('R6-2', 'defect same-thread approved', 'draft resume approve', [1, 0])],
+    [sample('R6-3', 'read-only patch-verified approved', 'patch apply approve')],
+    [sample('R6-4', 'scope-violation restored fresh-thread preserved approved', 'scope revert resume approve')],
+    [sample('R6-5', 'pending both-blocked one-time-bypass both-cleared', 'dispatch approve')],
+    [sample('T1', 'outside-and-index source-not-written draft-in-checkout outside-and-index source-not-written ' +
+      'thread-and-checkout-reused review-net-changes diff-verified outside-and-index source-not-written ' +
+      'source-verified outside-and-index approved outside-and-index', 'draft resume audit apply approve')],
+    [sample('T2', 'candidate review-net-changes diff-verified atomic-conflict discard-checkout',
+      'dispatch audit conflict rollback', []),
+    sample('T2', 'candidate review-net-changes diff-verified failed-source-check approval-denied preserve-second-edit full-rollback',
+      'dispatch audit failure denied preserve rollback', [])],
+    [sample('T3', 'plan-approved unauthorized reserved confirmed unique-binding review-net-changes diff-verified writeback ' +
+      'handed-back pending-review planner-required accepted independent-review', 'stale dispatch bound audit apply approve')],
+  ];
+  const good = { revision, round, version, g6Sha256: 'f'.repeat(64), gate: 'codex-e2e', executor: 'official-cli', host: 'simulated',
     startedAt: 0, completedAt: 10, cases: ids.map((id, i) => ({
-      id, round, revision, status: 'passed', startedAt: i, completedAt: i + 1,
-      samples: Array.from({ length: id === 'T2' ? 2 : 1 }, () => ({
-        version, status: 'passed', assertions: [{ status: 'passed' }], operations: [{ exitCode: 0 }], checks: [],
-        turns: Array.from({ length: [1, 3, 5].includes(i) ? 2 : 1 }, () => ({ owned: true, completed: true, exitCode: 0 })),
-        review: { patchSha256: 'a'.repeat(64) },
-        cleanup: { detachedRemoved: i < 5, seedUnchanged: i < 5, started: i === 3 ? 2 : 1, ephemeral: i === 2 ? 1 : 0, automatic: i === 2 ? 0 : 1,
-          explicit: i === 3 ? 1 : 0, pending: 0, unknown: false, children: 0, locks: 0, worktrees: 0, removed: true },
-      })),
+      id, round, revision, status: 'passed', startedAt: i, completedAt: i + 1, samples: samples[i],
     })) };
   assert.ok(verifyRound(good, revision));
+  assert.throws(() => verifyRound({ ...good, g6Sha256: '' }, revision));
+  for (const [i, group] of samples.entries()) {
+    for (const j of group.keys()) {
+      const report = structuredClone(good);
+      report.cases[i].samples[j].assertions.splice(4, 1);
+      assert.throws(() => verifyRound(report, revision));
+    }
+  }
   for (const mutate of [cases => cases.pop(), cases => { cases[1] = cases[0]; },
     cases => { cases[3].revision = { ...revision, head: 'other' }; }, cases => { cases[0].round = 'old'; },
     cases => { cases[6].samples.pop(); }, cases => { cases[0].samples[0].cleanup.removed = false; },
     cases => { cases[0].samples[0].cleanup.seedUnchanged = false; },
     cases => { cases[0].samples[0].cleanup.detachedRemoved = false; },
+    cases => { cases[0].samples[0].checks.pop(); },
+    cases => { cases[1].samples[0].turns[1].mode = 'exec'; },
+    cases => { cases[2].samples[0].operations[1].verify = [1]; },
+    cases => { cases[3].samples[0].cleanup.outcomes.pop(); },
+    cases => { cases[4].samples[0].cleanup.outcomes[0].exitCode = 1; },
+    cases => { cases[5].samples[0].review.digest = ''; },
+    cases => { cases[5].samples[0].operations.reverse(); },
+    cases => { cases[6].samples.reverse(); },
+    cases => { cases[6].samples[1].operations[2].verify = [0]; },
+    cases => { cases[6].samples[0].operations[2].reason = 'verification_failed'; },
+    cases => { cases[7].samples[0].operations.at(-1).exitCode = 4; },
+    cases => { cases[7].samples[0].assertions = cases[7].samples[0].assertions.filter(a => a.id !== 'independent-review'); },
     cases => { cases[1].samples[0].cleanup.pending = 1; }, cases => { cases[1].samples[0].turns.pop(); }]) {
     const report = structuredClone(good);
     mutate(report.cases);

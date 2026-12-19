@@ -63,7 +63,7 @@ function setup(t, options = {}) {
     calls.push(args.workspace);
     writeFileSync(join(args.workspace, 'src/code.txt'), 'reviewed\n');
     const result = success();
-    result.parsedEvents.commandExecutions = [{ command: cmd, status: 'completed', exitCode: 0 }];
+    result.parsedEvents.commandExecutions = options.commands || [{ command: cmd, status: 'completed', exitCode: 0 }];
     return result;
   };
   const deps = { codexHome, gitBin: 'git', getProcessStartTime: () => null, adapter: { exec, resume: exec },
@@ -101,8 +101,10 @@ function setup(t, options = {}) {
     review, apply, approve, rollback, accept, run };
 }
 
+const desktopCheck = String.raw`"<USER_HOME>\\.cache\\codex-runtimes\\codex-primary-runtime\\dependencies\\native\\powershell\\pwsh.exe" -Command '${cmd}'`;
+
 test('G3 delivery: approved v3 lease, CLI writeback, independent host acceptance and land', async t => {
-  const f = setup(t);
+  const f = setup(t, { commands: [{ command: desktopCheck, status: 'completed', exitCode: 0 }] });
   const grant = f.reserve();
   ok(grant);
   assert.deepEqual(f.current().runtime.activeResources.build.attemptId, grant.attemptId);

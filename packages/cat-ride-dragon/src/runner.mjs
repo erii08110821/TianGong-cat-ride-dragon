@@ -38,6 +38,8 @@ import {
   updateLockChildPid,
 } from './lock.mjs';
 import { applyUnifiedDiff, extractUnifiedDiff, validatePatchPaths } from './patch.mjs';
+import { latestCommandReceipts, receiptCommand } from './command-receipts.mjs';
+export { receiptCommand };
 import { buildCandidate } from './candidate.mjs';
 import { applyWriteback, checkApplied, rollbackWriteback, transactionPending } from './writeback.mjs';
 import {
@@ -510,26 +512,6 @@ function interruptedWrite(ctx, d, undo) {
   return { ok: false, exitCode: EXIT_CODES.WARNING, runId, state: state.state, reason: state.reason, ...undo };
 }
 
-// CLI JSONL may render the platform shell around a simple verification
-// command. Match the whole invocation, never a substring of a script.
-export function receiptCommand(command) {
-  const raw = String(command || '').trim();
-  const posix = raw.match(/^\/(?:usr\/)?bin\/(?:bash|sh|zsh) -l?c (['"])([a-z0-9_.\/-]+(?: [a-z0-9_.\/-]+)*)\1$/i);
-  if (posix) return posix[2];
-  // Windows exec JSONL doubles path separators. Only canonical shells are eligible,
-  // including the redacted PowerShell path shipped with the desktop runtime.
-  const ps = raw.match(/^(?:"([^"]+)"|([^"']+?)) (?:-NoProfile )?-Command (['"])([a-z0-9_.\/-]+(?: [a-z0-9_.\/-]+)*)\3$/i);
-  if (!ps) return raw;
-  const shell = (ps[1] || ps[2]).replaceAll('\\\\', '\\').toLowerCase();
-  const known = [
-    'pwsh', 'pwsh.exe', 'powershell', 'powershell.exe',
-    'c:\\program files\\powershell\\7\\pwsh.exe',
-    'c:\\windows\\system32\\windowspowershell\\v1.0\\powershell.exe',
-    '<user_home>\\.cache\\codex-runtimes\\codex-primary-runtime\\dependencies\\native\\powershell\\pwsh.exe',
-  ];
-  return known.includes(shell) ? ps[4] : raw;
-}
-
 function checkCheckoutReview(ctx, candidate, raw) {
   const { runId, contract, state, runDir, dailyReview } = ctx;
   const round = state.currentRound;
@@ -545,7 +527,7 @@ function checkCheckoutReview(ctx, candidate, raw) {
   requireCheck(receipt?.runId === runId && receipt.round === round && digest(receipt) === state.roundReceiptDigest
     && receipt.state === RUN_STATES.IN_REVIEW && receipt.status === 'completed' && receipt.processExitCode === 0
     && !receipt.scopeViolations.length && !receipt.commandReceiptDiscrepancy, 'worktree_incomplete_receipt');
-  const latest = new Map(receipt.commandReceipts.map(r => [receiptCommand(r.command), r]));
+  const latest = latestCommandReceipts(receipt.commandReceipts);
   requireCheck(contract.verifyCommands.length && contract.verifyCommands.every(cmd => {
     const result = latest.get(cmd.trim());
     return tokenizeSimpleCommand(cmd).ok && result?.ok && result.exitCode === 0 && result.status === 'completed';
@@ -1306,10 +1288,7 @@ async function executeRound({
   const nowIso = new Date(d.now()).toISOString();
 
   // Cross-check self-reported commands against JSONL real exit codes.
-  const latestByCmd = new Map();
-  for (const cr of commandReceipts) {
-    latestByCmd.set(receiptCommand(cr.command), cr);
-  }
+  const latestByCmd = latestCommandReceipts(commandReceipts);
   const latestFailed = [...latestByCmd.values()].some((cr) => !cr.ok);
   const missingVerification = checkout && contract.verifyCommands.some(cmd => !latestByCmd.has(applyRedact(d.redact, cmd).trim()));
   const claimedCommands = Array.isArray(lastMessageJson?.commandsRun) ? lastMessageJson.commandsRun : [];

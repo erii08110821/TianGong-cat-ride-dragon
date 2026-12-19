@@ -7,6 +7,7 @@ import { workspaceHash } from './workspace-key.mjs';
 import { getRunDir, readRoundReceipt, readRunContract, readRunState, readVerdict } from '../../packages/cat-ride-dragon/src/store.mjs';
 import { isSafeRunId, isPathInside, readJsonSafe } from '../../packages/cat-ride-dragon/src/path-utils.mjs';
 import { candidateId, readRegular, validateTarget } from '../../packages/cat-ride-dragon/src/candidate.mjs';
+import { latestCommandReceipts } from '../../packages/cat-ride-dragon/src/command-receipts.mjs';
 import { digest } from '../../packages/cat-ride-dragon/src/worktree.mjs';
 
 export function insist(condition, code = 'DRAGON_PROOF_REQUIRED') {
@@ -123,8 +124,9 @@ export function buildDragonProof(bp, slice, att, { dataDir, match }, replay = fa
     && review?.decision === 'approve' && review.candidateDigest === candidate && review.runId === runId && review.round === round
     && verification?.runId === runId && verification.round === round && verification.candidateDigest === candidate
     && digest(verification) === state.verificationDigest && verification.results.length === contract.verifyCommands.length);
+  const latest = latestCommandReceipts(receipt.commandReceipts);
   for (const [i, cmd] of contract.verifyCommands.entries()) {
-    const actual = receipt.commandReceipts.findLast(r => r.command.trim() === cmd.trim());
+    const actual = latest.get(cmd.trim());
     const result = verification.results[i];
     insist(actual?.ok && actual.exitCode === 0 && actual.status === 'completed'
       && result.command === cmd && result.ok && result.exitCode === 0);

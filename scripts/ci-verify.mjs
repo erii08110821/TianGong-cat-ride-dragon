@@ -1,9 +1,9 @@
 // Only structured, bounded results go to CI logs and artifacts.
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { npmCommand, runVerification, testSummary } from './lib/verification.mjs';
+import { fullTestSummary, npmCommand, runVerification, testSummary } from './lib/verification.mjs';
 
 const core = process.argv[2] === 'core';
 const report = { platform: process.platform, node: process.version, sha: process.env.GITHUB_SHA, steps: [] };
@@ -31,7 +31,8 @@ try {
       '--test', '--test-reporter=tap', 'test/cat-ride-dragon-core.test.mjs']], testSummary);
   } else {
     step('build', npmCommand('build'));
-    step('test', npmCommand('test'), testSummary);
+    const files = readdirSync('test').filter(name => name.endsWith('.test.mjs')).length;
+    step('test', npmCommand('test'), result => fullTestSummary(result, files));
     step('audit', [process.execPath, ['--import', './test/helpers/isolate-tiangong-home.mjs',
       'scripts/ci-audit.mjs', process.env.TG_BASE || '']], result => result.stdout ? JSON.parse(result.stdout) : {});
     step('distribution', [process.execPath, ['test/helpers/m2-acceptance-runner.mjs', '--gate', 'distribution']]);

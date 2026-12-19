@@ -13,7 +13,87 @@ import { releaseVersion, verifyDistribution } from '../../scripts/verify-distrib
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const out = join(root, 'coverage', 'm2-reports');
 export const ids = ['R6-1', 'R6-2', 'R6-3', 'R6-4', 'R6-5', 'T1', 'T2', 'T3'];
-const counts = [1, 2, 1, 2, 1, 2, 1, 1];
+// Keep the two T2 paths distinct. An exit code indicating refusal is meaningful
+// only for the intended operation and reason, in the expected order.
+const dispatch = ['dispatch', 0, 'IN_REVIEW'];
+const draft = ['dispatch', [0, 3], 'IN_REVIEW'];
+const audit = ['audit', 0, 'IN_REVIEW'];
+const resume = ['resume', 0, 'IN_REVIEW'];
+const apply = ['apply', 0, 'APPLIED', [0]];
+const approve = ['approve', 0, 'APPROVED'];
+const rollback = ['rollback', 0, 'ROLLED_BACK'];
+const refused = (op, reason) => [op, 4, undefined, undefined, reason];
+const requirements = {
+  'R6-1': { steps: [dispatch, audit, approve], assertions: ['in-review', 'audit', 'approved'] },
+  'R6-2': { steps: [draft, resume, approve], assertions: ['defect', 'same-thread', 'approved'],
+    checks: [1, 0], turns: ['exec', 'resume'] },
+  'R6-3': { steps: [['dispatch', 0, 'PATCH_READY'], apply, approve],
+    assertions: ['read-only', 'patch-verified', 'approved'] },
+  'R6-4': { steps: [['dispatch', 3, 'SCOPE_VIOLATION'], ['rollback', 0, 'SCOPE_REVERTED'], resume, approve],
+    assertions: ['scope-violation', 'restored', 'fresh-thread', 'preserved', 'approved'], turns: ['exec', 'exec'] },
+  'R6-5': { steps: [dispatch, approve], assertions: ['pending', 'both-blocked', 'one-time-bypass', 'both-cleared'] },
+  T1: { steps: [draft, resume, audit, apply, approve], turns: ['exec', 'resume'],
+    assertions: ['outside-and-index', 'source-not-written', 'draft-in-checkout', 'outside-and-index',
+      'source-not-written', 'thread-and-checkout-reused', 'review-net-changes', 'diff-verified', 'outside-and-index',
+      'source-not-written', 'source-verified', 'outside-and-index', 'approved', 'outside-and-index'] },
+  T2: [
+    { steps: [dispatch, audit, refused('apply', 'worktree_dirty_inputs'), rollback], checks: [],
+      assertions: ['candidate', 'review-net-changes', 'diff-verified', 'atomic-conflict', 'discard-checkout'] },
+    { steps: [dispatch, audit, ['apply', 1, 'APPLIED', [7], 'verification_failed'],
+      refused('approve', 'verification_failed'), refused('rollback', 'worktree_rollback_conflict'), rollback],
+      checks: [], assertions: ['candidate', 'review-net-changes', 'diff-verified', 'failed-source-check',
+        'approval-denied', 'preserve-second-edit', 'full-rollback'] },
+  ],
+  T3: { steps: [refused('dispatch', 'DRAGON_STALE_ATTEMPT'), dispatch, refused('dispatch', 'DRAGON_ALREADY_BOUND'),
+    audit, apply, approve], assertions: ['plan-approved', 'unauthorized', 'reserved', 'confirmed', 'unique-binding',
+    'review-net-changes', 'diff-verified', 'writeback', 'handed-back', 'pending-review', 'planner-required',
+    'accepted', 'independent-review'] },
+};
+
+function verifySample(id, index, s) {
+  const { steps, assertions, checks = [0], turns = ['exec'] } = id === 'T2' ? requirements.T2[index] : requirements[id];
+  const linked = id.startsWith('R6-');
+  const names = s.assertions.map(a => a.id);
+  const count = name => names.filter(n => n === name).length;
+  assert.ok(s.assertions.every(a => a.status === 'passed'));
+  assert.equal(count('independent-verification'), checks.length);
+  assert.equal(count('seed-unchanged'), linked ? steps.length : 0);
+  assert.equal(count('cli-exit'), id === 'T3' ? steps.length : 0);
+  assert.deepEqual(names.filter(n => !['independent-verification', 'seed-unchanged', 'cli-exit'].includes(n)),
+    ['cli-login', 'isolated-before-trust', ...(linked ? ['detached-fixture'] : []), 'trusted-only-fixture',
+      ...assertions, 'owned-turns']);
+  assert.equal(s.operations.length, steps.length);
+  for (const [i, [operation, code, state, verify, reason]] of steps.entries()) {
+    const actual = s.operations[i];
+    assert.equal(actual.operation, operation);
+    assert.ok(Array.isArray(code) ? code.includes(actual.exitCode) : actual.exitCode === code);
+    assert.equal(actual.state, state);
+    if (verify) assert.deepEqual(actual.verify, verify);
+    if (reason) assert.equal(actual.reason, reason);
+  }
+  assert.deepEqual(s.checks, checks.map(exitCode => ({ expected: exitCode, exitCode })));
+  assert.deepEqual(s.turns.map(t => t.mode), turns);
+  assert.ok(s.turns.every(t => !t.failure && t.exitCode === 0 && t.completed === true && t.owned === true &&
+    t.timedOut === false && t.cancelled === false));
+  const c = s.cleanup;
+  assert.ok(clean(c));
+  assert.equal(c.started, id === 'R6-4' ? 2 : 1);
+  assert.equal(c.ephemeral, id === 'R6-3' ? 1 : 0);
+  // An unsuccessful automatic attempt can be recovered by explicit cleanup.
+  assert.ok(c.outcomes.every(o => o.automatic === true || (o.automatic === false && o.exitCode === 0)));
+  assert.ok(c.outcomes.filter(o => o.automatic).length <= c.started - c.ephemeral);
+  for (const kind of ['automatic', 'explicit']) {
+    assert.equal(c[kind], c.outcomes.filter(o => o.automatic === (kind === 'automatic') && o.exitCode === 0).length);
+  }
+  if (linked) assert.ok(c.detachedRemoved === true && c.seedUnchanged === true);
+  else {
+    assert.equal(s.review.round, turns.length);
+    assert.equal(s.review.files, id === 'T3' ? 1 : 2);
+    assert.match(s.review.digest, /^[a-f0-9]{64}$/);
+    assert.match(s.review.patchSha256, /^[a-f0-9]{64}$/);
+  }
+}
+
 function candidate() {
   assert.equal(git(root, 'status', '--porcelain'), '', 'clean checkout required');
   return { head: git(root, 'rev-parse', 'HEAD'), tree: git(root, 'rev-parse', 'HEAD^{tree}'), version: releaseVersion() };
@@ -24,6 +104,7 @@ export function verifyRound(report, expected) {
   assert.deepEqual(revision, expected);
   assert.match(round, /^[a-f0-9]{32}$/);
   assert.equal(report.gate, 'codex-e2e');
+  assert.match(report.g6Sha256, /^[a-f0-9]{64}$/);
   assert.equal(report.executor, 'official-cli');
   assert.equal(report.host, 'simulated');
   assert.ok(!report.failure && report.version && report.cases.length === ids.length);
@@ -36,17 +117,9 @@ export function verifyRound(report, expected) {
     previous = c.completedAt;
     assert.equal(c.status, 'passed');
     assert.equal(c.samples.length, scenarios[i].length);
-    for (const s of c.samples) {
-      assert.ok(!s.failure && s.status === 'passed' && s.version === report.version && clean(s.cleanup));
-      assert.ok(s.assertions.length > 0 && s.assertions.every(a => a.status === 'passed'));
-      assert.ok(s.operations.length && s.operations.every(o => Number.isInteger(o.exitCode)));
-      assert.ok(s.turns.length === counts[i] && s.turns.every(t =>
-        t.exitCode === 0 && t.completed && t.owned && !t.timedOut && !t.cancelled));
-      assert.equal(s.cleanup.started, i === 3 ? 2 : 1);
-      assert.equal(s.cleanup.ephemeral, i === 2 ? 1 : 0);
-      assert.ok(s.checks.every(c => c.expected === c.exitCode));
-      if (i < 5) assert.ok(s.cleanup.detachedRemoved && s.cleanup.seedUnchanged);
-      if (i >= 5) assert.match(s.review.patchSha256, /^[a-f0-9]{64}$/);
+    for (const [index, s] of c.samples.entries()) {
+      assert.ok(!s.failure && s.status === 'passed' && s.version === report.version);
+      verifySample(c.id, index, s);
     }
   }
   return true;
@@ -100,6 +173,7 @@ export async function runReal({ legacy = false, model = '' } = {}) {
         report.version ||= sample.version;
         c.completedAt = Date.now();
         if (sample.status !== 'passed' || sample.version !== report.version) throw Error(stage);
+        if (!legacy) verifySample(c.id, c.samples.length - 1, sample);
       }
       assert.deepEqual(candidate(), revision);
       c.status = 'passed';

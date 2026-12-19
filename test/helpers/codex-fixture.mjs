@@ -130,7 +130,7 @@ function seedGuard(seed, ws) {
       String(st.ino), String(st.mtimeNs), git(seed, 'hash-object', '--no-filters', '.git/config'),
       sha256(readFileSync(join(seed, '.git', 'index'))),
       git(seed, 'worktree', 'list', '--porcelain'),
-      git(seed, '--no-optional-locks', 'status', '--porcelain', '--ignored', '-uall'),
+      git(seed, '--no-optional-locks', 'status', '--porcelain', '--ignored', '--untracked-files=normal'),
     ]));
   };
   const baseline = snapshot();

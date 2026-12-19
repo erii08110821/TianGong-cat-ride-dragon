@@ -3540,7 +3540,8 @@ test('sidecar main.mjs: CLI 持独占锁跳过归并与桥接且释放后恢复�
       `  cdpBridgeOptions: { portFile: ${JSON.stringify(missingPortFile)}, pollIntervalMs: 50, maybeActivateCdpFn: async () => ({ action: "skipped", patched: [] }) }`,
       '});',
       'await h.runEvolutionMaintenanceOnce();',
-      'await h.shutdown("child-clean-exit");'
+      'await h.shutdown("child-clean-exit");',
+      'console.log("sidecar-shutdown-complete");'
     ].join('\n');
 
     const childExitCode = await new Promise((resolveExit, rejectExit) => {
@@ -3550,18 +3551,31 @@ test('sidecar main.mjs: CLI 持独占锁跳过归并与桥接且释放后恢复�
       });
       let stderr = '';
       child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
-      const timer = setTimeout(() => {
+      let stopped = false;
+      let timeout;
+      const expire = () => {
+        timeout = stopped ? 'shutdown() 后未自然退出（存在残留句柄）' : '初始化或停止超时';
         try { child.kill('SIGKILL'); } catch {}
-        rejectExit(new Error(`子进程在 shutdown() 后未自然退出（存在残留句柄），stderr=${stderr}`));
-      }, 4500);
+      };
+      // Measure the exit budget from shutdown, independent of module load and maintenance.
+      let timer = setTimeout(expire, 15000);
+      let stdout = '';
+      child.stdout.setEncoding('utf8').on('data', chunk => {
+        stdout += chunk;
+        if (!stopped && !timeout && stdout.includes('sidecar-shutdown-complete')) {
+          stopped = true;
+          clearTimeout(timer);
+          timer = setTimeout(expire, 4500);
+        }
+      });
       child.on('error', (err) => {
         clearTimeout(timer);
         rejectExit(err);
       });
-      child.on('exit', (code) => {
+      child.on('close', (code) => {
         clearTimeout(timer);
-        if (code !== 0) {
-          rejectExit(new Error(`子进程异常退出 code=${code}, stderr=${stderr}`));
+        if (timeout || !stopped || code !== 0) {
+          rejectExit(new Error(`子进程${timeout || '未正常完成关闭'} code=${code}, stderr=${stderr}`));
         } else {
           resolveExit(code);
         }
