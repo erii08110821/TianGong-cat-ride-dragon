@@ -737,6 +737,9 @@ test('G4 card: mounted panel reads isolated Sidecar, keeps disabled history, sup
     const card = byId('crd-status-card');
     const body = byId('crd-status-body');
     try {
+      // The loopback RPC can outlast the mock mount delay. A late boot refresh
+      // would invalidate the first card request while we inspect its notice.
+      await waitFor(() => byId('save-status').textContent === '已同步最新状态');
       assert.ok(byId('subpanel-guard-capabilities').contains(card));
       assert.deepEqual(sr.querySelector('.primary-tablist').querySelectorAll('button').map(b => b.id),
         ['tab-insights', 'tab-evolution', 'tab-dev-servers', 'tab-guard', 'tab-services', 'tab-settings']);
